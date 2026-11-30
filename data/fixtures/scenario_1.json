@@ -1,0 +1,48 @@
+{
+  "id": "excessive_s3_access",
+  "number": 1,
+  "title": "Compromised credential and excessive S3 access",
+  "description": "The reporting identity is treated as potentially compromised. A controlled excessive-permission policy allows it to read dummy sensitive S3 documents beyond its reporting responsibilities.",
+  "affected_identity": "lab-reports-user",
+  "critical_targets": [
+    "aegis-sensitive-data"
+  ],
+  "expected_result": "Further access to the sensitive bucket is blocked; Reporting Service stays functional with targeted restoration.",
+  "setup_operations": [
+    {
+      "op": "put_inline_policy",
+      "target": "lab-reports-user",
+      "policy_name": "aegistwin-scenario-excessive-s3",
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "ScenarioExcessiveS3",
+            "Effect": "Allow",
+            "Action": [
+              "s3:GetObject",
+              "s3:ListBucket"
+            ],
+            "Resource": [
+              "arn:aws:s3:::${sensitive_bucket}",
+              "arn:aws:s3:::${sensitive_bucket}/*"
+            ]
+          }
+        ]
+      },
+      "description": "Controlled scenario deviation (lab only)"
+    }
+  ],
+  "events_file": "scenario_1_events.json",
+  "aws_activity": [
+    {
+      "identity": "reports",
+      "call": "s3_get_object",
+      "resource": "aegis-sensitive-data",
+      "keys": [
+        "documents/customer001.json",
+        "documents/customer002.json"
+      ]
+    }
+  ]
+}

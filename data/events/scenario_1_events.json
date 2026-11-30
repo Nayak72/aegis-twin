@@ -1,0 +1,210 @@
+{
+  "dataset": "scenario_1",
+  "description": "Reporting identity with excessive S3 permission reads synthetic sensitive documents.",
+  "labels": {
+    "expect_incident": true,
+    "scenario_id": "excessive_s3_access"
+  },
+  "note": "Synthetic CloudTrail-format records. ${...} placeholders and OFFSET+n times are rendered at replay.",
+  "records": [
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 0,
+      "userIdentity": {
+        "type": "IAMUser",
+        "principalId": "AIDAFIXTUREOPERATOR",
+        "arn": "arn:aws:iam::${account}:user/aegistwin-lab-operator",
+        "accountId": "${account}",
+        "accessKeyId": "AKIAFIXTUREOPERATOR1",
+        "userName": "aegistwin-lab-operator"
+      },
+      "eventTime": "OFFSET+0",
+      "eventSource": "iam.amazonaws.com",
+      "eventName": "PutUserPolicy",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "10.20.0.15",
+      "userAgent": "aegistwin-lab-client/1.0",
+      "requestParameters": {
+        "userName": "${reports_user}",
+        "policyName": "aegistwin-scenario-excessive-s3",
+        "policyDocument": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Sid\": \"ScenarioExcessiveS3\", \"Effect\": \"Allow\", \"Action\": [\"s3:GetObject\", \"s3:ListBucket\"], \"Resource\": [\"arn:aws:s3:::${sensitive_bucket}\", \"arn:aws:s3:::${sensitive_bucket}/*\"]}]}"
+      },
+      "responseElements": null,
+      "eventID": "8031bc1d-e17a-5269-8aff-4b15cfc6498c",
+      "readOnly": false,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Management",
+      "recipientAccountId": "${account}",
+      "resources": []
+    },
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 30,
+      "userIdentity": {
+        "type": "IAMUser",
+        "principalId": "AIDAFIXTUREREPORTS",
+        "arn": "arn:aws:iam::${account}:user/${reports_user}",
+        "accountId": "${account}",
+        "accessKeyId": "AKIAFIXTUREREPORTS01",
+        "userName": "${reports_user}"
+      },
+      "eventTime": "OFFSET+30",
+      "eventSource": "s3.amazonaws.com",
+      "eventName": "GetObject",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "10.20.0.15",
+      "userAgent": "aegistwin-lab-client/1.0",
+      "requestParameters": {
+        "bucketName": "${report_bucket}",
+        "key": "reports/report-2026-01.csv"
+      },
+      "responseElements": null,
+      "eventID": "ad945ddd-f5df-5e5b-b219-a47dd9ce6915",
+      "readOnly": true,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Data",
+      "recipientAccountId": "${account}",
+      "resources": [
+        {
+          "type": "AWS::S3::Object",
+          "ARN": "arn:aws:s3:::${report_bucket}/reports/report-2026-01.csv"
+        }
+      ]
+    },
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 60,
+      "userIdentity": {
+        "type": "IAMUser",
+        "principalId": "AIDAFIXTUREREPORTS",
+        "arn": "arn:aws:iam::${account}:user/${reports_user}",
+        "accountId": "${account}",
+        "accessKeyId": "AKIAFIXTUREREPORTS01",
+        "userName": "${reports_user}"
+      },
+      "eventTime": "OFFSET+60",
+      "eventSource": "s3.amazonaws.com",
+      "eventName": "ListObjects",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "203.0.113.45",
+      "userAgent": "aegistwin-lab-client/1.0",
+      "requestParameters": {
+        "bucketName": "${sensitive_bucket}"
+      },
+      "responseElements": null,
+      "eventID": "3ca3a5a8-854a-5a4a-b008-05a9746f9ddd",
+      "readOnly": true,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Data",
+      "recipientAccountId": "${account}",
+      "resources": [
+        {
+          "type": "AWS::S3::Bucket",
+          "ARN": "arn:aws:s3:::${sensitive_bucket}"
+        }
+      ]
+    },
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 65,
+      "userIdentity": {
+        "type": "IAMUser",
+        "principalId": "AIDAFIXTUREREPORTS",
+        "arn": "arn:aws:iam::${account}:user/${reports_user}",
+        "accountId": "${account}",
+        "accessKeyId": "AKIAFIXTUREREPORTS01",
+        "userName": "${reports_user}"
+      },
+      "eventTime": "OFFSET+65",
+      "eventSource": "s3.amazonaws.com",
+      "eventName": "GetObject",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "203.0.113.45",
+      "userAgent": "aegistwin-lab-client/1.0",
+      "requestParameters": {
+        "bucketName": "${sensitive_bucket}",
+        "key": "documents/customer001.json"
+      },
+      "responseElements": null,
+      "eventID": "54a09464-1e17-5d2e-9ad9-ce8c4f32744b",
+      "readOnly": true,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Data",
+      "recipientAccountId": "${account}",
+      "resources": [
+        {
+          "type": "AWS::S3::Object",
+          "ARN": "arn:aws:s3:::${sensitive_bucket}/documents/customer001.json"
+        }
+      ]
+    },
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 68,
+      "userIdentity": {
+        "type": "IAMUser",
+        "principalId": "AIDAFIXTUREREPORTS",
+        "arn": "arn:aws:iam::${account}:user/${reports_user}",
+        "accountId": "${account}",
+        "accessKeyId": "AKIAFIXTUREREPORTS01",
+        "userName": "${reports_user}"
+      },
+      "eventTime": "OFFSET+68",
+      "eventSource": "s3.amazonaws.com",
+      "eventName": "GetObject",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "203.0.113.45",
+      "userAgent": "aegistwin-lab-client/1.0",
+      "requestParameters": {
+        "bucketName": "${sensitive_bucket}",
+        "key": "documents/customer002.json"
+      },
+      "responseElements": null,
+      "eventID": "751a7a18-8dd0-58db-a37a-44a1a2183273",
+      "readOnly": true,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Data",
+      "recipientAccountId": "${account}",
+      "resources": [
+        {
+          "type": "AWS::S3::Object",
+          "ARN": "arn:aws:s3:::${sensitive_bucket}/documents/customer002.json"
+        }
+      ]
+    },
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 71,
+      "userIdentity": {
+        "type": "IAMUser",
+        "principalId": "AIDAFIXTUREREPORTS",
+        "arn": "arn:aws:iam::${account}:user/${reports_user}",
+        "accountId": "${account}",
+        "accessKeyId": "AKIAFIXTUREREPORTS01",
+        "userName": "${reports_user}"
+      },
+      "eventTime": "OFFSET+71",
+      "eventSource": "s3.amazonaws.com",
+      "eventName": "GetObject",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "203.0.113.45",
+      "userAgent": "aegistwin-lab-client/1.0",
+      "requestParameters": {
+        "bucketName": "${sensitive_bucket}",
+        "key": "documents/customer003.json"
+      },
+      "responseElements": null,
+      "eventID": "3eea0c56-9787-59c0-b406-5aee4c869128",
+      "readOnly": true,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Data",
+      "recipientAccountId": "${account}",
+      "resources": [
+        {
+          "type": "AWS::S3::Object",
+          "ARN": "arn:aws:s3:::${sensitive_bucket}/documents/customer003.json"
+        }
+      ]
+    }
+  ]
+}

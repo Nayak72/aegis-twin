@@ -1,0 +1,140 @@
+"""Boto3 discovery of the designated AegisTwin lab resources only (allowlist from Terraform outputs)."""
+from __future__ import annotations
+
+import json
+import urllib.parse
+
+from botocore.exceptions import BotoCoreError, ClientError
+
+from ..core.lab_model import IDENTITY_IDS, RESOURCE_IDS, RESOURCE_META, LabMap, services, utcnow
+from ..core.permissions import unsupported_policy_warnings
+from ..schemas import AccessKey, Environment, Identity, Policy, Resource
+
+
+class DiscoveryError(RuntimeError):
+    pass
+
+
+def _doc(raw) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return json.loads(urllib.parse.unquote(raw))
+
+
+def _tags(tag_list) -> dict:
+    return {t["Key"]: t["Value"] for t in tag_list or []}
+
+
+class AwsDiscovery:
+    def __init__(self, session, lab: LabMap, designated_keys: dict[str, str]):
+        self.session = session
+        self.lab = lab
+        self.designated_keys = designated_keys
+
+    def _client(self, name):
+        return self.session.client(name)
+
+    def discover(self) -> Environment:
+        try:
+            return self._discover()
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code")
+            raise DiscoveryError(f"AWS discovery failed ({code}): {exc.response.get('Error', {}).get('Message', '')}") from exc
+        except BotoCoreError as exc:
+            raise DiscoveryError(f"AWS discovery failed: {type(exc).__name__}: {exc}") from exc
+
+    def _managed(self, iam, attached) -> list[Policy]:
+        out = []
+        for a in attached:
+            pol = iam.get_policy(PolicyArn=a["PolicyArn"])["Policy"]
+            ver = iam.get_policy_version(PolicyArn=a["PolicyArn"], VersionId=pol["DefaultVersionId"])["PolicyVersion"]
+            out.append(Policy(name=a["PolicyName"], document=_doc(ver["Document"]), kind="managed", arn=a["PolicyArn"]))
+        return out
+
+    def _discover(self) -> Environment:
+        iam = self._client("iam")
+        warnings: list[str] = []
+        identities = []
+        for logical in IDENTITY_IDS:
+            name = self.lab.names[logical]
+            if logical.endswith("-user"):
+                user = iam.get_user(UserName=name)["User"]
+                tags = _tags(iam.list_user_tags(UserName=name).get("Tags"))
+                policies = [Policy(name=p, document=_doc(iam.get_user_policy(UserName=name, PolicyName=p)["PolicyDocument"]))
+                            for p in iam.list_user_policies(UserName=name)["PolicyNames"]]
+                policies += self._managed(iam, iam.list_attached_user_policies(UserName=name)["AttachedPolicies"])
+                keys = [AccessKey(access_key_id=k["AccessKeyId"], status=k["Status"],
+                                  designated=k["AccessKeyId"] == self.designated_keys.get(logical))
+                        for k in iam.list_access_keys(UserName=name)["AccessKeyMetadata"]]
+                if user.get("PermissionsBoundary"):
+                    warnings.append(f"{logical}: permissions boundary present - not modelled")
+                ident = Identity(id=logical, name=name, type="IAM_USER", arn=user["Arn"], policies=policies, access_keys=keys, tags=tags)
+            else:
+                role = iam.get_role(RoleName=name)["Role"]
+                policies = [Policy(name=p, document=_doc(iam.get_role_policy(RoleName=name, PolicyName=p)["PolicyDocument"]))
+                            for p in iam.list_role_policies(RoleName=name)["PolicyNames"]]
+                policies += self._managed(iam, iam.list_attached_role_policies(RoleName=name)["AttachedPolicies"])
+                if role.get("PermissionsBoundary"):
+                    warnings.append(f"{logical}: permissions boundary present - not modelled")
+                ident = Identity(id=logical, name=name, type="IAM_ROLE", arn=role["Arn"], policies=policies,
+                                 trust_policy=_doc(role["AssumeRolePolicyDocument"]), tags=_tags(role.get("Tags")),
+                                 protected=logical == "lab-lambda-role")
+            if ident.arn != self.lab.arn(logical):
+                raise DiscoveryError(f"{logical}: discovered ARN {ident.arn} does not match expected {self.lab.arn(logical)}")
+            warnings += unsupported_policy_warnings(ident, self.lab.account_id)
+            identities.append(ident)
+
+        s3 = self._client("s3")
+        resources = []
+        for logical in RESOURCE_IDS:
+            meta = RESOURCE_META[logical]
+            name = self.lab.names[logical]
+            r = Resource(id=logical, name=name, type=meta["type"], arn=self.lab.arn(logical), criticality=meta["criticality"],
+                         critical=meta["critical"], protected=meta.get("protected", False), monitoring=meta.get("monitoring", False))
+            if meta["type"] == "S3_BUCKET":
+                try:
+                    r.tags = _tags(s3.get_bucket_tagging(Bucket=name).get("TagSet"))
+                except ClientError as exc:
+                    if exc.response["Error"]["Code"] != "NoSuchTagSet":
+                        raise
+                prefix = {"aegis-sensitive-data": "documents/", "aegis-report-assets": "reports/"}.get(logical)
+                if prefix:
+                    r.objects = sorted(o["Key"] for o in s3.list_objects_v2(Bucket=name, Prefix=prefix).get("Contents", []))
+                try:
+                    r.resource_policy = _doc(s3.get_bucket_policy(Bucket=name)["Policy"])
+                    if not r.monitoring:
+                        warnings.append(f"{logical}: bucket policy present; only identity policies are modelled for access")
+                except ClientError as exc:
+                    if exc.response["Error"]["Code"] != "NoSuchBucketPolicy":
+                        raise
+            elif meta["type"] == "DYNAMODB_TABLE":
+                ddb = self._client("dynamodb")
+                table = ddb.describe_table(TableName=name)["Table"]
+                r.arn = table["TableArn"]
+                r.tags = _tags(ddb.list_tags_of_resource(ResourceArn=table["TableArn"]).get("Tags"))
+            else:
+                lam = self._client("lambda")
+                fn = lam.get_function(FunctionName=name)
+                cfg = fn["Configuration"]
+                r.arn = cfg["FunctionArn"]
+                r.tags = fn.get("Tags") or {}
+                r.execution_role = self.lab.logical_for_arn(cfg["Role"]) or cfg["Role"]
+                r.returns_data_from = [
+                    {"resource": "aegis-sensitive-data", "action": "s3:GetObject", "object_prefix": "documents/"},
+                    {"resource": "aegis-customers", "action": "dynamodb:GetItem"},
+                ]
+                try:
+                    r.resource_policy = _doc(lam.get_policy(FunctionName=name)["Policy"])
+                    warnings.append(f"{logical}: Lambda resource policy present; cross-principal grants are not modelled")
+                except ClientError as exc:
+                    if exc.response["Error"]["Code"] != "ResourceNotFoundException":
+                        raise
+            if r.arn != self.lab.arn(logical):
+                raise DiscoveryError(f"{logical}: discovered ARN {r.arn} does not match expected {self.lab.arn(logical)}")
+            resources.append(r)
+
+        return Environment(mode="aws", account_id=self.lab.account_id, region=self.lab.region, discovered_at=utcnow(),
+                           identities=identities, resources=resources, services=services(), warnings=warnings)

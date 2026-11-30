@@ -1,0 +1,44 @@
+{
+  "id": "risky_role_assumption",
+  "number": 2,
+  "title": "Risky role assumption and DynamoDB exposure",
+  "description": "A controlled policy lets the reporting identity assume the analytics role, which can read dummy DynamoDB records. A role session is issued and used before containment.",
+  "affected_identity": "lab-reports-user",
+  "critical_targets": [
+    "aegis-customers"
+  ],
+  "expected_result": "New unauthorized assumption and access through the known existing session are both blocked.",
+  "setup_operations": [
+    {
+      "op": "put_inline_policy",
+      "target": "lab-reports-user",
+      "policy_name": "aegistwin-scenario-assume-analytics",
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "ScenarioAssumeAnalytics",
+            "Effect": "Allow",
+            "Action": [
+              "sts:AssumeRole"
+            ],
+            "Resource": "arn:aws:iam::${account}:role/${analytics_role}"
+          }
+        ]
+      },
+      "description": "Controlled scenario deviation (lab only)"
+    }
+  ],
+  "events_file": "scenario_2_events.json",
+  "aws_activity": [
+    {
+      "identity": "reports",
+      "call": "assume_role_then_get_item",
+      "role": "lab-analytics-role",
+      "customer_ids": [
+        "CUST001",
+        "CUST002"
+      ]
+    }
+  ]
+}

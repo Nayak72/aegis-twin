@@ -1,0 +1,386 @@
+{
+  "dataset": "scenario_3",
+  "description": "Policy deviation lets the reporting identity invoke the Document Service Lambda.",
+  "labels": {
+    "expect_incident": true,
+    "scenario_id": "unauthorized_lambda_permission"
+  },
+  "note": "Synthetic CloudTrail-format records. ${...} placeholders and OFFSET+n times are rendered at replay.",
+  "records": [
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 0,
+      "userIdentity": {
+        "type": "IAMUser",
+        "principalId": "AIDAFIXTUREOPERATOR",
+        "arn": "arn:aws:iam::${account}:user/aegistwin-lab-operator",
+        "accountId": "${account}",
+        "accessKeyId": "AKIAFIXTUREOPERATOR1",
+        "userName": "aegistwin-lab-operator"
+      },
+      "eventTime": "OFFSET+0",
+      "eventSource": "iam.amazonaws.com",
+      "eventName": "PutUserPolicy",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "10.20.0.15",
+      "userAgent": "aegistwin-lab-client/1.0",
+      "requestParameters": {
+        "userName": "${reports_user}",
+        "policyName": "aegistwin-scenario-lambda-invoke",
+        "policyDocument": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Sid\": \"ScenarioInvokeDocumentService\", \"Effect\": \"Allow\", \"Action\": [\"lambda:InvokeFunction\"], \"Resource\": \"arn:aws:lambda:${region}:${account}:function:${function}\"}]}"
+      },
+      "responseElements": null,
+      "eventID": "0fa37d81-203e-59cb-aa1f-3fd80cbcc6d8",
+      "readOnly": false,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Management",
+      "recipientAccountId": "${account}",
+      "resources": []
+    },
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 45,
+      "userIdentity": {
+        "type": "IAMUser",
+        "principalId": "AIDAFIXTUREREPORTS",
+        "arn": "arn:aws:iam::${account}:user/${reports_user}",
+        "accountId": "${account}",
+        "accessKeyId": "AKIAFIXTUREREPORTS01",
+        "userName": "${reports_user}"
+      },
+      "eventTime": "OFFSET+45",
+      "eventSource": "lambda.amazonaws.com",
+      "eventName": "Invoke",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "203.0.113.45",
+      "userAgent": "aegistwin-lab-client/1.0",
+      "requestParameters": {
+        "functionName": "arn:aws:lambda:${region}:${account}:function:${function}"
+      },
+      "responseElements": null,
+      "eventID": "c3e921a4-a9b0-59ce-a633-f707176bd7db",
+      "readOnly": false,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Data",
+      "recipientAccountId": "${account}",
+      "resources": [
+        {
+          "type": "AWS::Lambda::Function",
+          "ARN": "arn:aws:lambda:${region}:${account}:function:${function}"
+        }
+      ]
+    },
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 46,
+      "userIdentity": {
+        "type": "AssumedRole",
+        "principalId": "AROAFIXTURELAMBDA:${function}",
+        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
+        "accountId": "${account}",
+        "accessKeyId": "ASIAFIXTURELAMBDA001",
+        "sessionContext": {
+          "sessionIssuer": {
+            "type": "Role",
+            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
+            "userName": "${lambda_role}"
+          }
+        }
+      },
+      "eventTime": "OFFSET+46",
+      "eventSource": "dynamodb.amazonaws.com",
+      "eventName": "GetItem",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "lambda.amazonaws.com",
+      "userAgent": "Boto3/lambda",
+      "requestParameters": {
+        "tableName": "${table}",
+        "key": {
+          "customer_id": "CUST001"
+        }
+      },
+      "responseElements": null,
+      "eventID": "f79c15c6-2e7f-5a6c-9a7a-891d1e752830",
+      "readOnly": true,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Data",
+      "recipientAccountId": "${account}",
+      "resources": [
+        {
+          "type": "AWS::DynamoDB::Table",
+          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
+        }
+      ]
+    },
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 46,
+      "userIdentity": {
+        "type": "AssumedRole",
+        "principalId": "AROAFIXTURELAMBDA:${function}",
+        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
+        "accountId": "${account}",
+        "accessKeyId": "ASIAFIXTURELAMBDA001",
+        "sessionContext": {
+          "sessionIssuer": {
+            "type": "Role",
+            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
+            "userName": "${lambda_role}"
+          }
+        }
+      },
+      "eventTime": "OFFSET+46",
+      "eventSource": "s3.amazonaws.com",
+      "eventName": "GetObject",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "lambda.amazonaws.com",
+      "userAgent": "Boto3/lambda",
+      "requestParameters": {
+        "bucketName": "${sensitive_bucket}",
+        "key": "documents/customer001.json"
+      },
+      "responseElements": null,
+      "eventID": "ede4b68a-f450-5be2-ad7e-483b57c65779",
+      "readOnly": true,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Data",
+      "recipientAccountId": "${account}",
+      "resources": [
+        {
+          "type": "AWS::S3::Object",
+          "ARN": "arn:aws:s3:::${sensitive_bucket}/documents/customer001.json"
+        }
+      ]
+    },
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 55,
+      "userIdentity": {
+        "type": "IAMUser",
+        "principalId": "AIDAFIXTUREREPORTS",
+        "arn": "arn:aws:iam::${account}:user/${reports_user}",
+        "accountId": "${account}",
+        "accessKeyId": "AKIAFIXTUREREPORTS01",
+        "userName": "${reports_user}"
+      },
+      "eventTime": "OFFSET+55",
+      "eventSource": "lambda.amazonaws.com",
+      "eventName": "Invoke",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "203.0.113.45",
+      "userAgent": "aegistwin-lab-client/1.0",
+      "requestParameters": {
+        "functionName": "arn:aws:lambda:${region}:${account}:function:${function}"
+      },
+      "responseElements": null,
+      "eventID": "bca3f884-7034-5d40-9b77-c9c8f69bbbf8",
+      "readOnly": false,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Data",
+      "recipientAccountId": "${account}",
+      "resources": [
+        {
+          "type": "AWS::Lambda::Function",
+          "ARN": "arn:aws:lambda:${region}:${account}:function:${function}"
+        }
+      ]
+    },
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 56,
+      "userIdentity": {
+        "type": "AssumedRole",
+        "principalId": "AROAFIXTURELAMBDA:${function}",
+        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
+        "accountId": "${account}",
+        "accessKeyId": "ASIAFIXTURELAMBDA001",
+        "sessionContext": {
+          "sessionIssuer": {
+            "type": "Role",
+            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
+            "userName": "${lambda_role}"
+          }
+        }
+      },
+      "eventTime": "OFFSET+56",
+      "eventSource": "dynamodb.amazonaws.com",
+      "eventName": "GetItem",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "lambda.amazonaws.com",
+      "userAgent": "Boto3/lambda",
+      "requestParameters": {
+        "tableName": "${table}",
+        "key": {
+          "customer_id": "CUST002"
+        }
+      },
+      "responseElements": null,
+      "eventID": "f672ab86-28f4-5fcf-85e0-942ef5f459b4",
+      "readOnly": true,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Data",
+      "recipientAccountId": "${account}",
+      "resources": [
+        {
+          "type": "AWS::DynamoDB::Table",
+          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
+        }
+      ]
+    },
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 56,
+      "userIdentity": {
+        "type": "AssumedRole",
+        "principalId": "AROAFIXTURELAMBDA:${function}",
+        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
+        "accountId": "${account}",
+        "accessKeyId": "ASIAFIXTURELAMBDA001",
+        "sessionContext": {
+          "sessionIssuer": {
+            "type": "Role",
+            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
+            "userName": "${lambda_role}"
+          }
+        }
+      },
+      "eventTime": "OFFSET+56",
+      "eventSource": "s3.amazonaws.com",
+      "eventName": "GetObject",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "lambda.amazonaws.com",
+      "userAgent": "Boto3/lambda",
+      "requestParameters": {
+        "bucketName": "${sensitive_bucket}",
+        "key": "documents/customer002.json"
+      },
+      "responseElements": null,
+      "eventID": "49c48f09-9e30-57c2-b658-abeb846edf2f",
+      "readOnly": true,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Data",
+      "recipientAccountId": "${account}",
+      "resources": [
+        {
+          "type": "AWS::S3::Object",
+          "ARN": "arn:aws:s3:::${sensitive_bucket}/documents/customer002.json"
+        }
+      ]
+    },
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 65,
+      "userIdentity": {
+        "type": "IAMUser",
+        "principalId": "AIDAFIXTUREREPORTS",
+        "arn": "arn:aws:iam::${account}:user/${reports_user}",
+        "accountId": "${account}",
+        "accessKeyId": "AKIAFIXTUREREPORTS01",
+        "userName": "${reports_user}"
+      },
+      "eventTime": "OFFSET+65",
+      "eventSource": "lambda.amazonaws.com",
+      "eventName": "Invoke",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "203.0.113.45",
+      "userAgent": "aegistwin-lab-client/1.0",
+      "requestParameters": {
+        "functionName": "arn:aws:lambda:${region}:${account}:function:${function}"
+      },
+      "responseElements": null,
+      "eventID": "f13c9808-dcf4-563a-918c-27e9802ce0ca",
+      "readOnly": false,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Data",
+      "recipientAccountId": "${account}",
+      "resources": [
+        {
+          "type": "AWS::Lambda::Function",
+          "ARN": "arn:aws:lambda:${region}:${account}:function:${function}"
+        }
+      ]
+    },
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 66,
+      "userIdentity": {
+        "type": "AssumedRole",
+        "principalId": "AROAFIXTURELAMBDA:${function}",
+        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
+        "accountId": "${account}",
+        "accessKeyId": "ASIAFIXTURELAMBDA001",
+        "sessionContext": {
+          "sessionIssuer": {
+            "type": "Role",
+            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
+            "userName": "${lambda_role}"
+          }
+        }
+      },
+      "eventTime": "OFFSET+66",
+      "eventSource": "dynamodb.amazonaws.com",
+      "eventName": "GetItem",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "lambda.amazonaws.com",
+      "userAgent": "Boto3/lambda",
+      "requestParameters": {
+        "tableName": "${table}",
+        "key": {
+          "customer_id": "CUST003"
+        }
+      },
+      "responseElements": null,
+      "eventID": "9b70efbf-77d1-5f10-a045-146ae345cdcf",
+      "readOnly": true,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Data",
+      "recipientAccountId": "${account}",
+      "resources": [
+        {
+          "type": "AWS::DynamoDB::Table",
+          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
+        }
+      ]
+    },
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 66,
+      "userIdentity": {
+        "type": "AssumedRole",
+        "principalId": "AROAFIXTURELAMBDA:${function}",
+        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
+        "accountId": "${account}",
+        "accessKeyId": "ASIAFIXTURELAMBDA001",
+        "sessionContext": {
+          "sessionIssuer": {
+            "type": "Role",
+            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
+            "userName": "${lambda_role}"
+          }
+        }
+      },
+      "eventTime": "OFFSET+66",
+      "eventSource": "s3.amazonaws.com",
+      "eventName": "GetObject",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "lambda.amazonaws.com",
+      "userAgent": "Boto3/lambda",
+      "requestParameters": {
+        "bucketName": "${sensitive_bucket}",
+        "key": "documents/customer003.json"
+      },
+      "responseElements": null,
+      "eventID": "63c65d6b-fba9-5d7b-870d-aebf652f0361",
+      "readOnly": true,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Data",
+      "recipientAccountId": "${account}",
+      "resources": [
+        {
+          "type": "AWS::S3::Object",
+          "ARN": "arn:aws:s3:::${sensitive_bucket}/documents/customer003.json"
+        }
+      ]
+    }
+  ]
+}

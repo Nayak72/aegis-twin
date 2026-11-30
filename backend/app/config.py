@@ -1,0 +1,160 @@
+"""Application configuration loaded from environment variables / .env."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DATA_DIR = REPO_ROOT / "data"
+
+
+class ConfigError(ValueError):
+    """Raised when configuration is invalid for the selected mode."""
+
+
+def _bool(value: str | None, default: bool) -> bool:
+    if value is None or value == "":
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _path(value: str | None, default: str) -> Path:
+    p = Path(value or default)
+    return p if p.is_absolute() else (REPO_ROOT / p).resolve()
+
+
+# Logical lab id -> environment variable holding the real AWS name (AWS mode).
+AWS_NAME_VARS = {
+    "lab-reports-user": "REPORTS_USER_NAME",
+    "lab-document-user": "DOCUMENT_USER_NAME",
+    "lab-analytics-role": "ANALYTICS_ROLE_NAME",
+    "lab-lambda-role": "LAMBDA_ROLE_NAME",
+    "aegis-sensitive-data": "SENSITIVE_BUCKET_NAME",
+    "aegis-report-assets": "REPORT_BUCKET_NAME",
+    "aegis-cloudtrail-logs": "CLOUDTRAIL_BUCKET_NAME",
+    "aegis-customers": "DYNAMODB_TABLE_NAME",
+    "aegis-document-service": "LAMBDA_FUNCTION_NAME",
+}
+
+
+@dataclass
+class Settings:
+    app_name: str = "AegisTwin"
+    mode: str = "fixture"
+    aws_region: str = "us-east-1"
+    aws_profile: str | None = None
+    allowed_account_id: str = ""
+    reports_test_profile: str | None = None
+    document_test_profile: str | None = None
+    designated_keys: dict[str, str] = field(default_factory=dict)
+    lab_prefix: str = "aegistwin-lab"
+    tag_key: str = "aegistwin"
+    tag_value: str = "lab"
+    dry_run: bool = True
+    require_approval: bool = True
+    approval_ttl_seconds: int = 900
+    backend_host: str = "127.0.0.1"
+    backend_port: int = 8000
+    database_url: str = "sqlite:///./aegistwin.db"
+    frontend_url: str = "http://localhost:5173"
+    event_poll_enabled: bool = True
+    correlation_window_seconds: int = 60
+    abnormal_request_threshold: int = 10
+    incident_merge_window_seconds: int = 900
+    aws_names: dict[str, str] = field(default_factory=dict)
+    operator_user_name: str = ""
+    sqs_queue_url: str = ""
+    cloudtrail_name: str = ""
+    fixture_dir: Path = DATA_DIR / "fixtures"
+    snapshot_dir: Path = REPO_ROOT / "snapshots"
+    report_dir: Path = REPO_ROOT / "reports"
+    runtime_dir: Path = DATA_DIR / "runtime"
+    verification_retries: int = 4
+    verification_backoff_seconds: float = 2.0
+
+    @property
+    def is_fixture(self) -> bool:
+        return self.mode == "fixture"
+
+    def validate(self) -> None:
+        if self.mode not in {"fixture", "aws"}:
+            raise ConfigError(f"AEGIS_MODE must be 'fixture' or 'aws', got {self.mode!r}")
+        if self.mode == "aws":
+            missing = []
+            if not self.allowed_account_id or not self.allowed_account_id.isdigit() or len(self.allowed_account_id) != 12:
+                missing.append("AEGIS_ALLOWED_ACCOUNT_ID (12 digits)")
+            for logical, var in AWS_NAME_VARS.items():
+                if not self.aws_names.get(logical):
+                    missing.append(var)
+            if not self.sqs_queue_url and self.event_poll_enabled:
+                missing.append("SQS_QUEUE_URL")
+            if missing:
+                raise ConfigError("AWS mode configuration incomplete: " + ", ".join(missing))
+
+    def public_dict(self) -> dict:
+        return {
+            "mode": self.mode,
+            "region": self.aws_region,
+            "dry_run": self.dry_run,
+            "require_approval": self.require_approval,
+            "allowed_account_configured": bool(self.allowed_account_id),
+            "event_poll_enabled": self.event_poll_enabled,
+            "correlation_window_seconds": self.correlation_window_seconds,
+            "abnormal_request_threshold": self.abnormal_request_threshold,
+        }
+
+
+def load_settings(env_file: Path | None = None) -> Settings:
+    load_dotenv(env_file or REPO_ROOT / ".env", override=False)
+    e = os.environ.get
+    db_url = e("DATABASE_URL", "sqlite:///./aegistwin.db")
+    if db_url.startswith("sqlite:///./"):
+        db_url = "sqlite:///" + str((REPO_ROOT / "backend" / db_url[len("sqlite:///./"):]).resolve()).replace("\\", "/")
+    s = Settings(
+        app_name=e("APP_NAME", "AegisTwin"),
+        mode=(e("AEGIS_MODE", "fixture") or "fixture").strip().lower(),
+        aws_region=e("AWS_REGION", "us-east-1"),
+        aws_profile=e("AWS_PROFILE") or None,
+        allowed_account_id=(e("AEGIS_ALLOWED_ACCOUNT_ID", "") or "").strip(),
+        reports_test_profile=e("AEGIS_REPORTS_TEST_PROFILE") or None,
+        document_test_profile=e("AEGIS_DOCUMENT_TEST_PROFILE") or None,
+        designated_keys={k: v for k, v in {
+            "lab-reports-user": e("REPORTS_USER_ACCESS_KEY_ID", ""),
+            "lab-document-user": e("DOCUMENT_USER_ACCESS_KEY_ID", ""),
+        }.items() if v},
+        lab_prefix=e("LAB_RESOURCE_PREFIX", "aegistwin-lab"),
+        tag_key=e("LAB_TAG_KEY", "aegistwin"),
+        tag_value=e("LAB_TAG_VALUE", "lab"),
+        dry_run=_bool(e("AEGIS_DRY_RUN"), True),
+        require_approval=_bool(e("REQUIRE_HUMAN_APPROVAL"), True),
+        approval_ttl_seconds=int(e("APPROVAL_TTL_SECONDS", "900")),
+        backend_host=e("BACKEND_HOST", "127.0.0.1"),
+        backend_port=int(e("BACKEND_PORT", "8000")),
+        database_url=db_url,
+        frontend_url=e("FRONTEND_URL", "http://localhost:5173"),
+        event_poll_enabled=_bool(e("EVENT_POLL_ENABLED"), True),
+        correlation_window_seconds=int(e("THREAT_CORRELATION_WINDOW_SECONDS", "60")),
+        abnormal_request_threshold=int(e("ABNORMAL_REQUEST_THRESHOLD", "10")),
+        incident_merge_window_seconds=int(e("INCIDENT_MERGE_WINDOW_SECONDS", "900")),
+        aws_names={k: e(v, "") for k, v in AWS_NAME_VARS.items() if e(v, "")},
+        operator_user_name=e("OPERATOR_USER_NAME", ""),
+        sqs_queue_url=e("SQS_QUEUE_URL", ""),
+        cloudtrail_name=e("CLOUDTRAIL_NAME", ""),
+        fixture_dir=_path(e("FIXTURE_DIRECTORY"), "./data/fixtures"),
+        snapshot_dir=_path(e("SNAPSHOT_DIRECTORY"), "./snapshots"),
+        report_dir=_path(e("REPORT_DIRECTORY"), "./reports"),
+    )
+    if not s.require_approval:
+        # Approval is a hard safety requirement of this project; the flag is informational only.
+        s.require_approval = True
+    s.validate()
+    return s
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return load_settings()

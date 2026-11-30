@@ -1,0 +1,37 @@
+{
+  "id": "abnormal_data_collection",
+  "number": 4,
+  "title": "Abnormal legitimate data collection",
+  "description": "The Document identity legitimately may invoke the Lambda, but performs an abnormal burst of retrievals. Full containment requires disrupting the legitimate Document Service.",
+  "affected_identity": "lab-document-user",
+  "critical_targets": [
+    "aegis-sensitive-data",
+    "aegis-customers"
+  ],
+  "expected_result": "Further dangerous access is prevented, at the cost of temporary Document Service unavailability.",
+  "setup_operations": [],
+  "events_file": "scenario_4_events.json",
+  "aws_activity": [
+    {
+      "identity": "document",
+      "call": "invoke_lambda",
+      "customer_ids": [
+        "CUST001",
+        "CUST002",
+        "CUST003",
+        "CUST004",
+        "CUST005",
+        "CUST006",
+        "CUST007",
+        "CUST008",
+        "CUST009",
+        "CUST010",
+        "CUST001",
+        "CUST002",
+        "CUST003",
+        "CUST004",
+        "CUST005"
+      ]
+    }
+  ]
+}

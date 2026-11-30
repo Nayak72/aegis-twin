@@ -1,0 +1,100 @@
+# AegisTwin
+
+**Threat Intelligence-Driven Counterfactual Containment Planning for AWS Breaches Using a Security Digital Twin**
+
+AegisTwin is an engineering lab prototype for *Cloud Security* and *Threat Intelligence* coursework. It models a small, isolated AWS lab as a graph ("security digital twin"), detects suspicious CloudTrail activity with a rule-based threat-intelligence engine, computes attack paths and blast radius, **simulates alternative containment actions without touching the environment**, ranks them by risk reduction vs business disruption, and – only after explicit human approval – executes the chosen action and **verifies** the real outcome.
+
+It runs completely offline in **fixture mode** (default, no AWS account or credentials). **AWS mode** uses the same analysis code against a Terraform-provisioned lab account.
+
+> Status: fixture mode complete and tested (100 automated tests). AWS adapters are implemented and tested with mocked AWS APIs only. **Live AWS integration has NOT been executed** – see [docs/AWS_SETUP.md](docs/AWS_SETUP.md).
+
+## Key features
+- Security digital twin (NetworkX) of IAM users/roles, S3, DynamoDB, Lambda, role sessions and application dependencies
+- Restricted IAM evaluator (explicit deny wins, trust + permission for AssumeRole, session-revocation condition; anything unsupported → **UNKNOWN**, never "safe")
+- Threat-intelligence lifecycle: 6 rules (R01–R06), correlation per identity / role session, weighted severity, MITRE ATT&CK mapping with justification
+- Four controlled scenarios + normal-activity evaluation case
+- Counterfactual simulator: restore approved policy, disable designated key, targeted deny, session revocation, combined plans, and a simulation-only "stop application clients" baseline
+- Scoring: `R = (A0−A1)/A0`, `D = Σbroken weights / Σweights`, `S = 0.7(1−R) + 0.3D`, explainable ranking
+- Backend-enforced safety gate: account check, allowlist, tag/ARN match, protected identities, approved-template-only policies, approval bound to revision + expiry, snapshots, duplicate-execution guard, dry-run
+- Verification by fresh discovery + controlled-identity probes; PASS / FAIL / UNKNOWN / NOT_APPLICABLE; predicted vs actual disruption
+- Rollback, allowlisted lab reset, JSON / HTML incident reports, CSV evaluation export
+- Six-page React dashboard (Overview, Cloud Twin, Threat Intelligence, Simulator, Remediation & Verification, Reports)
+
+## Architecture
+```text
+AWS lab (IAM | S3 | DynamoDB | Lambda)  ─CloudTrail→ EventBridge → SQS ─┐
+        └──────────── Boto3 discovery ─────────────────────────────────┤      (fixture mode: JSON files)
+                                                                       ▼
+FastAPI monolith: event normalisation → threat intelligence → digital twin → attack paths
+                  → counterfactual simulator → scoring → approval gate → remediation → verification → reports
+                                                                       │ SQLite
+                                                                       ▼
+                                                     React + Vite dashboard (polling)
+```
+Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Technology stack
+React 19 (JavaScript) · Vite · React Router · Tailwind CSS · Lucide · Cytoscape.js · Recharts · Python 3.11+ · FastAPI · Pydantic · SQLAlchemy (sync) · SQLite · NetworkX · Boto3 · Terraform (AWS + archive providers) · Pytest + Botocore Stubber.
+
+## Prerequisites
+- Python 3.11+ (developed on 3.14), Node.js 20+ and npm
+- Terraform ≥ 1.6 and AWS CLI v2 **only** for AWS mode
+
+## Local installation (fixture mode)
+```bash
+python scripts/setup_local.py          # venv + pip, npm install, .env from .env.example
+```
+Start the backend (bound to 127.0.0.1):
+```bash
+backend/.venv/Scripts/python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000   # Windows
+backend/.venv/bin/python     -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000   # macOS/Linux
+```
+Start the dashboard: `npm --prefix frontend run dev` → <http://localhost:5173> (Vite proxies `/api` to the backend).
+API docs: <http://127.0.0.1:8000/docs>.
+
+Fixture lab state lives in `data/runtime/fixture_state.json` (recreated from `data/fixtures/baseline.json`); the database is `backend/aegistwin.db`. Delete both for a completely fresh start.
+
+## Testing
+```bash
+cd backend && .venv/Scripts/python -m pytest -q        # 100 tests, no AWS credentials, no network
+python scripts/run_evaluation.py                       # writes reports/evaluation/evaluation_results.{json,csv}
+python scripts/generate_fixtures.py                    # regenerate fixture baseline/scenarios/events (deterministic)
+```
+Real AWS integration tests are intentionally not part of the suite and never run automatically.
+
+## AWS integration (human-supervised)
+See [docs/AWS_SETUP.md](docs/AWS_SETUP.md): dedicated lab account, named profiles, `terraform plan` review, approval, `terraform apply`, `scripts/configure_aws.py`, then `AEGIS_MODE=aws` with `AEGIS_DRY_RUN=true` first. Terraform commands:
+```bash
+cd terraform
+terraform init && terraform fmt -check && terraform validate
+terraform plan  -var-file=terraform.tfvars -out=lab.tfplan     # review!
+terraform apply lab.tfplan                                     # only after human approval
+terraform destroy -var-file=terraform.tfvars                   # cleanup (not the normal reset)
+```
+Normal reset is **not** destroy/recreate: use the dashboard "Lab reset…" or `python scripts/reset_lab.py`.
+
+## Troubleshooting
+| Symptom | Fix |
+|---|---|
+| Header shows "Backend unreachable" | Start uvicorn on 127.0.0.1:8000 |
+| `stale_simulation` (409) on approve/execute | The lab changed after simulation – re-analyze and re-simulate |
+| Execute button disabled | Approval missing/expired, or token not in this browser session – approve again |
+| AWS mode exits at startup | `.env` missing AEGIS_ALLOWED_ACCOUNT_ID / resource names – run `scripts/configure_aws.py` |
+| No live events | CloudTrail→EventBridge delivery takes minutes; use "Replay events" as a labelled fallback |
+
+## Safety limitations
+Lab-only, same-account, dummy data, restricted IAM model, heuristic severity, manual dependency model, no production readiness. Read [docs/SAFETY.md](docs/SAFETY.md) and [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
+
+## Implementation checklist
+| Phase | Status |
+|---|---|
+| 0 Foundation (structure, config, SQLite, schemas, fixture mode) | ✅ done |
+| 1 Lab model & Terraform | ✅ written · ⚠ `terraform validate` not run (Terraform not installed in build env) · no live provisioning |
+| 2 Digital twin & attack paths | ✅ tested |
+| 3 Threat intelligence | ✅ tested |
+| 4 Counterfactual simulation & scoring | ✅ tested |
+| 5 Approval, remediation, verification, rollback, reset | ✅ tested (fixture) |
+| 6 React dashboard (6 pages) | ✅ built and exercised in a browser |
+| 7 AWS adapters | ✅ implemented · tested with Botocore Stubber only |
+| 8 Evaluation & documentation | ✅ fixture evaluation generated |
+| 9 Live AWS integration | ⛔ **not tested** – requires human-approved provisioning |

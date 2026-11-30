@@ -1,0 +1,104 @@
+{
+  "_note": "All data is synthetic and exists only for the AegisTwin lab.",
+  "customers": [
+    {
+      "customer_id": "CUST001",
+      "name": "Sample Customer 01",
+      "account_type": "Standard",
+      "document": "customer001.json"
+    },
+    {
+      "customer_id": "CUST002",
+      "name": "Sample Customer 02",
+      "account_type": "Basic",
+      "document": "customer002.json"
+    },
+    {
+      "customer_id": "CUST003",
+      "name": "Sample Customer 03",
+      "account_type": "Premium",
+      "document": "customer003.json"
+    },
+    {
+      "customer_id": "CUST004",
+      "name": "Sample Customer 04",
+      "account_type": "Standard",
+      "document": "customer004.json"
+    },
+    {
+      "customer_id": "CUST005",
+      "name": "Sample Customer 05",
+      "account_type": "Basic",
+      "document": "customer005.json"
+    },
+    {
+      "customer_id": "CUST006",
+      "name": "Sample Customer 06",
+      "account_type": "Premium",
+      "document": null
+    },
+    {
+      "customer_id": "CUST007",
+      "name": "Sample Customer 07",
+      "account_type": "Standard",
+      "document": null
+    },
+    {
+      "customer_id": "CUST008",
+      "name": "Sample Customer 08",
+      "account_type": "Basic",
+      "document": null
+    },
+    {
+      "customer_id": "CUST009",
+      "name": "Sample Customer 09",
+      "account_type": "Premium",
+      "document": null
+    },
+    {
+      "customer_id": "CUST010",
+      "name": "Sample Customer 10",
+      "account_type": "Standard",
+      "document": null
+    }
+  ],
+  "sensitive_documents": {
+    "documents/customer001.json": {
+      "customer_id": "CUST001",
+      "classification": "CONFIDENTIAL-SYNTHETIC",
+      "contract_reference": "SYN-CONTRACT-1001",
+      "notes": "Synthetic lab document. Contains no real customer information."
+    },
+    "documents/customer002.json": {
+      "customer_id": "CUST002",
+      "classification": "CONFIDENTIAL-SYNTHETIC",
+      "contract_reference": "SYN-CONTRACT-1002",
+      "notes": "Synthetic lab document. Contains no real customer information."
+    },
+    "documents/customer003.json": {
+      "customer_id": "CUST003",
+      "classification": "CONFIDENTIAL-SYNTHETIC",
+      "contract_reference": "SYN-CONTRACT-1003",
+      "notes": "Synthetic lab document. Contains no real customer information."
+    },
+    "documents/customer004.json": {
+      "customer_id": "CUST004",
+      "classification": "CONFIDENTIAL-SYNTHETIC",
+      "contract_reference": "SYN-CONTRACT-1004",
+      "notes": "Synthetic lab document. Contains no real customer information."
+    },
+    "documents/customer005.json": {
+      "customer_id": "CUST005",
+      "classification": "CONFIDENTIAL-SYNTHETIC",
+      "contract_reference": "SYN-CONTRACT-1005",
+      "notes": "Synthetic lab document. Contains no real customer information."
+    }
+  },
+  "report_files": {
+    "reports/report-2026-01.csv": "month,documents_processed,avg_latency_ms\n2026-01,107,41\n",
+    "reports/report-2026-02.csv": "month,documents_processed,avg_latency_ms\n2026-02,114,42\n",
+    "reports/report-2026-03.csv": "month,documents_processed,avg_latency_ms\n2026-03,121,43\n",
+    "reports/report-2026-04.csv": "month,documents_processed,avg_latency_ms\n2026-04,128,44\n",
+    "reports/report-2026-05.csv": "month,documents_processed,avg_latency_ms\n2026-05,135,45\n"
+  }
+}

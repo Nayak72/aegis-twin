@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "severity_thresholds": {"Low": 0, "Medium": 30, "High": 60},
+  "max_score": 100,
+  "evidence_weights": {
+    "unexpected_identity_behavior": 20,
+    "unexpected_resource_access": 30,
+    "unexpected_role_assumption": 30,
+    "policy_deviation": 40,
+    "critical_data_access": 40,
+    "request_burst": 20
+  },
+  "windows": {"burst_seconds": 60, "incident_merge_seconds": 900},
+  "thresholds": {"unexpected_operations": 10, "denied_operations": 5},
+  "rules": [
+    {"id": "R01", "name": "Unexpected identity behavior", "evidence": "unexpected_identity_behavior",
+     "description": "A lab identity performs (or attempts) an API operation that is not in its expected behaviour profile, or exceeds its expected operation rate."},
+    {"id": "R02", "name": "Unexpected role assumption", "evidence": "unexpected_role_assumption",
+     "description": "An identity assumes (or attempts to assume) a role outside the approved role-assumption baseline."},
+    {"id": "R03", "name": "IAM policy deviation", "evidence": "policy_deviation",
+     "description": "A designated lab IAM policy is changed so that it no longer matches the approved least-privilege baseline. The actor who changed the policy is recorded separately from the affected identity."},
+    {"id": "R04", "name": "Unexpected S3 access", "evidence": "unexpected_resource_access",
+     "description": "Access or attempted access to sensitive S3 objects by an identity that is not expected to read them."},
+    {"id": "R05", "name": "Unexpected DynamoDB or Lambda access", "evidence": "unexpected_resource_access",
+     "description": "DynamoDB or Lambda operations outside the expected identity-to-resource relationships."},
+    {"id": "R06", "name": "Abnormal request frequency / repeated denials", "evidence": "request_burst",
+     "description": "Within a sliding window: unexpected operations >= threshold, denied operations >= denied threshold, or expected operations above the identity's normal rate."}
+  ],
+  "scenario_patterns": [
+    {"scenario_id": "risky_role_assumption", "title": "Risky role assumption and DynamoDB exposure",
+     "classification": "Privilege escalation via unexpected role assumption", "requires": ["R02"]},
+    {"scenario_id": "unauthorized_lambda_permission", "title": "Unauthorized policy modification and Lambda access",
+     "classification": "Unauthorized IAM policy change enabling indirect data access", "requires": ["R03", "R05"]},
+    {"scenario_id": "excessive_s3_access", "title": "Compromised credential with excessive S3 access",
+     "classification": "Suspected compromised cloud credential accessing sensitive storage", "requires": ["R04"]},
+    {"scenario_id": "abnormal_data_collection", "title": "Abnormal data collection by a legitimate identity",
+     "classification": "Abnormal bulk retrieval through a legitimate access path", "requires": ["R06"]}
+  ]
+}

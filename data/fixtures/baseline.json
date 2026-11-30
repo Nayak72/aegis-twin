@@ -1,0 +1,387 @@
+{
+  "description": "Fixture discovery snapshot of the approved AegisTwin lab baseline (synthetic account 111122223333).",
+  "lab": {
+    "account_id": "111122223333",
+    "region": "us-east-1",
+    "names": {
+      "lab-reports-user": "aegistwin-lab-reports-user",
+      "lab-document-user": "aegistwin-lab-document-user",
+      "lab-analytics-role": "aegistwin-lab-analytics-role",
+      "lab-lambda-role": "aegistwin-lab-lambda-role",
+      "aegis-sensitive-data": "aegistwin-lab-sensitive-data-fx01",
+      "aegis-report-assets": "aegistwin-lab-report-assets-fx01",
+      "aegis-cloudtrail-logs": "aegistwin-lab-cloudtrail-logs-fx01",
+      "aegis-customers": "aegistwin-lab-customers",
+      "aegis-document-service": "aegistwin-lab-document-service"
+    },
+    "operator_names": [
+      "aegistwin-lab-operator",
+      "aegistwin-provisioner"
+    ],
+    "designated_keys": {
+      "lab-reports-user": "AKIAFIXTUREREPORTS01",
+      "lab-document-user": "AKIAFIXTUREDOCUMENT1"
+    }
+  },
+  "environment": {
+    "mode": "fixture",
+    "account_id": "111122223333",
+    "region": "us-east-1",
+    "discovered_at": null,
+    "identities": [
+      {
+        "id": "lab-reports-user",
+        "name": "aegistwin-lab-reports-user",
+        "type": "IAM_USER",
+        "arn": "arn:aws:iam::111122223333:user/aegistwin-lab-reports-user",
+        "policies": [
+          {
+            "name": "aegistwin-reports-read",
+            "document": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "ReadReportAssets",
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:GetObject"
+                  ],
+                  "Resource": "arn:aws:s3:::aegistwin-lab-report-assets-fx01/reports/*"
+                },
+                {
+                  "Sid": "ListReportAssets",
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:ListBucket"
+                  ],
+                  "Resource": "arn:aws:s3:::aegistwin-lab-report-assets-fx01"
+                }
+              ]
+            },
+            "kind": "inline",
+            "arn": null
+          }
+        ],
+        "trust_policy": null,
+        "access_keys": [
+          {
+            "access_key_id": "AKIAFIXTUREREPORTS01",
+            "status": "Active",
+            "designated": true
+          }
+        ],
+        "protected": false,
+        "tags": {
+          "aegistwin": "lab"
+        }
+      },
+      {
+        "id": "lab-document-user",
+        "name": "aegistwin-lab-document-user",
+        "type": "IAM_USER",
+        "arn": "arn:aws:iam::111122223333:user/aegistwin-lab-document-user",
+        "policies": [
+          {
+            "name": "aegistwin-document-invoke",
+            "document": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "InvokeDocumentService",
+                  "Effect": "Allow",
+                  "Action": [
+                    "lambda:InvokeFunction"
+                  ],
+                  "Resource": "arn:aws:lambda:us-east-1:111122223333:function:aegistwin-lab-document-service"
+                }
+              ]
+            },
+            "kind": "inline",
+            "arn": null
+          }
+        ],
+        "trust_policy": null,
+        "access_keys": [
+          {
+            "access_key_id": "AKIAFIXTUREDOCUMENT1",
+            "status": "Active",
+            "designated": true
+          }
+        ],
+        "protected": false,
+        "tags": {
+          "aegistwin": "lab"
+        }
+      },
+      {
+        "id": "lab-analytics-role",
+        "name": "aegistwin-lab-analytics-role",
+        "type": "IAM_ROLE",
+        "arn": "arn:aws:iam::111122223333:role/aegistwin-lab-analytics-role",
+        "policies": [
+          {
+            "name": "aegistwin-analytics-read",
+            "document": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "ReadCustomerRecords",
+                  "Effect": "Allow",
+                  "Action": [
+                    "dynamodb:GetItem",
+                    "dynamodb:Query"
+                  ],
+                  "Resource": "arn:aws:dynamodb:us-east-1:111122223333:table/aegistwin-lab-customers"
+                }
+              ]
+            },
+            "kind": "inline",
+            "arn": null
+          }
+        ],
+        "trust_policy": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "SameAccountDelegation",
+              "Effect": "Allow",
+              "Principal": {
+                "AWS": "arn:aws:iam::111122223333:root"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "access_keys": [],
+        "protected": false,
+        "tags": {
+          "aegistwin": "lab"
+        }
+      },
+      {
+        "id": "lab-lambda-role",
+        "name": "aegistwin-lab-lambda-role",
+        "type": "IAM_ROLE",
+        "arn": "arn:aws:iam::111122223333:role/aegistwin-lab-lambda-role",
+        "policies": [
+          {
+            "name": "aegistwin-lambda-data",
+            "document": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "ReadDocuments",
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:GetObject"
+                  ],
+                  "Resource": "arn:aws:s3:::aegistwin-lab-sensitive-data-fx01/documents/*"
+                },
+                {
+                  "Sid": "ReadCustomerRecords",
+                  "Effect": "Allow",
+                  "Action": [
+                    "dynamodb:GetItem"
+                  ],
+                  "Resource": "arn:aws:dynamodb:us-east-1:111122223333:table/aegistwin-lab-customers"
+                },
+                {
+                  "Sid": "WriteOwnLogs",
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": "arn:aws:logs:us-east-1:111122223333:log-group:/aws/lambda/aegistwin-lab-document-service:*"
+                }
+              ]
+            },
+            "kind": "inline",
+            "arn": null
+          }
+        ],
+        "trust_policy": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "LambdaServiceOnly",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "access_keys": [],
+        "protected": true,
+        "tags": {
+          "aegistwin": "lab"
+        }
+      }
+    ],
+    "resources": [
+      {
+        "id": "aegis-sensitive-data",
+        "name": "aegistwin-lab-sensitive-data-fx01",
+        "type": "S3_BUCKET",
+        "arn": "arn:aws:s3:::aegistwin-lab-sensitive-data-fx01",
+        "criticality": 10,
+        "critical": true,
+        "protected": false,
+        "monitoring": false,
+        "objects": [
+          "documents/customer001.json",
+          "documents/customer002.json",
+          "documents/customer003.json",
+          "documents/customer004.json",
+          "documents/customer005.json"
+        ],
+        "execution_role": null,
+        "returns_data_from": [],
+        "resource_policy": null,
+        "tags": {
+          "aegistwin": "lab"
+        }
+      },
+      {
+        "id": "aegis-report-assets",
+        "name": "aegistwin-lab-report-assets-fx01",
+        "type": "S3_BUCKET",
+        "arn": "arn:aws:s3:::aegistwin-lab-report-assets-fx01",
+        "criticality": 3,
+        "critical": false,
+        "protected": false,
+        "monitoring": false,
+        "objects": [
+          "reports/report-2026-01.csv",
+          "reports/report-2026-02.csv",
+          "reports/report-2026-03.csv",
+          "reports/report-2026-04.csv",
+          "reports/report-2026-05.csv"
+        ],
+        "execution_role": null,
+        "returns_data_from": [],
+        "resource_policy": null,
+        "tags": {
+          "aegistwin": "lab"
+        }
+      },
+      {
+        "id": "aegis-cloudtrail-logs",
+        "name": "aegistwin-lab-cloudtrail-logs-fx01",
+        "type": "S3_BUCKET",
+        "arn": "arn:aws:s3:::aegistwin-lab-cloudtrail-logs-fx01",
+        "criticality": 9,
+        "critical": false,
+        "protected": true,
+        "monitoring": true,
+        "objects": [],
+        "execution_role": null,
+        "returns_data_from": [],
+        "resource_policy": null,
+        "tags": {
+          "aegistwin": "lab"
+        }
+      },
+      {
+        "id": "aegis-customers",
+        "name": "aegistwin-lab-customers",
+        "type": "DYNAMODB_TABLE",
+        "arn": "arn:aws:dynamodb:us-east-1:111122223333:table/aegistwin-lab-customers",
+        "criticality": 10,
+        "critical": true,
+        "protected": false,
+        "monitoring": false,
+        "objects": [],
+        "execution_role": null,
+        "returns_data_from": [],
+        "resource_policy": null,
+        "tags": {
+          "aegistwin": "lab"
+        }
+      },
+      {
+        "id": "aegis-document-service",
+        "name": "aegistwin-lab-document-service",
+        "type": "LAMBDA_FUNCTION",
+        "arn": "arn:aws:lambda:us-east-1:111122223333:function:aegistwin-lab-document-service",
+        "criticality": 6,
+        "critical": false,
+        "protected": false,
+        "monitoring": false,
+        "objects": [],
+        "execution_role": "lab-lambda-role",
+        "returns_data_from": [
+          {
+            "resource": "aegis-sensitive-data",
+            "action": "s3:GetObject",
+            "object_prefix": "documents/"
+          },
+          {
+            "resource": "aegis-customers",
+            "action": "dynamodb:GetItem"
+          }
+        ],
+        "resource_policy": null,
+        "tags": {
+          "aegistwin": "lab"
+        }
+      }
+    ],
+    "services": [
+      {
+        "id": "document-service",
+        "name": "Document Service",
+        "criticality": 8,
+        "identity": "lab-document-user",
+        "description": "Document user invokes the Lambda, whose execution role reads the customer document from S3 and the record from DynamoDB.",
+        "requirements": [
+          {
+            "id": "document_user_can_invoke_lambda",
+            "principal": "lab-document-user",
+            "action": "lambda:InvokeFunction",
+            "resource": "aegis-document-service",
+            "object_prefix": null,
+            "requires_active_credential": true
+          },
+          {
+            "id": "lambda_can_read_documents",
+            "principal": "lab-lambda-role",
+            "action": "s3:GetObject",
+            "resource": "aegis-sensitive-data",
+            "object_prefix": "documents/",
+            "requires_active_credential": false
+          },
+          {
+            "id": "lambda_can_read_customer_records",
+            "principal": "lab-lambda-role",
+            "action": "dynamodb:GetItem",
+            "resource": "aegis-customers",
+            "object_prefix": null,
+            "requires_active_credential": false
+          }
+        ]
+      },
+      {
+        "id": "reporting-service",
+        "name": "Reporting Service",
+        "criticality": 2,
+        "identity": "lab-reports-user",
+        "description": "Reporting user reads non-sensitive report files from the reporting bucket.",
+        "requirements": [
+          {
+            "id": "reports_user_can_read_report_assets",
+            "principal": "lab-reports-user",
+            "action": "s3:GetObject",
+            "resource": "aegis-report-assets",
+            "object_prefix": "reports/",
+            "requires_active_credential": true
+          }
+        ]
+      }
+    ],
+    "services_running": true,
+    "warnings": []
+  }
+}

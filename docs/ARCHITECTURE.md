@@ -1,0 +1,85 @@
+# Architecture
+
+## System architecture
+```mermaid
+flowchart TB
+  subgraph AWS["Isolated AWS lab account"]
+    IAM[IAM users/roles] --- S3[(S3 buckets)] --- DDB[(DynamoDB)] --- L[Lambda]
+    CT[CloudTrail] --> EB[EventBridge default bus] --> Q[SQS queue]
+  end
+  subgraph Local["Local machine"]
+    API[FastAPI backend 127.0.0.1:8000]
+    DB[(SQLite)]
+    UI[React dashboard :5173]
+  end
+  Q -- long polling --> API
+  IAM -. Boto3 discovery .-> API
+  API -- approved remediation --> IAM
+  API --- DB
+  UI -- /api (polling) --> API
+  FX[(data/fixtures + data/events)] -. fixture mode .-> API
+```
+
+## AWS lab
+Two IAM users (reports, document), two roles (analytics, Lambda execution), two application buckets (sensitive / reports) and a protected CloudTrail bucket, one DynamoDB table, one Lambda (`lab/lambda_function.py`), one trail with scoped data events, two EventBridge rules, one SQS queue, and a restricted operator user. The approved baseline policies are a single source of truth (`data/baseline_permissions.json`) rendered both by Terraform and by the backend.
+
+## Backend modules
+| Module | Responsibility |
+|---|---|
+| `core/permissions.py` | Restricted IAM evaluator (Allow/Deny/Unknown, trust, session-revocation condition) |
+| `core/twin.py` | NetworkX MultiDiGraph: nodes, CAN_ASSUME / CAN_READ / CAN_INVOKE / RUNS_AS / EXPOSES_DATA / REQUIRES edges, Cytoscape JSON |
+| `core/attack_analysis.py` | BFS over attacker edges only, bounded path enumeration, unknown-state propagation |
+| `core/dependencies.py` | Legitimate service requirement evaluation |
+| `core/threat_intelligence.py` | Normalisation, redaction, rules R01–R06, correlation, severity, MITRE |
+| `core/simulator.py` / `scoring.py` | Strategy generation, deep-copy simulation, R/D/S, ranking & explanation |
+| `core/changes.py` | ChangeOp model: apply to copy, snapshot, inverse (rollback), revision hash |
+| `core/safety.py` | Account/allowlist/tag/template checks, tokens, expiry |
+| `core/verification.py` | Fresh-discovery graph check + controlled probes with bounded retries |
+| `core/reporting.py` | JSON + HTML report |
+| `adapters/fixture.py` | Fixture discovery, state mutation, permission-engine probes (runs the real Lambda handler) |
+| `adapters/aws_*.py` | Boto3 discovery, remediation, live probes, EventBridge envelope parsing, SQS consumer |
+| `services/*` | Workflow orchestration (incident lifecycle, scenarios, reset, listener) |
+| `api/*` | Thin FastAPI routers |
+
+## Database
+`events` (unique `event_id`, indexed time/actor) · `incidents` (evidence/MITRE/analysis JSON, stage timestamps) · `simulations` (one row per strategy, revision) · `actions` (approval token, expiry, revision, planned changes, execution result, snapshot ref) · `verifications` · `operations` (recorded operator context: scenario setup, verification windows, rollback/reset previews and tokens, event-processing failures).
+
+## Event processing
+```mermaid
+sequenceDiagram
+  participant SRC as SQS / fixture replay
+  participant N as normalize()
+  participant DB as SQLite
+  participant TI as detect()
+  SRC->>N: CloudTrail record
+  N->>N: redact, resolve logical ids, scope filter
+  N->>DB: insert unless event_id exists (dedupe)
+  DB->>TI: events in [earliest new − merge window, now]
+  TI->>TI: session map, rules R01–R06, sliding window, correlation per root identity
+  TI->>DB: create / update incidents (no duplicates for already-covered evidence)
+```
+
+## Simulation workflow
+1. Load the current environment (fresh discovery) and incident context (affected identity, known sessions, observed access).
+2. Build graph, compute A0 and service status.
+3. Generate applicable strategies from the incident state.
+4. For each: deep copy → apply ops → rebuild → reachability (A1) → dependencies (D) → R, S, warnings.
+5. Rank: reject unsafe/inapplicable/unknown, prefer complete containment, ascending S, then fewer modifications / least-privilege restoration.
+6. Persist with the environment revision used.
+
+## Remediation workflow
+```mermaid
+stateDiagram-v2
+  [*] --> DETECTED
+  DETECTED --> ANALYZED
+  ANALYZED --> SIMULATED
+  SIMULATED --> APPROVED: human approval (strategy, targets, revision, expiry)
+  APPROVED --> EXECUTED: token + account + allowlist + revision + snapshot
+  APPROVED --> FAILED: partial/failed execution
+  EXECUTED --> VERIFIED: security PASS
+  EXECUTED --> PARTIALLY_CONTAINED: security FAIL with partial strategy
+  EXECUTED --> FAILED
+  VERIFIED --> CLOSED
+  EXECUTED --> ROLLED_BACK: approved rollback
+  VERIFIED --> ROLLED_BACK
+```

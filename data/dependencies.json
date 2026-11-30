@@ -1,0 +1,26 @@
+{
+  "services": [
+    {
+      "id": "document-service",
+      "name": "Document Service",
+      "criticality": 8,
+      "identity": "lab-document-user",
+      "description": "Document user invokes the Lambda, whose execution role reads the customer document from S3 and the record from DynamoDB.",
+      "requirements": [
+        {"id": "document_user_can_invoke_lambda", "principal": "lab-document-user", "action": "lambda:InvokeFunction", "resource": "aegis-document-service", "requires_active_credential": true},
+        {"id": "lambda_can_read_documents", "principal": "lab-lambda-role", "action": "s3:GetObject", "resource": "aegis-sensitive-data", "object_prefix": "documents/", "requires_active_credential": false},
+        {"id": "lambda_can_read_customer_records", "principal": "lab-lambda-role", "action": "dynamodb:GetItem", "resource": "aegis-customers", "requires_active_credential": false}
+      ]
+    },
+    {
+      "id": "reporting-service",
+      "name": "Reporting Service",
+      "criticality": 2,
+      "identity": "lab-reports-user",
+      "description": "Reporting user reads non-sensitive report files from the reporting bucket.",
+      "requirements": [
+        {"id": "reports_user_can_read_report_assets", "principal": "lab-reports-user", "action": "s3:GetObject", "resource": "aegis-report-assets", "object_prefix": "reports/", "requires_active_credential": true}
+      ]
+    }
+  ]
+}

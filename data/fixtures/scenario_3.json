@@ -1,0 +1,45 @@
+{
+  "id": "unauthorized_lambda_permission",
+  "number": 3,
+  "title": "Unauthorized policy modification and Lambda access",
+  "description": "A controlled policy deviation grants the reporting identity permission to invoke the Document Service Lambda, which returns dummy sensitive documents and customer records.",
+  "affected_identity": "lab-reports-user",
+  "critical_targets": [
+    "aegis-sensitive-data",
+    "aegis-customers"
+  ],
+  "expected_result": "Unauthorized Lambda invocation is denied while Document and Reporting services remain operational.",
+  "setup_operations": [
+    {
+      "op": "put_inline_policy",
+      "target": "lab-reports-user",
+      "policy_name": "aegistwin-scenario-lambda-invoke",
+      "document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Sid": "ScenarioInvokeDocumentService",
+            "Effect": "Allow",
+            "Action": [
+              "lambda:InvokeFunction"
+            ],
+            "Resource": "arn:aws:lambda:${region}:${account}:function:${function}"
+          }
+        ]
+      },
+      "description": "Controlled scenario deviation (lab only)"
+    }
+  ],
+  "events_file": "scenario_3_events.json",
+  "aws_activity": [
+    {
+      "identity": "reports",
+      "call": "invoke_lambda",
+      "customer_ids": [
+        "CUST001",
+        "CUST002",
+        "CUST003"
+      ]
+    }
+  ]
+}

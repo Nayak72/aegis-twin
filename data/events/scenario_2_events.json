@@ -1,0 +1,244 @@
+{
+  "dataset": "scenario_2",
+  "description": "Reporting identity assumes the analytics role and reads synthetic customer records.",
+  "labels": {
+    "expect_incident": true,
+    "scenario_id": "risky_role_assumption"
+  },
+  "note": "Synthetic CloudTrail-format records. ${...} placeholders and OFFSET+n times are rendered at replay.",
+  "records": [
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 0,
+      "userIdentity": {
+        "type": "IAMUser",
+        "principalId": "AIDAFIXTUREOPERATOR",
+        "arn": "arn:aws:iam::${account}:user/aegistwin-lab-operator",
+        "accountId": "${account}",
+        "accessKeyId": "AKIAFIXTUREOPERATOR1",
+        "userName": "aegistwin-lab-operator"
+      },
+      "eventTime": "OFFSET+0",
+      "eventSource": "iam.amazonaws.com",
+      "eventName": "PutUserPolicy",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "10.20.0.15",
+      "userAgent": "aegistwin-lab-client/1.0",
+      "requestParameters": {
+        "userName": "${reports_user}",
+        "policyName": "aegistwin-scenario-assume-analytics",
+        "policyDocument": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Sid\": \"ScenarioAssumeAnalytics\", \"Effect\": \"Allow\", \"Action\": [\"sts:AssumeRole\"], \"Resource\": \"arn:aws:iam::${account}:role/${analytics_role}\"}]}"
+      },
+      "responseElements": null,
+      "eventID": "87dac389-5c58-57d9-835c-79885ec74fdb",
+      "readOnly": false,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Management",
+      "recipientAccountId": "${account}",
+      "resources": []
+    },
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 40,
+      "userIdentity": {
+        "type": "IAMUser",
+        "principalId": "AIDAFIXTUREREPORTS",
+        "arn": "arn:aws:iam::${account}:user/${reports_user}",
+        "accountId": "${account}",
+        "accessKeyId": "AKIAFIXTUREREPORTS01",
+        "userName": "${reports_user}"
+      },
+      "eventTime": "OFFSET+40",
+      "eventSource": "sts.amazonaws.com",
+      "eventName": "AssumeRole",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "203.0.113.45",
+      "userAgent": "aegistwin-lab-client/1.0",
+      "requestParameters": {
+        "roleArn": "arn:aws:iam::${account}:role/${analytics_role}",
+        "roleSessionName": "reports-session",
+        "durationSeconds": 3600
+      },
+      "responseElements": {
+        "credentials": {
+          "accessKeyId": "ASIAFIXTURESESSION01",
+          "sessionToken": "fixture-token-redacted",
+          "expiration": "OFFSET+3640"
+        },
+        "assumedRoleUser": {
+          "arn": "arn:aws:sts::${account}:assumed-role/${analytics_role}/reports-session"
+        }
+      },
+      "eventID": "33cd9601-ad52-57ea-8a45-8e7ef1eee136",
+      "readOnly": true,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Management",
+      "recipientAccountId": "${account}",
+      "resources": []
+    },
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 50,
+      "userIdentity": {
+        "type": "AssumedRole",
+        "principalId": "AROAFIXTUREANALYTICS:reports-session",
+        "arn": "arn:aws:sts::${account}:assumed-role/${analytics_role}/reports-session",
+        "accountId": "${account}",
+        "accessKeyId": "ASIAFIXTURESESSION01",
+        "sessionContext": {
+          "sessionIssuer": {
+            "type": "Role",
+            "arn": "arn:aws:iam::${account}:role/${analytics_role}",
+            "userName": "${analytics_role}"
+          }
+        }
+      },
+      "eventTime": "OFFSET+50",
+      "eventSource": "dynamodb.amazonaws.com",
+      "eventName": "GetItem",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "203.0.113.45",
+      "userAgent": "aegistwin-lab-client/1.0",
+      "requestParameters": {
+        "tableName": "${table}",
+        "key": {
+          "customer_id": "CUST001"
+        }
+      },
+      "responseElements": null,
+      "eventID": "92aa9f44-e62d-5081-acd7-302917cda752",
+      "readOnly": true,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Data",
+      "recipientAccountId": "${account}",
+      "resources": [
+        {
+          "type": "AWS::DynamoDB::Table",
+          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
+        }
+      ]
+    },
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 53,
+      "userIdentity": {
+        "type": "AssumedRole",
+        "principalId": "AROAFIXTUREANALYTICS:reports-session",
+        "arn": "arn:aws:sts::${account}:assumed-role/${analytics_role}/reports-session",
+        "accountId": "${account}",
+        "accessKeyId": "ASIAFIXTURESESSION01",
+        "sessionContext": {
+          "sessionIssuer": {
+            "type": "Role",
+            "arn": "arn:aws:iam::${account}:role/${analytics_role}",
+            "userName": "${analytics_role}"
+          }
+        }
+      },
+      "eventTime": "OFFSET+53",
+      "eventSource": "dynamodb.amazonaws.com",
+      "eventName": "GetItem",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "203.0.113.45",
+      "userAgent": "aegistwin-lab-client/1.0",
+      "requestParameters": {
+        "tableName": "${table}",
+        "key": {
+          "customer_id": "CUST002"
+        }
+      },
+      "responseElements": null,
+      "eventID": "5e734b46-f8ae-544f-a23f-ce6b2fcc3bdf",
+      "readOnly": true,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Data",
+      "recipientAccountId": "${account}",
+      "resources": [
+        {
+          "type": "AWS::DynamoDB::Table",
+          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
+        }
+      ]
+    },
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 56,
+      "userIdentity": {
+        "type": "AssumedRole",
+        "principalId": "AROAFIXTUREANALYTICS:reports-session",
+        "arn": "arn:aws:sts::${account}:assumed-role/${analytics_role}/reports-session",
+        "accountId": "${account}",
+        "accessKeyId": "ASIAFIXTURESESSION01",
+        "sessionContext": {
+          "sessionIssuer": {
+            "type": "Role",
+            "arn": "arn:aws:iam::${account}:role/${analytics_role}",
+            "userName": "${analytics_role}"
+          }
+        }
+      },
+      "eventTime": "OFFSET+56",
+      "eventSource": "dynamodb.amazonaws.com",
+      "eventName": "Query",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "203.0.113.45",
+      "userAgent": "aegistwin-lab-client/1.0",
+      "requestParameters": {
+        "tableName": "${table}"
+      },
+      "responseElements": null,
+      "eventID": "5980ff46-7b9c-58d3-8da5-1b26b834eab9",
+      "readOnly": true,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Data",
+      "recipientAccountId": "${account}",
+      "resources": [
+        {
+          "type": "AWS::DynamoDB::Table",
+          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
+        }
+      ]
+    },
+    {
+      "eventVersion": "1.09",
+      "_offset_seconds": 59,
+      "userIdentity": {
+        "type": "AssumedRole",
+        "principalId": "AROAFIXTUREANALYTICS:reports-session",
+        "arn": "arn:aws:sts::${account}:assumed-role/${analytics_role}/reports-session",
+        "accountId": "${account}",
+        "accessKeyId": "ASIAFIXTURESESSION01",
+        "sessionContext": {
+          "sessionIssuer": {
+            "type": "Role",
+            "arn": "arn:aws:iam::${account}:role/${analytics_role}",
+            "userName": "${analytics_role}"
+          }
+        }
+      },
+      "eventTime": "OFFSET+59",
+      "eventSource": "dynamodb.amazonaws.com",
+      "eventName": "Scan",
+      "awsRegion": "${region}",
+      "sourceIPAddress": "203.0.113.45",
+      "userAgent": "aegistwin-lab-client/1.0",
+      "requestParameters": {
+        "tableName": "${table}"
+      },
+      "responseElements": null,
+      "eventID": "d67d7675-ca77-5eb6-8227-a6e38d49358b",
+      "readOnly": true,
+      "eventType": "AwsApiCall",
+      "eventCategory": "Data",
+      "recipientAccountId": "${account}",
+      "resources": [
+        {
+          "type": "AWS::DynamoDB::Table",
+          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
+        }
+      ],
+      "errorCode": "AccessDenied",
+      "errorMessage": "User is not authorized to perform this operation (fixture)"
+    }
+  ]
+}

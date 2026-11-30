@@ -1,0 +1,24 @@
+{
+  "source": "MITRE ATT&CK Enterprise (Cloud / IaaS platform). Technique IDs and names checked against https://attack.mitre.org/ at build time; re-check before citing.",
+  "techniques": [
+    {
+      "id": "T1078.004", "name": "Valid Accounts: Cloud Accounts", "tactics": ["Initial Access", "Persistence", "Privilege Escalation", "Defense Evasion"],
+      "url": "https://attack.mitre.org/techniques/T1078/004/",
+      "triggers": ["unexpected_identity_behavior", "unexpected_role_assumption"],
+      "justification": "Activity is performed with valid lab IAM credentials or role sessions but deviates from the identity's expected behaviour; consistent with misuse of a valid cloud account. This does not prove credential theft."
+    },
+    {
+      "id": "T1530", "name": "Data from Cloud Storage", "tactics": ["Collection"],
+      "url": "https://attack.mitre.org/techniques/T1530/",
+      "triggers": ["sensitive_s3_success", "lambda_exposed_storage"],
+      "justification": "Sensitive objects were retrieved from an S3 bucket (directly, or returned by a Lambda that reads the bucket) by an identity outside the expected profile."
+    },
+    {
+      "id": "T1098.003", "name": "Account Manipulation: Additional Cloud Roles", "tactics": ["Persistence", "Privilege Escalation"],
+      "url": "https://attack.mitre.org/techniques/T1098/003/",
+      "triggers": ["policy_deviation_grant"],
+      "justification": "An IAM policy attached to a lab identity was changed to grant permissions beyond the approved baseline."
+    }
+  ],
+  "unmapped_note": "Individual DynamoDB reads and Lambda invocations are not forced into a technique; they are reported as observed behaviour and as potential attack-path steps."
+}

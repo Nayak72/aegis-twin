@@ -1,0 +1,66 @@
+{
+  "description": "Approved least-privilege baseline for the AegisTwin lab. ${...} placeholders are rendered from the lab resource map (fixture baseline or Terraform outputs).",
+  "identities": {
+    "lab-reports-user": {
+      "type": "IAM_USER",
+      "inline_policies": {
+        "aegistwin-reports-read": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {"Sid": "ReadReportAssets", "Effect": "Allow", "Action": ["s3:GetObject"], "Resource": "arn:aws:s3:::${report_bucket}/reports/*"},
+            {"Sid": "ListReportAssets", "Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": "arn:aws:s3:::${report_bucket}"}
+          ]
+        }
+      }
+    },
+    "lab-document-user": {
+      "type": "IAM_USER",
+      "inline_policies": {
+        "aegistwin-document-invoke": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {"Sid": "InvokeDocumentService", "Effect": "Allow", "Action": ["lambda:InvokeFunction"], "Resource": "arn:aws:lambda:${region}:${account}:function:${function}"}
+          ]
+        }
+      }
+    },
+    "lab-analytics-role": {
+      "type": "IAM_ROLE",
+      "trust_policy": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {"Sid": "SameAccountDelegation", "Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::${account}:root"}, "Action": "sts:AssumeRole"}
+        ]
+      },
+      "inline_policies": {
+        "aegistwin-analytics-read": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {"Sid": "ReadCustomerRecords", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:Query"], "Resource": "arn:aws:dynamodb:${region}:${account}:table/${table}"}
+          ]
+        }
+      }
+    },
+    "lab-lambda-role": {
+      "type": "IAM_ROLE",
+      "trust_policy": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {"Sid": "LambdaServiceOnly", "Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"}, "Action": "sts:AssumeRole"}
+        ]
+      },
+      "inline_policies": {
+        "aegistwin-lambda-data": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {"Sid": "ReadDocuments", "Effect": "Allow", "Action": ["s3:GetObject"], "Resource": "arn:aws:s3:::${sensitive_bucket}/documents/*"},
+            {"Sid": "ReadCustomerRecords", "Effect": "Allow", "Action": ["dynamodb:GetItem"], "Resource": "arn:aws:dynamodb:${region}:${account}:table/${table}"},
+            {"Sid": "WriteOwnLogs", "Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"], "Resource": "arn:aws:logs:${region}:${account}:log-group:/aws/lambda/${function}:*"}
+          ]
+        }
+      }
+    }
+  },
+  "approved_role_assumptions": [],
+  "containment_policy_prefix": "aegistwin-containment-"
+}
