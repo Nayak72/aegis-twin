@@ -30,6 +30,7 @@ class Identity(BaseModel):
     arn: str
     policies: list[Policy] = Field(default_factory=list)
     trust_policy: dict[str, Any] | None = None
+    permissions_boundary: Policy | None = None
     access_keys: list[AccessKey] = Field(default_factory=list)
     protected: bool = False
     tags: dict[str, str] = Field(default_factory=dict)
@@ -172,6 +173,12 @@ class ResetRequest(BaseModel):
 
 class ResetPreviewRequest(BaseModel):
     reactivate_keys: bool = True
+
+
+class FeedbackRequest(BaseModel):
+    disposition: Literal["true_positive", "benign_true_positive", "false_positive"]
+    analyst: str = Field(min_length=1, max_length=80)
+    notes: str = Field(default="", max_length=1000)
 
 
 class ReplayRequest(BaseModel):

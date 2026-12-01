@@ -133,7 +133,7 @@ def _aws_like_client(settings, adapter):
     from app.main import create_app
 
     settings.mode = "aws"
-    return TestClient(create_app(settings, adapter=adapter))
+    return TestClient(create_app(settings, adapter=adapter), headers={"X-AegisTwin-Client": "tests"})
 
 
 def test_dry_run_makes_no_mutating_calls(settings):

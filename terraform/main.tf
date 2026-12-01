@@ -35,6 +35,10 @@ locals {
         "$${report_bucket}", local.names.report_bucket), "$${table}", local.names.table), "$${function}", local.names.function)
     }
   }
+  render_resource = {
+    for logical, doc in local.baseline.resource_policies : logical => replace(replace(jsonencode(doc),
+    "$${sensitive_bucket}", local.names.sensitive_bucket), "$${report_bucket}", local.names.report_bucket)
+  }
   trust_analytics = replace(jsonencode(local.baseline.identities["lab-analytics-role"].trust_policy), "$${account}", var.account_id)
   trust_lambda    = jsonencode(local.baseline.identities["lab-lambda-role"].trust_policy)
 }

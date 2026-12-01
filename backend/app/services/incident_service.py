@@ -20,7 +20,7 @@ from ..core.verification import verify as run_verification
 from ..database import session_scope
 from ..errors import ServiceError, bad_request, conflict, not_found
 from ..models import ActionRow, EventRow, IncidentRow, OperationRow, SimulationRow, VerificationRow
-from ..schemas import ApproveRequest, ChangeOp, RemediateRequest, RollbackRequest, VerifyRequest
+from ..schemas import ApproveRequest, ChangeOp, FeedbackRequest, RemediateRequest, RollbackRequest, VerifyRequest
 from .runtime import Runtime
 
 log = logging.getLogger("aegistwin.incidents")
@@ -186,7 +186,9 @@ def run_detection(rt: Runtime, since: datetime) -> dict:
             if d.get("classification") != labels.get(r.event_id):
                 d["classification"] = labels.get(r.event_id)
                 r.normalized_data_json = json.dumps(d, default=str)
-        existing = list(db.scalars(select(IncidentRow).order_by(IncidentRow.id)).all())
+        identities = sorted({d["affected_identity"] for d in drafts})
+        existing = list(db.scalars(select(IncidentRow).where(IncidentRow.affected_identity.in_(identities))
+                                   .order_by(IncidentRow.id)).all()) if identities else []
         for draft in drafts:
             ids = set(draft["supporting_event_ids"])
             # All incidents for this identity that already hold part of this evidence (newest first).
@@ -206,6 +208,7 @@ def run_detection(rt: Runtime, since: datetime) -> dict:
                 continue
             if related:  # every related incident is already contained/closed: open exactly one follow-up
                 draft = {**draft, "title": f"Follow-up: {draft['title']}"}
+            _supersede_misattributed(db, draft)
             inc = IncidentRow(status="DETECTED", mode=rt.settings.mode, detected_at=utcnow(), analysis_json="{}", title="",
                               affected_identity=draft["affected_identity"], severity="Low", severity_score=0,
                               evidence_json="{}", mitre_json="[]")
@@ -217,6 +220,27 @@ def run_detection(rt: Runtime, since: datetime) -> dict:
             created.append(inc.id)
             log.info("incident %s created: %s (%s)", inc.id, inc.title, inc.severity)
     return {"incidents_created": created, "incidents_updated": updated}
+
+
+def _supersede_misattributed(db, draft: dict) -> None:
+    """Out-of-order delivery: role-session events seen before their AssumeRole are first attributed to the role.
+
+    When a later draft re-attributes ALL of an untouched (DETECTED) incident's evidence to the identity that was issued
+    the session, that earlier incident is closed as superseded instead of remaining a duplicate.
+    """
+    ids = set(draft["supporting_event_ids"])
+    session_roles = {s["role_id"] for s in draft.get("sessions", [])}
+    if not session_roles:
+        return
+    for inc in db.scalars(select(IncidentRow).where(IncidentRow.status == "DETECTED",
+                                                    IncidentRow.affected_identity.in_(sorted(session_roles)))).all():
+        held = set(json.loads(inc.evidence_json).get("supporting_event_ids", []))
+        if held and held <= ids:
+            analysis = json.loads(inc.analysis_json or "{}")
+            analysis["superseded"] = {"reason": f"evidence re-attributed to {draft['affected_identity']} after the AssumeRole "
+                                                "event arrived (out-of-order delivery)", "at": utcnow().isoformat()}
+            inc.analysis_json = json.dumps(analysis, default=str)
+            transition(inc, "CLOSED")
 
 
 def _apply_draft(row: IncidentRow, draft: dict) -> None:
@@ -677,6 +701,59 @@ def close(rt: Runtime, incident_id: int) -> dict:
         return incident_summary(row)
 
 
+# ---------------------------------------------------------------------------------------------- analyst feedback
+def record_feedback(incident_id: int, req: FeedbackRequest) -> dict:
+    """Feedback stage of the TI lifecycle: analyst disposition, stored with the incident (latest wins, history kept)."""
+    with session_scope() as db:
+        row = db.get(IncidentRow, incident_id)
+        if row is None:
+            raise not_found(f"incident {incident_id}")
+        analysis = json.loads(row.analysis_json or "{}")
+        entry = {"disposition": req.disposition, "analyst": req.analyst, "notes": req.notes, "at": utcnow().isoformat()}
+        analysis.setdefault("analyst_feedback", []).append(entry)
+        row.analysis_json = json.dumps(analysis, default=str)
+        row.updated_at = utcnow()
+        return {"incident_id": incident_id, **entry}
+
+
+def rule_suggestions() -> dict:
+    """Documented rule-refinement candidates derived from incidents analysts marked benign or false positive.
+
+    Nothing is applied automatically: an operator reviews and edits data/expected_behavior.json.
+    """
+    ops: dict[tuple, dict] = {}
+    sources: dict[tuple, dict] = {}
+    with session_scope() as db:
+        for row in db.scalars(select(IncidentRow)).all():
+            fb = (json.loads(row.analysis_json or "{}").get("analyst_feedback") or [None])[-1]
+            if not fb or fb["disposition"] == "true_positive":
+                continue
+            ev = json.loads(row.evidence_json)
+            timeline = {t["event_id"]: t for t in ev.get("timeline", [])}
+            for e in ev.get("evidence", []):
+                if e["rule"] != "R01":
+                    continue
+                t = timeline.get(e["event_id"]) or {}
+                if "unexpected_source" in e.get("indicators", []):
+                    src = e["description"].split(" operated from ")[-1].split(",")[0] if " operated from " in e["description"] else None
+                    if src:
+                        k = (e["root"], src)
+                        s = sources.setdefault(k, {"identity": e["root"], "add_expected_source_cidr": f"{src}/32",
+                                                   "incidents": set(), "dispositions": set()})
+                        s["incidents"].add(row.id)
+                        s["dispositions"].add(fb["disposition"])
+                elif e["category"] == "unexpected_identity_behavior" and t.get("event_name"):
+                    k = (t.get("actor"), t.get("service"), t.get("event_name"), tuple(t.get("targets") or []))
+                    s = ops.setdefault(k, {"identity": t.get("actor"), "service": t.get("service"), "event_name": t.get("event_name"),
+                                           "resources": list(t.get("targets") or []), "incidents": set(), "dispositions": set()})
+                    s["incidents"].add(row.id)
+                    s["dispositions"].add(fb["disposition"])
+    fix = lambda d: {**d, "incidents": sorted(d["incidents"]), "dispositions": sorted(d["dispositions"])}  # noqa: E731
+    return {"expected_operation_candidates": [fix(v) for v in ops.values()],
+            "expected_source_candidates": [fix(v) for v in sources.values()],
+            "note": "Candidates only. Review them, then edit data/expected_behavior.json (version-controlled) and restart the backend."}
+
+
 # ---------------------------------------------------------------------------------------------- reports & metrics
 def incident_report(rt: Runtime, incident_id: int) -> dict:
     inc = get_incident(incident_id)
@@ -699,7 +776,8 @@ def metrics(rt: Runtime) -> dict:
         verifs = db.scalars(select(VerificationRow)).all()
         by_sev = {s: 0 for s in ("High", "Medium", "Low")}
         by_status: dict[str, int] = {}
-        det_lat, dec_lat = [], []
+        det_lat, dec_lat, proc_lat = [], [], []
+        labelled = {"true_positive": 0, "benign_true_positive": 0, "false_positive": 0}
         for inc in incidents:
             by_sev[inc.severity] = by_sev.get(inc.severity, 0) + 1
             by_status[inc.status] = by_status.get(inc.status, 0) + 1
@@ -707,6 +785,11 @@ def metrics(rt: Runtime) -> dict:
             st = json.loads(inc.analysis_json or "{}").get("stage_times", {})
             if ev.get("first_evidence_at"):
                 det_lat.append((as_utc(inc.detected_at) - parse_time(ev["first_evidence_at"])).total_seconds())
+            if ev.get("last_received_at") and st.get("DETECTED"):
+                proc_lat.append((parse_time(st["DETECTED"]) - parse_time(ev["last_received_at"])).total_seconds() * 1000)
+            fb = (json.loads(inc.analysis_json or "{}").get("analyst_feedback") or [None])[-1]
+            if fb:
+                labelled[fb["disposition"]] += 1
             if st.get("APPROVED"):
                 dec_lat.append((parse_time(st["APPROVED"]) - as_utc(inc.detected_at)).total_seconds())
         buckets: dict[str, dict] = {}
@@ -736,10 +819,24 @@ def metrics(rt: Runtime) -> dict:
             "event_activity": sorted(buckets.values(), key=lambda b: b["bucket"]),
             "avg_detection_latency_seconds": round(sum(det_lat) / len(det_lat), 1) if det_lat else None,
             "avg_decision_latency_seconds": round(sum(dec_lat) / len(dec_lat), 1) if dec_lat else None,
+            "avg_processing_latency_ms": round(sum(proc_lat) / len(proc_lat), 1) if proc_lat else None,
+            "delivery_delay_seconds": _delivery_delays(recent),
+            "analyst_feedback": {**labelled, "reviewed": sum(labelled.values()),
+                                 "precision": round((labelled["true_positive"] + labelled["benign_true_positive"]) / sum(labelled.values()), 3)
+                                 if sum(labelled.values()) else None},
             "recent_actions": recent_actions,
             "verifications": {"total": len(verifs), "security_pass": len([v for v in verifs if v.security_status == "PASS"]),
                               "security_fail": len([v for v in verifs if v.security_status == "FAIL"]),
                               "security_unknown": len([v for v in verifs if v.security_status == "UNKNOWN"])},
             "evaluation": json.loads(eval_path.read_text(encoding="utf-8")) if eval_path.exists() else None,
-            "latency_note": "Fixture replays rebase event times to just before ingestion; fixture latencies are not AWS measurements.",
+            "latency_note": "Processing latency (event received -> incident created) is measured in every mode. Detection latency and "
+                            "delivery delay use event timestamps: in fixture mode replays rebase them, so those are not AWS measurements.",
         }
+
+
+def _delivery_delays(rows) -> dict:
+    """Average event delivery delay (received - event time) per data source, from stored events."""
+    out: dict[str, list[float]] = {}
+    for e in rows:
+        out.setdefault(e.data_source, []).append((as_utc(e.received_at) - as_utc(e.event_time)).total_seconds())
+    return {k: round(sum(v) / len(v), 1) for k, v in out.items()}

@@ -1,5 +1,6 @@
 from fastapi import APIRouter
 
+from ..schemas import FeedbackRequest
 from ..services import incident_service as inc
 from ..services.runtime import get_runtime
 
@@ -14,6 +15,12 @@ def incidents(severity: str | None = None, status: str | None = None):
 @router.get("/{incident_id}")
 def incident(incident_id: int):
     return inc.get_incident(incident_id)
+
+
+@router.post("/{incident_id}/feedback")
+def feedback(incident_id: int, req: FeedbackRequest):
+    """Analyst disposition (Feedback stage of the threat-intelligence lifecycle)."""
+    return inc.record_feedback(incident_id, req)
 
 
 @router.post("/{incident_id}/close")

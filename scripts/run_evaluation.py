@@ -1,19 +1,26 @@
-"""Run the fixture evaluation: normal activity + four controlled scenarios, end to end through the API.
+"""Fixture evaluation of AegisTwin, end to end through the API.
 
-Each case runs in an isolated temporary database and lab state. Results are written to
-reports/evaluation/evaluation_results.{json,csv}. All values are measured from the runs - nothing is
-hardcoded. Labels are CASE-level (one labelled case = one expected incident or none).
+Three parts, all measured from runs (nothing hardcoded):
+  1. Containment cases  - the four controlled scenarios: detect -> analyze -> simulate -> approve the recommendation
+                          -> execute -> verify -> reset.
+  2. Detection cases     - labelled robustness / benign cases (normal activity, out-of-order delivery, duplicate delivery,
+                          noise, new source network, IOC source, benign burst, expected-but-denied operation).
+  3. R06 sensitivity     - burst size sweep for the Document identity (normal rate 5 per 60 s).
+
+Every case runs in an isolated temporary database and fixture lab state. Labels are CASE-level.
+Writes reports/evaluation/evaluation_results.{json,csv}.
 
 Usage:  backend/.venv/Scripts/python scripts/run_evaluation.py   (Windows)
         backend/.venv/bin/python scripts/run_evaluation.py        (macOS/Linux)
 """
 from __future__ import annotations
 
+import copy
 import csv
 import json
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,106 +30,222 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app.config import Settings  # noqa: E402
 from app.main import create_app  # noqa: E402
+from app.services.incident_service import ingest_records  # noqa: E402
+from app.services.runtime import get_runtime  # noqa: E402
+from app.services.scenario_service import render_dataset  # noqa: E402
 
-CASES = [("normal", None), ("scenario_1", "excessive_s3_access"), ("scenario_2", "risky_role_assumption"),
-         ("scenario_3", "unauthorized_lambda_permission"), ("scenario_4", "abnormal_data_collection")]
+SCENARIOS = [("scenario_1", "excessive_s3_access"), ("scenario_2", "risky_role_assumption"),
+             ("scenario_3", "unauthorized_lambda_permission"), ("scenario_4", "abnormal_data_collection")]
 
 
 def ts(s):
     return datetime.fromisoformat(s.replace("Z", "+00:00"))
 
 
-def run_case(dataset: str, scenario_id: str | None) -> dict:
+def iso(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def fresh_client() -> TestClient:
     tmp = Path(tempfile.mkdtemp(prefix="aegis-eval-"))
     settings = Settings(mode="fixture", database_url=f"sqlite:///{(tmp / 'eval.db').as_posix()}", runtime_dir=tmp / "runtime",
                         snapshot_dir=tmp / "snapshots", report_dir=tmp / "reports", fixture_dir=ROOT / "data" / "fixtures")
-    row = {"case": dataset, "expected_scenario": scenario_id or "none (normal activity)"}
-    with TestClient(create_app(settings)) as c:
-        if scenario_id is None:
-            r = c.post("/api/events/replay", json={"dataset": "normal"}).json()
-        else:
-            r = c.post(f"/api/scenarios/{scenario_id}/run").json()
-        created = r["incidents_created"]
-        row["events_ingested"] = r["stored"]
-        row["incidents_created"] = len(created)
-        incidents = [c.get(f"/api/incidents/{i}").json() for i in created]
-        match = next((i for i in incidents if i["scenario_id"] == scenario_id), None) if scenario_id else None
-        if scenario_id is None:
-            row["detection_outcome"] = "FP" if created else "TN"
-        else:
-            row["detection_outcome"] = "TP" if match else "FN"
-        inc = match or (incidents[0] if incidents else None)
-        row["detected_classification"] = inc["scenario_id"] if inc else ""
-        row["severity"] = f"{inc['severity']} ({inc['severity_score']})" if inc else ""
-        row["mitre"] = " ".join(m["id"] for m in inc["mitre"]) if inc else ""
-        row["detection_latency_s"] = round((ts(inc["detected_at"]) - ts(inc["evidence"]["first_evidence_at"])).total_seconds(), 1) if inc else ""
-        if not match:
-            for k in ("critical_before", "critical_after_actual", "risk_reduction", "recommended_strategy", "predicted_disruption",
-                      "actual_disruption", "services_preserved", "decision_time_s", "remediation", "verification", "prediction_agreement",
-                      "reset_baseline_verified"):
-                row[k] = "n/a"
+    return TestClient(create_app(settings), headers={"X-AegisTwin-Client": "evaluation"})
+
+
+# ------------------------------------------------------------------ 1. containment cases
+def containment_case(dataset: str, scenario_id: str) -> dict:
+    row = {"case": dataset, "expected": scenario_id}
+    with fresh_client() as c:
+        r = c.post(f"/api/scenarios/{scenario_id}/run").json()
+        incidents = [c.get(f"/api/incidents/{i}").json() for i in r["incidents_created"]]
+        inc = next((i for i in incidents if i["scenario_id"] == scenario_id), None)
+        row["detection_outcome"] = "TP" if inc else "FN"
+        if not inc:
             return row
-        iid = match["id"]
+        iid = inc["id"]
         a = c.post(f"/api/incidents/{iid}/analyze").json()
         s = c.post(f"/api/incidents/{iid}/simulate").json()
-        rec_id = s["recommendation"]["strategy_id"]
-        rec = next(x for x in s["strategies"] if x["result"]["strategy_id"] == rec_id)
-        ap = c.post(f"/api/incidents/{iid}/approve", json={"strategy_id": rec_id, "approved_by": "evaluation-script", "acknowledge": True}).json()
+        rec = next(x for x in s["strategies"] if x["result"]["strategy_id"] == s["recommendation"]["strategy_id"])
+        ap = c.post(f"/api/incidents/{iid}/approve", json={"strategy_id": rec["result"]["strategy_id"], "approved_by": "evaluation",
+                                                           "acknowledge": True}).json()
         ex = c.post(f"/api/incidents/{iid}/remediate", json={"action_id": ap["id"], "approval_token": ap["approval_token"]}).json()
         v = c.post(f"/api/incidents/{iid}/verify", json={}).json()
-        stages = c.get(f"/api/incidents/{iid}").json()["analysis"]["stage_times"]
-        res = v["result"]
+        det = c.get(f"/api/incidents/{iid}").json()
+        res, stages = v["result"], det["analysis"]["stage_times"]
+        partial = [x["result"]["title"] for x in s["strategies"] if x["applicable"] and not x["result"].get("simulation_only")
+                   and not x["result"]["complete_containment"]]
         row.update({
+            "severity": f"{inc['severity']} ({inc['severity_score']})",
+            "mitre": " ".join(m["id"] for m in inc["mitre"]),
+            "indicators": " ".join(inc["evidence"]["indicators"]),
+            "detection_latency_s_synthetic": round((ts(inc["detected_at"]) - ts(inc["evidence"]["first_evidence_at"])).total_seconds(), 1),
+            "processing_latency_ms": round((ts(stages["DETECTED"]) - ts(inc["evidence"]["last_received_at"])).total_seconds() * 1000, 1),
             "critical_before": len(a["analysis"]["reachable_critical"]),
             "critical_after_actual": len(res["critical_assets_still_reachable"]),
-            "risk_reduction": f"{round(rec['risk_reduction'] * 100)}%" if rec["risk_reduction"] is not None else "n/a",
+            "risk_reduction": f"{round(rec['risk_reduction'] * 100)}%",
             "recommended_strategy": rec["result"]["title"],
+            "partial_alternatives": len(partial),
             "predicted_disruption": f"{round(res['predicted_disruption'] * 100)}%",
             "actual_disruption": f"{round(res['actual_disruption'] * 100)}%" if res["actual_disruption"] is not None else "UNKNOWN",
             "services_preserved": "; ".join(sv["name"] for sv in res["services"] if sv["status"] == "PASS") or "none",
-            "decision_time_s": round((ts(stages["APPROVED"]) - ts(stages["DETECTED"])).total_seconds(), 2),
-            "remediation": ex["status"],
-            "verification": v["security_status"],
-            "prediction_agreement": res["prediction_matched"],
+            "remediation": ex["status"], "verification": v["security_status"], "prediction_agreement": res["prediction_matched"],
+            "decision_time_s_scripted": round((ts(stages["APPROVED"]) - ts(stages["DETECTED"])).total_seconds(), 2),
         })
         p = c.post("/api/lab/reset/preview", json={}).json()
-        reset = c.post("/api/lab/reset", json={"operation_token": p["operation_token"], "approved_by": "evaluation-script",
-                                                "acknowledge": True}).json()
-        row["reset_baseline_verified"] = reset["baseline_verified"]
+        row["reset_baseline_verified"] = c.post("/api/lab/reset", json={"operation_token": p["operation_token"], "approved_by": "evaluation",
+                                                                         "acknowledge": True}).json()["baseline_verified"]
     return row
 
 
+# ------------------------------------------------------------------ 2. detection cases
+def _template(rt, dataset, event_name, actor_type="IAMUser", index=0):
+    recs, _ = render_dataset(rt, dataset)
+    return [r for r in recs if r["eventName"] == event_name and r["userIdentity"]["type"] == actor_type][index]
+
+
+def _clone(rec, event_id, when, **changes):
+    r = copy.deepcopy(rec)
+    r["eventID"], r["eventTime"] = event_id, iso(when)
+    r.update(changes)
+    return r
+
+
+def detection_cases() -> list[dict]:
+    """Each case: (name, label, description, builder(rt)->list of batches, check(incidents)->bool)."""
+    now = lambda: datetime.now(timezone.utc)  # noqa: E731
+
+    def normal(rt):
+        return [render_dataset(rt, "normal")[0]]
+
+    def out_of_order(rt):
+        recs, _ = render_dataset(rt, "scenario_2")
+        late = [r for r in recs if r["userIdentity"]["type"] == "AssumedRole"]
+        return [late, [r for r in recs if r not in late]]  # session use delivered BEFORE the AssumeRole that issued it
+
+    def duplicate(rt):
+        recs, _ = render_dataset(rt, "scenario_3")
+        return [recs, copy.deepcopy(recs)]
+
+    def noisy(rt):
+        recs, _ = render_dataset(rt, "scenario_1")
+        normal_recs, _ = render_dataset(rt, "normal")
+        return [sorted(recs + normal_recs, key=lambda r: r["eventTime"])]
+
+    def new_source(rt):
+        t = _template(rt, "normal", "GetObject")
+        return [[_clone(t, "eval-newsrc-1", now() - timedelta(seconds=5), sourceIPAddress="192.0.2.44")]]
+
+    def ioc_source(rt):
+        t = _template(rt, "normal", "GetObject")
+        return [[_clone(t, "eval-ioc-1", now() - timedelta(seconds=5), sourceIPAddress="198.51.100.23")]]
+
+    def benign_burst(rt):
+        t = _template(rt, "normal", "Invoke")
+        base = now() - timedelta(seconds=40)
+        return [[_clone(t, f"eval-bb-{i}", base + timedelta(seconds=6 * i)) for i in range(5)]]
+
+    def denied_expected(rt):
+        t = _template(rt, "normal", "GetObject")
+        return [[_clone(t, "eval-denied-1", now() - timedelta(seconds=5), errorCode="AccessDenied")]]
+
+    def reports_incident(incs, **want):
+        def ok(i):
+            ev = i["evidence"]
+            return i["affected_identity"] == "lab-reports-user" and all(
+                (ev.get("scenario_id") == v if k == "scenario_id" else v in ev.get(k, [])) for k, v in want.items())
+        return any(ok(i) for i in incs if i["status"] != "CLOSED")
+
+    return [
+        ("normal_activity", "negative", "Legitimate report reads and Document Service calls", normal, lambda incs: not incs),
+        ("out_of_order_delivery", "positive", "Scenario 2 with role-session events delivered before AssumeRole", out_of_order,
+         lambda incs: any(i["scenario_id"] == "risky_role_assumption" and i["evidence"]["sessions"] for i in incs if i["status"] != "CLOSED")
+         and len([i for i in incs if i["status"] != "CLOSED"]) == 1),
+        ("duplicate_delivery", "positive", "Scenario 3 events delivered twice", duplicate,
+         lambda incs: len(incs) == 1 and incs[0]["scenario_id"] == "unauthorized_lambda_permission"),
+        ("noise_interleaved", "positive", "Scenario 1 interleaved with normal traffic", noisy,
+         lambda incs: len(incs) == 1 and incs[0]["scenario_id"] == "excessive_s3_access"),
+        ("new_source_network", "positive", "Expected operation from an unseen network", new_source,
+         lambda incs: reports_incident(incs, indicators="unexpected_source")),
+        ("ioc_source", "positive", "Expected operation from IOC-listed infrastructure", ioc_source,
+         lambda incs: reports_incident(incs, indicators="ioc_match")),
+        ("benign_burst_at_limit", "negative", "5 Document Service calls in 40 s (normal limit 5 per 60 s)", benign_burst,
+         lambda incs: not incs),
+        ("denied_expected_operation", "negative", "Expected report read that was denied once", denied_expected, lambda incs: not incs),
+    ]
+
+
+def run_detection_case(name, label, description, builder, check) -> dict:
+    with fresh_client() as c:
+        rt = get_runtime()
+        for batch in builder(rt):
+            ingest_records(rt, batch, "fixture")
+        incs = [c.get(f"/api/incidents/{i['id']}").json() for i in c.get("/api/incidents").json()]
+    passed = bool(check(incs))
+    open_incs = [i for i in incs if i["status"] != "CLOSED"]
+    if label == "positive":
+        outcome = "TP" if passed else "FN"
+    else:
+        outcome = "TN" if passed else "FP"
+    return {"case": name, "label": label, "description": description, "outcome": outcome, "check_passed": passed,
+            "open_incidents": len(open_incs), "superseded_incidents": len(incs) - len(open_incs),
+            "severities": " ".join(i["severity"] for i in open_incs),
+            "classifications": " | ".join(i["evidence"]["classification"] for i in open_incs)}
+
+
+# ------------------------------------------------------------------ 3. sensitivity
+def sensitivity() -> list[dict]:
+    rows = []
+    for n in range(2, 13):
+        with fresh_client() as c:
+            rt = get_runtime()
+            t = _template(rt, "normal", "Invoke")
+            base = datetime.now(timezone.utc) - timedelta(seconds=50)
+            ingest_records(rt, [_clone(t, f"sens-{n}-{i}", base + timedelta(seconds=(45 / max(n - 1, 1)) * i)) for i in range(n)], "fixture")
+            incs = c.get("/api/incidents").json()
+        rows.append({"invocations_in_45s": n, "incident": bool(incs), "severity": incs[0]["severity"] if incs else "",
+                     "rules": " ".join(incs[0]["rules"]) if incs else ""})
+    return rows
+
+
 def main() -> None:
-    rows = [run_case(d, s) for d, s in CASES]
-    tp = sum(r["detection_outcome"] == "TP" for r in rows)
-    fp = sum(r["detection_outcome"] == "FP" for r in rows)
-    tn = sum(r["detection_outcome"] == "TN" for r in rows)
-    fn = sum(r["detection_outcome"] == "FN" for r in rows)
-    lat = [r["detection_latency_s"] for r in rows if isinstance(r["detection_latency_s"], (int, float))]
-    detection = {
-        "true_positives": tp, "false_positives": fp, "true_negatives": tn, "false_negatives": fn,
-        "precision": round(tp / (tp + fp), 3) if tp + fp else None,
-        "recall": round(tp / (tp + fn), 3) if tp + fn else None,
+    containment = [containment_case(d, s) for d, s in SCENARIOS]
+    detection = [run_detection_case(*case) for case in detection_cases()]
+    sweep = sensitivity()
+    outcomes = [r["detection_outcome"] for r in containment] + [r["outcome"] for r in detection]
+    tp, fp, tn, fn = (outcomes.count(x) for x in ("TP", "FP", "TN", "FN"))
+    proc = [r["processing_latency_ms"] for r in containment if "processing_latency_ms" in r]
+    summary = {
+        "labelled_cases": len(outcomes), "true_positives": tp, "false_positives": fp, "true_negatives": tn, "false_negatives": fn,
+        "precision": round(tp / (tp + fp), 3) if tp + fp else None, "recall": round(tp / (tp + fn), 3) if tp + fn else None,
         "false_positive_rate": round(fp / (fp + tn), 3) if fp + tn else None,
-        "avg_detection_latency_s_fixture": round(sum(lat) / len(lat), 1) if lat else None,
+        "avg_processing_latency_ms_measured": round(sum(proc) / len(proc), 1) if proc else None,
+        "r06_first_detecting_burst": next((r["invocations_in_45s"] for r in sweep if r["incident"]), None),
     }
     out = {"generated_at": datetime.now(timezone.utc).isoformat(), "mode": "fixture", "label_level": "case",
-           "detection": detection, "cases": rows,
-           "note": "Fixture measurements on 5 small synthetic, labelled cases (case-level labels). Detection latency uses rebased "
-                   "replay timestamps and decision time reflects an automated script approval; neither is an AWS measurement, and "
-                   "the results do not imply real-world detection accuracy. AWS measurements are reported separately once run."}
+           "detection": summary, "cases": containment, "detection_cases": detection, "r06_sensitivity": sweep,
+           "note": "Fixture measurements on small synthetic, case-labelled datasets. Processing latency (received -> incident) is "
+                   "measured; detection latency uses rebased replay timestamps and decision time reflects a scripted approval. "
+                   "Results do not imply real-world detection accuracy; the rules were written with knowledge of these scenarios."}
     dest = ROOT / "reports" / "evaluation"
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "evaluation_results.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
     with open(dest / "evaluation_results.csv", "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w = csv.DictWriter(f, fieldnames=list(containment[0].keys()))
         w.writeheader()
-        w.writerows(rows)
-    print(json.dumps(detection, indent=2))
-    for r in rows:
-        print(f"{r['case']:<11} {r['detection_outcome']:<3} before={r['critical_before']} after={r['critical_after_actual']} "
-              f"R={r['risk_reduction']} D_pred={r['predicted_disruption']} D_actual={r['actual_disruption']} "
-              f"verify={r['verification']} match={r['prediction_agreement']} :: {r['recommended_strategy']}")
+        w.writerows(containment)
+    with open(dest / "detection_cases.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=list(detection[0].keys()))
+        w.writeheader()
+        w.writerows(detection)
+    print(json.dumps(summary, indent=2))
+    for r in containment:
+        print(f"{r['case']:<11} {r['detection_outcome']} before={r.get('critical_before')} after={r.get('critical_after_actual')} "
+              f"D_pred={r.get('predicted_disruption')} D_act={r.get('actual_disruption')} verify={r.get('verification')} "
+              f"match={r.get('prediction_agreement')} :: {r.get('recommended_strategy')}")
+    for r in detection:
+        print(f"{r['case']:<26} {r['label']:<8} {r['outcome']}  open={r['open_incidents']} superseded={r['superseded_incidents']} {r['severities']}")
+    print("R06 sweep:", " ".join(f"{r['invocations_in_45s']}:{'Y' if r['incident'] else '-'}" for r in sweep))
     print(f"written to {dest}")
 
 

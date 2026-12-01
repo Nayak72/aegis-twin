@@ -79,6 +79,8 @@ export default function Overview() {
               <div className="text-xs text-muted pt-2 space-y-0.5">
                 <div>Avg detection latency: {m.avg_detection_latency_seconds ?? 'n/a'} s</div>
                 <div>Avg decision latency: {m.avg_decision_latency_seconds ?? 'n/a'} s</div>
+                <div>Avg processing latency (measured): {m.avg_processing_latency_ms ?? 'n/a'} ms</div>
+                <div>Analyst-reviewed: {m.analyst_feedback?.reviewed ?? 0}{m.analyst_feedback?.precision != null ? ` · precision ${m.analyst_feedback.precision}` : ''}</div>
                 {status?.mode === 'fixture' && <div className="text-[11px]">Fixture latencies are synthetic (replayed event times).</div>}
               </div>
             </div>

@@ -15,7 +15,9 @@ async function request(method, path, body) {
   try {
     res = await fetch(`${BASE}${path}`, {
       method,
-      headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      // Custom header required by the backend for state-changing calls (CSRF guard). Any bearer token is added by the
+      // Vite dev proxy from the AEGIS_API_TOKEN environment variable, so it never ships in the browser bundle.
+      headers: { 'X-AegisTwin-Client': 'dashboard', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
       body: body !== undefined ? JSON.stringify(body) : undefined,
     })
   } catch (e) {
@@ -40,6 +42,8 @@ export const api = {
   replay: (dataset) => request('POST', '/api/events/replay', { dataset }),
   incidents: (params = {}) => request('GET', `/api/incidents?${new URLSearchParams(Object.entries(params).filter(([, v]) => v))}`),
   incident: (id) => request('GET', `/api/incidents/${id}`),
+  feedback: (id, body) => request('POST', `/api/incidents/${id}/feedback`, body),
+  ruleSuggestions: () => request('GET', '/api/threat-rules/suggestions'),
   closeIncident: (id) => request('POST', `/api/incidents/${id}/close`),
   threatRules: () => request('GET', '/api/threat-rules'),
   scenarios: () => request('GET', '/api/scenarios'),

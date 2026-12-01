@@ -1,0 +1,11 @@
+{
+  "description": "Local, curated lab threat-intelligence indicators (no external feeds or API keys). Each indicator documents its source and confidence; matches add evidence and an indicator to incidents.",
+  "indicators": [
+    {"type": "ipv4-cidr", "value": "203.0.113.0/24", "label": "Lab adversary-simulation infrastructure (RFC 5737 TEST-NET-3)",
+     "confidence": "high", "source": "AegisTwin lab intelligence", "added": "2026-11-30"},
+    {"type": "ipv4-cidr", "value": "198.51.100.0/24", "label": "Lab adversary-simulation infrastructure (RFC 5737 TEST-NET-2)",
+     "confidence": "medium", "source": "AegisTwin lab intelligence", "added": "2026-11-30"},
+    {"type": "user-agent-substring", "value": "pacu", "label": "Open-source AWS exploitation framework user agent",
+     "confidence": "medium", "source": "AegisTwin lab intelligence", "added": "2026-11-30"}
+  ]
+}

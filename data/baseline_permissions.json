@@ -7,8 +7,22 @@
         "aegistwin-reports-read": {
           "Version": "2012-10-17",
           "Statement": [
-            {"Sid": "ReadReportAssets", "Effect": "Allow", "Action": ["s3:GetObject"], "Resource": "arn:aws:s3:::${report_bucket}/reports/*"},
-            {"Sid": "ListReportAssets", "Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": "arn:aws:s3:::${report_bucket}"}
+            {
+              "Sid": "ReadReportAssets",
+              "Effect": "Allow",
+              "Action": [
+                "s3:GetObject"
+              ],
+              "Resource": "arn:aws:s3:::${report_bucket}/reports/*"
+            },
+            {
+              "Sid": "ListReportAssets",
+              "Effect": "Allow",
+              "Action": [
+                "s3:ListBucket"
+              ],
+              "Resource": "arn:aws:s3:::${report_bucket}"
+            }
           ]
         }
       }
@@ -19,7 +33,14 @@
         "aegistwin-document-invoke": {
           "Version": "2012-10-17",
           "Statement": [
-            {"Sid": "InvokeDocumentService", "Effect": "Allow", "Action": ["lambda:InvokeFunction"], "Resource": "arn:aws:lambda:${region}:${account}:function:${function}"}
+            {
+              "Sid": "InvokeDocumentService",
+              "Effect": "Allow",
+              "Action": [
+                "lambda:InvokeFunction"
+              ],
+              "Resource": "arn:aws:lambda:${region}:${account}:function:${function}"
+            }
           ]
         }
       }
@@ -29,14 +50,29 @@
       "trust_policy": {
         "Version": "2012-10-17",
         "Statement": [
-          {"Sid": "SameAccountDelegation", "Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::${account}:root"}, "Action": "sts:AssumeRole"}
+          {
+            "Sid": "SameAccountDelegation",
+            "Effect": "Allow",
+            "Principal": {
+              "AWS": "arn:aws:iam::${account}:root"
+            },
+            "Action": "sts:AssumeRole"
+          }
         ]
       },
       "inline_policies": {
         "aegistwin-analytics-read": {
           "Version": "2012-10-17",
           "Statement": [
-            {"Sid": "ReadCustomerRecords", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:Query"], "Resource": "arn:aws:dynamodb:${region}:${account}:table/${table}"}
+            {
+              "Sid": "ReadCustomerRecords",
+              "Effect": "Allow",
+              "Action": [
+                "dynamodb:GetItem",
+                "dynamodb:Query"
+              ],
+              "Resource": "arn:aws:dynamodb:${region}:${account}:table/${table}"
+            }
           ]
         }
       }
@@ -46,21 +82,92 @@
       "trust_policy": {
         "Version": "2012-10-17",
         "Statement": [
-          {"Sid": "LambdaServiceOnly", "Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"}, "Action": "sts:AssumeRole"}
+          {
+            "Sid": "LambdaServiceOnly",
+            "Effect": "Allow",
+            "Principal": {
+              "Service": "lambda.amazonaws.com"
+            },
+            "Action": "sts:AssumeRole"
+          }
         ]
       },
       "inline_policies": {
         "aegistwin-lambda-data": {
           "Version": "2012-10-17",
           "Statement": [
-            {"Sid": "ReadDocuments", "Effect": "Allow", "Action": ["s3:GetObject"], "Resource": "arn:aws:s3:::${sensitive_bucket}/documents/*"},
-            {"Sid": "ReadCustomerRecords", "Effect": "Allow", "Action": ["dynamodb:GetItem"], "Resource": "arn:aws:dynamodb:${region}:${account}:table/${table}"},
-            {"Sid": "WriteOwnLogs", "Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"], "Resource": "arn:aws:logs:${region}:${account}:log-group:/aws/lambda/${function}:*"}
+            {
+              "Sid": "ReadDocuments",
+              "Effect": "Allow",
+              "Action": [
+                "s3:GetObject"
+              ],
+              "Resource": "arn:aws:s3:::${sensitive_bucket}/documents/*"
+            },
+            {
+              "Sid": "ReadCustomerRecords",
+              "Effect": "Allow",
+              "Action": [
+                "dynamodb:GetItem"
+              ],
+              "Resource": "arn:aws:dynamodb:${region}:${account}:table/${table}"
+            },
+            {
+              "Sid": "WriteOwnLogs",
+              "Effect": "Allow",
+              "Action": [
+                "logs:CreateLogStream",
+                "logs:PutLogEvents"
+              ],
+              "Resource": "arn:aws:logs:${region}:${account}:log-group:/aws/lambda/${function}:*"
+            }
           ]
         }
       }
     }
   },
   "approved_role_assumptions": [],
-  "containment_policy_prefix": "aegistwin-containment-"
+  "containment_policy_prefix": "aegistwin-containment-",
+  "resource_policies": {
+    "aegis-sensitive-data": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Sid": "DenyInsecureTransport",
+          "Effect": "Deny",
+          "Principal": "*",
+          "Action": "s3:*",
+          "Resource": [
+            "arn:aws:s3:::${sensitive_bucket}",
+            "arn:aws:s3:::${sensitive_bucket}/*"
+          ],
+          "Condition": {
+            "Bool": {
+              "aws:SecureTransport": "false"
+            }
+          }
+        }
+      ]
+    },
+    "aegis-report-assets": {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Sid": "DenyInsecureTransport",
+          "Effect": "Deny",
+          "Principal": "*",
+          "Action": "s3:*",
+          "Resource": [
+            "arn:aws:s3:::${report_bucket}",
+            "arn:aws:s3:::${report_bucket}/*"
+          ],
+          "Condition": {
+            "Bool": {
+              "aws:SecureTransport": "false"
+            }
+          }
+        }
+      ]
+    }
+  }
 }

@@ -166,6 +166,7 @@ function IncidentDetail({ id }) {
           <Pill>detected {fmtTime(d.detected_at)}</Pill>
         </div>
         <p className="text-xs text-muted mb-3">{ev.note}</p>
+        {d.analysis.superseded && <p className="text-xs text-warn mb-3">Superseded: {d.analysis.superseded.reason}.</p>}
         <div className="grid md:grid-cols-2 gap-4 text-sm">
           <div>
             <h4 className="text-xs uppercase text-muted mb-1.5">Indicators & detection explanation</h4>
@@ -192,6 +193,7 @@ function IncidentDetail({ id }) {
               <h4 className="text-xs uppercase text-muted mb-1">Recommended investigation</h4>
               <ul className="list-disc pl-4 text-xs text-muted">{ev.recommended_investigation.map((s, i) => <li key={i}>{s}</li>)}</ul>
             </div>
+            <AnalystFeedback incident={d} />
           </div>
         </div>
       </Card>
@@ -206,6 +208,40 @@ function IncidentDetail({ id }) {
         </ol>
         {d.status !== 'DETECTED' && <button onClick={() => nav('/simulator')} className="mt-3 text-xs text-accent2 flex items-center gap-1">Continue in containment simulator <ArrowRight size={12} /></button>}
       </Card>
+    </div>
+  )
+}
+
+const DISPOSITIONS = [['true_positive', 'True positive'], ['benign_true_positive', 'Benign (expected)'], ['false_positive', 'False positive']]
+
+// Feedback stage of the threat-intelligence lifecycle: analyst disposition feeds rule-refinement suggestions.
+function AnalystFeedback({ incident }) {
+  const { bump, notify } = useApp()
+  const [analyst, setAnalyst] = useState('')
+  const [notes, setNotes] = useState('')
+  const [busy, setBusy] = useState(null)
+  const history = incident.analysis.analyst_feedback || []
+  const latest = history[history.length - 1]
+  const send = async (disposition) => {
+    setBusy(disposition)
+    try {
+      await api.feedback(incident.id, { disposition, analyst: analyst.trim(), notes })
+      notify('Analyst feedback recorded', 'success'); setNotes(''); bump()
+    } catch (e) { notify(e.message, 'error') } finally { setBusy(null) }
+  }
+  return (
+    <div>
+      <h4 className="text-xs uppercase text-muted mb-1">Analyst feedback</h4>
+      {latest && <p className="text-xs mb-1.5">Latest: <b>{latest.disposition.replaceAll('_', ' ')}</b> by {latest.analyst}{latest.notes ? ` – ${latest.notes}` : ''}</p>}
+      <div className="flex flex-wrap gap-1.5 mb-1.5">
+        <input value={analyst} onChange={(e) => setAnalyst(e.target.value)} placeholder="Analyst" aria-label="Analyst name"
+          className="rounded-md bg-side border border-line px-2 py-1 text-xs w-28" />
+        <input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Notes (optional)" aria-label="Feedback notes"
+          className="rounded-md bg-side border border-line px-2 py-1 text-xs flex-1 min-w-32" />
+      </div>
+      <div className="flex flex-wrap gap-1.5">
+        {DISPOSITIONS.map(([k, l]) => <Button key={k} className="!px-2 !py-1 !text-xs" disabled={!analyst.trim()} loading={busy === k} onClick={() => send(k)}>{l}</Button>)}
+      </div>
     </div>
   )
 }

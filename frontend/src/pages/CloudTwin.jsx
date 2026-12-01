@@ -107,7 +107,9 @@ function NodeDetails({ data, env }) {
       {data.access_keys?.length > 0 && <Row k="Access keys" v={data.access_keys.map((k) => `${k.id} ${k.status}`).join(', ')} />}
       {ident && ident.policies.map((p) => <JsonBlock key={p.name} label={`${p.kind} policy: ${p.name}`} value={p.document} />)}
       {ident?.trust_policy && <JsonBlock label="Trust policy" value={ident.trust_policy} />}
+      {ident?.permissions_boundary && <JsonBlock label={`Permissions boundary: ${ident.permissions_boundary.name}`} value={ident.permissions_boundary.document} />}
       {res?.objects?.length > 0 && <Row k="Designated objects" v={res.objects.length} />}
+      {res?.resource_policy && <JsonBlock label="Resource policy (evaluated)" value={res.resource_policy} />}
     </div>
   )
 }

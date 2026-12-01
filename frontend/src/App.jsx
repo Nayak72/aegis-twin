@@ -1,13 +1,17 @@
+import { lazy, Suspense } from 'react'
 import { Route, Routes } from 'react-router-dom'
 import Header from './components/Header'
 import Sidebar from './components/Sidebar'
+import { Loading } from './components/ui'
 import { useApp } from './context/AppContext'
-import CloudTwin from './pages/CloudTwin'
-import Overview from './pages/Overview'
-import Remediation from './pages/Remediation'
-import Reports from './pages/Reports'
-import Simulator from './pages/Simulator'
-import ThreatIntelligence from './pages/ThreatIntelligence'
+
+// Pages are code-split: Cytoscape and Recharts load only on the pages that use them.
+const Overview = lazy(() => import('./pages/Overview'))
+const CloudTwin = lazy(() => import('./pages/CloudTwin'))
+const ThreatIntelligence = lazy(() => import('./pages/ThreatIntelligence'))
+const Simulator = lazy(() => import('./pages/Simulator'))
+const Remediation = lazy(() => import('./pages/Remediation'))
+const Reports = lazy(() => import('./pages/Reports'))
 
 function Toasts() {
   const { toasts } = useApp()
@@ -26,6 +30,7 @@ export default function App() {
       <div className="flex-1 flex flex-col min-w-0 relative">
         <Header />
         <main className="flex-1 overflow-auto p-4 md:p-6">
+          <Suspense fallback={<Loading label="Loading page…" />}>
           <Routes>
             <Route path="/" element={<Overview />} />
             <Route path="/cloud-twin" element={<CloudTwin />} />
@@ -35,6 +40,7 @@ export default function App() {
             <Route path="/reports" element={<Reports />} />
             <Route path="*" element={<p className="text-muted">Page not found.</p>} />
           </Routes>
+          </Suspense>
         </main>
       </div>
       <Toasts />

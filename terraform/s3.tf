@@ -99,3 +99,17 @@ resource "aws_s3_bucket_policy" "trail" {
   bucket = aws_s3_bucket.trail.id
   policy = data.aws_iam_policy_document.trail_bucket.json
 }
+
+# Deny any non-TLS access to the application buckets. Same template as data/baseline_permissions.json
+# (resource_policies), modelled by the AegisTwin evaluator through the aws:SecureTransport condition.
+resource "aws_s3_bucket_policy" "sensitive" {
+  bucket     = aws_s3_bucket.sensitive.id
+  policy     = local.render_resource["aegis-sensitive-data"]
+  depends_on = [aws_s3_bucket_public_access_block.all]
+}
+
+resource "aws_s3_bucket_policy" "reports" {
+  bucket     = aws_s3_bucket.reports.id
+  policy     = local.render_resource["aegis-report-assets"]
+  depends_on = [aws_s3_bucket_public_access_block.all]
+}

@@ -1,6 +1,7 @@
 """AegisTwin FastAPI application (modular monolith)."""
 from __future__ import annotations
 
+import hmac
 import logging
 from contextlib import asynccontextmanager
 
@@ -49,7 +50,28 @@ def create_app(settings: Settings | None = None, adapter=None) -> FastAPI:
     app = FastAPI(title="AegisTwin API", version="1.0.0", lifespan=lifespan,
                   description="Threat intelligence-driven counterfactual containment planning for an isolated AWS lab.")
     app.add_middleware(CORSMiddleware, allow_origins=[settings.frontend_url, settings.frontend_url.replace("localhost", "127.0.0.1")],
-                       allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
+                       allow_methods=["GET", "POST"], allow_headers=["Content-Type", "X-AegisTwin-Client", "Authorization"])
+
+    @app.middleware("http")
+    async def _api_guard(request: Request, call_next):
+        """Local-API protection.
+
+        * State-changing calls must carry the X-AegisTwin-Client header. Browsers cannot add a custom header to a
+          cross-site request without a CORS preflight, which the CORS policy refuses for foreign origins - this blocks
+          drive-by requests from other websites to 127.0.0.1.
+        * If AEGIS_API_TOKEN is set, every /api call (except /api/health) also needs a matching bearer token.
+        """
+        path = request.url.path
+        if path.startswith("/api/") and path != "/api/health" and request.method != "OPTIONS":
+            if request.method not in ("GET", "HEAD") and not request.headers.get("x-aegistwin-client"):
+                return JSONResponse(status_code=403, content={"error": {"code": "client_header_required",
+                                    "message": "missing X-AegisTwin-Client header", "details": {}}})
+            if settings.api_token:
+                supplied = request.headers.get("authorization", "")
+                if not hmac.compare_digest(supplied, f"Bearer {settings.api_token}"):
+                    return JSONResponse(status_code=401, content={"error": {"code": "unauthorized",
+                                        "message": "valid bearer token required", "details": {}}})
+        return await call_next(request)
 
     @app.exception_handler(ServiceError)
     async def _service_error(_: Request, exc: ServiceError):

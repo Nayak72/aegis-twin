@@ -14,5 +14,5 @@ All checks are enforced in backend code (`backend/app/core/safety.py`, `services
 | Idempotency | Atomic `PENDING → RUNNING` claim prevents duplicate execution; tokens are single-use. |
 | Snapshots | Previous policy documents / key status saved to `snapshots/` before execution; failure aborts the remediation. No credential material is stored. |
 | Partial completion | Execution stops at first failure and is reported as PARTIAL / FAILED – never success. |
-| Runtime exposure | Backend binds to 127.0.0.1; CORS restricted to the configured frontend origin. |
+| Runtime exposure | Backend binds to 127.0.0.1; CORS restricted to the configured frontend origin. State-changing API calls require the `X-AegisTwin-Client` header, which browsers cannot add cross-site without a CORS preflight the backend refuses (CSRF guard). Optional `AEGIS_API_TOKEN` requires a bearer token on every API call; the Vite dev proxy injects it server-side so it never ships in the browser bundle. |
 | Secrets | No credentials in code, `.env.example`, SQLite, snapshots, logs or reports. Session tokens in events are redacted; access key IDs are hashed for correlation. Controlled role-session credentials obtained in a live scenario are held only in process memory. |

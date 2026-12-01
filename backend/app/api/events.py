@@ -21,7 +21,12 @@ def replay(req: ReplayRequest):
     return scenario_service.replay(get_runtime(), req.dataset)
 
 
+@router.get("/threat-rules/suggestions")
+def suggestions():
+    return inc.rule_suggestions()
+
+
 @router.get("/threat-rules")
 def threat_rules():
     return {"rules": knowledge("threat_rules.json"), "expected_behavior": knowledge("expected_behavior.json"),
-            "mitre": knowledge("mitre_mapping.json")}
+            "mitre": knowledge("mitre_mapping.json"), "iocs": knowledge("ioc.json")}

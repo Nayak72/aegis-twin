@@ -22,7 +22,7 @@ def client(settings):
 
     from app.main import create_app
 
-    with TestClient(create_app(settings)) as c:
+    with TestClient(create_app(settings), headers={"X-AegisTwin-Client": "tests"}) as c:
         yield c
 
 

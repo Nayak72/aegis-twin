@@ -19,12 +19,12 @@ A lab identity's credentials are treated as *potentially* compromised. AegisTwin
 | Lambda / service uses an identity | `RUNS_AS` (not attacker-traversable) |
 | Legitimate dependency | `REQUIRES` (not attacker-traversable) |
 
-Explicit Deny overrides Allow. Wildcards in Action/Resource are supported. The only supported Condition is `DateLessThan aws:TokenIssueTime` (AWS session revocation). Invoking Lambda never grants the caller the execution role.
+Explicit Deny in any identity policy, permission boundary or resource policy overrides Allow. Access is allowed by an identity-policy Allow that the permission boundary also allows, **or** by a resource-policy (bucket / Lambda) grant naming the principal or `*`; a grant to a role ARN applies to its sessions. Wildcards in Action/Resource are supported. Supported Conditions: `DateLessThan aws:TokenIssueTime` (AWS session revocation) and `Bool aws:SecureTransport` (requests are TLS). Invoking Lambda never grants the caller the execution role.
 
-**Unsupported → UNKNOWN**: other Conditions, NotAction/NotResource, cross-account trust, SCPs, permission boundaries, resource-policy grants (bucket / Lambda resource policies are discovered and warned about), session policies, ABAC.
+**Unsupported → UNKNOWN**: other Conditions, NotAction/NotResource/NotPrincipal, cross-account trust, SCPs, session policies, ABAC, KMS key policies, S3 ACLs.
 
 ## Known role sessions
-Sessions observed in incident evidence (successful `AssumeRole` + later use of the issued credential) become additional **starting identities**. Removing permission to assume a role does not revoke them; disabling the caller's long-term key does not revoke them. They are contained only by a role-side Deny conditioned on `aws:TokenIssueTime` (or by expiry).
+Sessions observed in incident evidence (successful `AssumeRole` + later use of the issued credential) become additional **starting identities**. Because sessions issued outside the evidence window cannot be seen, the simulator also offers *precautionary* revocation for every role the identity can assume and warns on strategies that would leave such sessions alive. Removing permission to assume a role does not revoke them; disabling the caller's long-term key does not revoke them. They are contained only by a role-side Deny conditioned on `aws:TokenIssueTime` (or by expiry).
 
 ## Supported containment mechanisms
 | Mechanism | AWS calls | Executable |

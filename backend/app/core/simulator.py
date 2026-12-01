@@ -29,6 +29,7 @@ class IncidentContext:
     sessions: list[RoleSession] = field(default_factory=list)
     observed_resources: set[str] = field(default_factory=set)
     now: datetime | None = None
+    assumable_roles: set[str] = field(default_factory=set)  # roles the affected identity can assume (filled during simulation)
 
     def start_nodes(self) -> list[str]:
         return [self.affected_identity] + [session_node_id(s) for s in self.sessions]
@@ -132,30 +133,40 @@ def generate_strategies(env: Environment, ctx: IncidentContext, lab: LabMap, bef
                                    f"Attach an explicit Deny for {acts} on the specific resources that lead to critical assets.",
                                    [user_deny], [ctx.affected_identity]))
 
-    # Session containment (revoke sessions issued before now) + combined plan
+    # Session containment (revoke sessions issued before now) + combined plan.
+    # Known sessions come from evidence; roles the identity can assume may also have UNOBSERVED sessions (e.g. issued before
+    # the evidence window or missed by event delivery), so they get a precautionary revocation option.
     active_sessions = [s for s in ctx.sessions if s.active_at(now or s.issued_at)]
+    ctx.assumable_roles = {v for _, v, d in g.edges(ctx.affected_identity, data=True)
+                           if d.get("type") == "CAN_ASSUME" and d.get("status") == "allow"} if ctx.affected_identity in g else set()
+    known_roles = {s.role_id for s in active_sessions}
+    precautionary = sorted((ctx.assumable_roles - known_roles) & REMEDIABLE_IDENTITIES)
     revoke_ops = []
-    for role_id in sorted({s.role_id for s in active_sessions}):
+    for role_id in sorted(known_roles | set(precautionary)):
         if role_id not in REMEDIABLE_IDENTITIES:
             continue
         revoke_ops.append(ChangeOp(op="put_inline_policy", target=role_id, policy_name=f"{prefix}revoke-{policy_suffix}",
                                    document=deny_policy([revoke_sessions_statement(now)]),
                                    description="Deny all actions for role sessions issued before now (AWS revoke-sessions pattern)"))
-    if active_sessions:
-        roles = ", ".join(sorted({env.identity(s.role_id).name for s in active_sessions if env.identity(s.role_id)}))
+    if active_sessions or precautionary:
+        roles = ", ".join(sorted(env.identity(o.target).name for o in revoke_ops if env.identity(o.target)))
         sid = "APPLY_TARGETED_DENY:revoke-sessions"
+        label = "known" if active_sessions else "possible unobserved"
         if revoke_ops:
-            strategies.append(Strategy(sid, "APPLY_TARGETED_DENY", f"Revoke existing sessions ({roles})",
-                                       "Attach a Deny-all policy conditioned on aws:TokenIssueTime to the role, invalidating known "
-                                       "already-issued sessions. New sessions remain possible if the caller can still assume the role.",
+            strategies.append(Strategy(sid, "APPLY_TARGETED_DENY", f"Revoke {label} sessions ({roles})",
+                                       "Attach a Deny-all policy conditioned on aws:TokenIssueTime to the role, invalidating "
+                                       f"{label} already-issued sessions. New sessions remain possible if the caller can still assume the role.",
                                        revoke_ops, [o.target for o in revoke_ops]))
             restore_first = next((s for s in strategies if s.type == "RESTORE_APPROVED_POLICY" and s.applicable
                                   and s.targets == [ctx.affected_identity]), None)
             caller_ops = restore_first.ops if restore_first else ([user_deny] if user_deny else [])
             if caller_ops:
                 how = "restore the caller's approved policy" if restore_first else "deny the caller's dangerous access"
-                strategies.append(Strategy("COMBINED:caller+revoke-sessions", "COMBINED", "Combined: contain caller + revoke sessions",
-                                           f"Combined plan: {how} AND revoke the already-issued downstream role sessions.",
+                title = "Combined: contain caller + revoke sessions" if active_sessions else                     "Combined (precautionary): contain caller + revoke possible sessions"
+                strategies.append(Strategy("COMBINED:caller+revoke-sessions", "COMBINED", title,
+                                           f"Combined plan: {how} AND revoke {label} downstream role sessions"
+                                           + ("." if active_sessions else " – guards against sessions issued before the evidence "
+                                              "window, which the model cannot see."),
                                            caller_ops + revoke_ops, sorted({o.target for o in caller_ops + revoke_ops})))
 
     # D - stop application clients (simulation-only baseline)
@@ -196,6 +207,10 @@ def simulate_strategy(env: Environment, ctx: IncidentContext, strategy: Strategy
         warnings.append(f"UNSAFE: introduces new critical exposure to {', '.join(new_exposure)}")
     if after["unknown_critical"]:
         warnings.append(f"Critical security outcome UNKNOWN for {', '.join(after['unknown_critical'])}")
+    unrevoked = ctx.assumable_roles - {o.target for o in strategy.ops if o.policy_name and "revoke" in o.policy_name}
+    if unrevoked and not strategy.stop_clients and not any(o.policy_name and "revoke" in o.policy_name for o in strategy.ops):
+        warnings.append(f"{ctx.affected_identity} can assume {', '.join(sorted(unrevoked))}: sessions issued outside the observed "
+                        "evidence would not be modelled or revoked by this strategy.")
     if strategy.type == "DISABLE_LAB_ACCESS_KEY" and ctx.sessions:
         warnings.append("Disabling a long-term access key does not revoke already-issued temporary role sessions.")
     if strategy.stop_clients:

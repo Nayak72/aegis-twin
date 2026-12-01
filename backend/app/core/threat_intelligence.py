@@ -8,6 +8,7 @@ severity, MITRE) -> dissemination (incidents/dashboard) -> feedback
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import urllib.parse
 from dataclasses import dataclass, field
@@ -191,6 +192,7 @@ class DetectionContext:
     rules: dict = field(default_factory=lambda: knowledge("threat_rules.json"))
     expected: dict = field(default_factory=lambda: knowledge("expected_behavior.json"))
     mitre: dict = field(default_factory=lambda: knowledge("mitre_mapping.json"))
+    iocs: list = field(default_factory=lambda: knowledge("ioc.json")["indicators"])
     approved_assumptions: list = field(default_factory=lambda: knowledge("baseline_permissions.json")["approved_role_assumptions"])
 
     @property
@@ -221,6 +223,25 @@ def _expected(ev: dict, profile_id: str | None, ctx: DetectionContext) -> bool:
         if all(any(fnmatchcase(t, p) for p in exp["resources"]) for t in targets):
             return True
     return False
+
+
+def _ip(value: str | None):
+    """Parse an IP; AWS-internal sources such as 'lambda.amazonaws.com' return None (not checked)."""
+    try:
+        return ipaddress.ip_address(value) if value else None
+    except ValueError:
+        return None
+
+
+def _ioc_match(ev: dict, ctx: DetectionContext) -> dict | None:
+    ip = _ip(ev.get("source_ip"))
+    agent = (ev.get("user_agent") or "").lower()
+    for ind in ctx.iocs:
+        if ind["type"] == "ipv4-cidr" and ip is not None and ip in ipaddress.ip_network(ind["value"]):
+            return ind
+        if ind["type"] == "user-agent-substring" and ind["value"].lower() in agent:
+            return ind
+    return None
 
 
 def _lambda_exposes_critical(lab_resource: str) -> bool:
@@ -271,6 +292,7 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
 
     evidence: list[dict] = []
     per_root: dict[str, list[dict]] = {}
+    seen_sources: set[tuple] = set()
 
     for ev in events:
         op = _match_operation(ev, ctx)
@@ -309,6 +331,24 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
         ev["_expected"] = expected
         targets = ev.get("target_resources") or []
         via = f" (role session issued to {root})" if ev.get("actor_type") == "AssumedRole" and root != ev.get("actor_identity") else ""
+
+        # Source context: local IOC matches and departures from the identity's expected networks (once per root+source).
+        ip = _ip(ev.get("source_ip"))
+        ioc = _ioc_match(ev, ctx)
+        if ioc and (root, "ioc", ioc["value"]) not in seen_sources:
+            seen_sources.add((root, "ioc", ioc["value"]))
+            evidence.append({"rule": "R01", "category": "known_bad_indicator", "event_id": ev["event_id"], "time": t,
+                             "root": root, "indicators": ["ioc_match"],
+                             "description": f"Source matches local indicator {ioc['value']} – {ioc['label']} "
+                                            f"(confidence {ioc['confidence']}, {ioc['source']})"})
+        cidrs = (ctx.expected["identities"].get(profile or "") or {}).get("expected_source_cidrs") or []
+        if ip is not None and cidrs and not any(ip in ipaddress.ip_network(c) for c in cidrs) \
+                and (root, "src", str(ip)) not in seen_sources:
+            seen_sources.add((root, "src", str(ip)))
+            evidence.append({"rule": "R01", "category": "unexpected_identity_behavior", "event_id": ev["event_id"], "time": t,
+                             "root": root, "indicators": ["unexpected_source"],
+                             "description": f"{ev['actor_identity']}{via} operated from {ip}, outside its expected networks "
+                                            f"({', '.join(cidrs)})"})
 
         if ev["event_name"] == "AssumeRole":
             pair = [ev.get("actor_identity"), ev.get("target_identity")]
@@ -425,6 +465,8 @@ def _build_draft(root: str, cluster: list[dict], events: list[dict], sessions: d
     supporting.sort(key=lambda e: e["event_time"])
 
     pattern = next((p for p in ctx.rules["scenario_patterns"] if set(p["requires"]) <= set(rules)), None)
+    by_indicator = next((c["classification"] for c in ctx.rules.get("indicator_classifications", [])
+                         if c["indicator"] in indicators), None)
     mitre = []
     for tech in ctx.mitre["techniques"]:
         hits = [tr for tr in tech["triggers"] if tr in categories or tr in indicators]
@@ -453,7 +495,7 @@ def _build_draft(root: str, cluster: list[dict], events: list[dict], sessions: d
         "affected_identity": root,
         "title": title,
         "scenario_id": pattern["scenario_id"] if pattern else None,
-        "classification": pattern["classification"] if pattern else "Unclassified suspicious activity",
+        "classification": pattern["classification"] if pattern else (by_indicator or "Unclassified suspicious activity"),
         "severity": severity, "severity_score": score,
         "rules": rules, "categories": categories, "indicators": indicators,
         "evidence": [{k: v for k, v in e.items() if k != "window_event_ids"} for e in cluster],
@@ -468,6 +510,7 @@ def _build_draft(root: str, cluster: list[dict], events: list[dict], sessions: d
         "mitre": mitre,
         "confidence": confidence,
         "first_evidence_at": first.isoformat(), "last_evidence_at": last.isoformat(),
+        "last_received_at": max((ev.get("received_time") or "" for ev in supporting), default=None) or None,
         "recommended_investigation": _investigation(categories, root, sess),
         "note": "Suspicious activity is not proof of credential theft; severity is a heuristic score, not a probability.",
     }

@@ -5,11 +5,19 @@ Incident history is preserved. In AWS mode with AEGIS_DRY_RUN=true nothing is ch
 """
 import argparse
 import json
+import os
 import urllib.request
 
 
+def _headers():
+    h = {"Content-Type": "application/json", "X-AegisTwin-Client": "reset-script"}
+    if os.environ.get("AEGIS_API_TOKEN"):
+        h["Authorization"] = f"Bearer {os.environ['AEGIS_API_TOKEN']}"
+    return h
+
+
 def call(api, path, body):
-    req = urllib.request.Request(f"{api}{path}", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(f"{api}{path}", data=json.dumps(body).encode(), headers=_headers())
     with urllib.request.urlopen(req) as r:
         return json.loads(r.read())
 

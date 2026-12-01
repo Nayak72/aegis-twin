@@ -61,6 +61,7 @@ class Settings:
     backend_port: int = 8000
     database_url: str = "sqlite:///./aegistwin.db"
     frontend_url: str = "http://localhost:5173"
+    api_token: str = ""  # optional; when set every /api call except /api/health needs "Authorization: Bearer <token>"
     event_poll_enabled: bool = True
     correlation_window_seconds: int = 60
     abnormal_request_threshold: int = 10
@@ -136,6 +137,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         backend_port=int(e("BACKEND_PORT", "8000")),
         database_url=db_url,
         frontend_url=e("FRONTEND_URL", "http://localhost:5173"),
+        api_token=e("AEGIS_API_TOKEN", "") or "",
         event_poll_enabled=_bool(e("EVENT_POLL_ENABLED"), True),
         correlation_window_seconds=int(e("THREAT_CORRELATION_WINDOW_SECONDS", "60")),
         abnormal_request_threshold=int(e("ABNORMAL_REQUEST_THRESHOLD", "10")),

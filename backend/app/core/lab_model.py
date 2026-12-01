@@ -138,6 +138,11 @@ def approved_trust(lab: LabMap, logical: str) -> dict | None:
     return lab.render(ident["trust_policy"]) if "trust_policy" in ident else None
 
 
+def approved_resource_policy(lab: LabMap, logical: str) -> dict | None:
+    doc = knowledge("baseline_permissions.json").get("resource_policies", {}).get(logical)
+    return lab.render(doc) if doc else None
+
+
 def containment_prefix() -> str:
     return knowledge("baseline_permissions.json")["containment_policy_prefix"]
 
@@ -178,6 +183,7 @@ def build_baseline_environment(lab: LabMap, designated_keys: dict[str, str], mod
                 {"resource": "aegis-sensitive-data", "action": "s3:GetObject", "object_prefix": "documents/"},
                 {"resource": "aegis-customers", "action": "dynamodb:GetItem"},
             ]
+        r.resource_policy = approved_resource_policy(lab, logical)
         resources.append(r)
     return Environment(mode=mode, account_id=lab.account_id, region=lab.region, identities=identities,
                        resources=resources, services=services())

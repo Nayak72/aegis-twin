@@ -59,6 +59,15 @@ sequenceDiagram
   TI->>DB: create / update incidents (no duplicates for already-covered evidence)
 ```
 
+## Detection pipeline details
+- **Scope filter → dedupe → store**: out-of-scope events are dropped, `eventID` is unique, credentials are redacted and access-key IDs hashed for correlation.
+- **Detection lock**: API replays and the SQS consumer thread never run correlation concurrently.
+- **Idempotent correlation**: drafts already covered by existing incidents are skipped; open incidents are updated; evidence arriving after containment opens exactly one follow-up incident.
+- **Out-of-order delivery**: if role-session events arrive before their `AssumeRole`, they are first attributed to the role; when the link arrives, the untouched role incident is closed as superseded.
+- **Context enrichment**: per-identity expected networks and the local IOC list (`data/ioc.json`) add evidence and indicators.
+- **Feedback**: analyst dispositions are stored on incidents and turned into reviewable suggestions for `data/expected_behavior.json`.
+- **Measured latency**: processing latency (received → incident) and per-source delivery delay are reported separately from event-time-based detection latency.
+
 ## Simulation workflow
 1. Load the current environment (fresh discovery) and incident context (affected identity, known sessions, observed access).
 2. Build graph, compute A0 and service status.

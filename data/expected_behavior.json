@@ -1,34 +1,94 @@
 {
-  "description": "Planning stage of the threat-intelligence lifecycle: expected API operations per lab identity. Patterns use shell-style wildcards against logical resource ids.",
+  "description": "Planning stage of the threat-intelligence lifecycle: expected API operations per lab identity. Patterns use shell-style wildcards against logical resource ids. expected_source_cidrs lists the networks each identity normally operates from (empty or missing = not checked).",
   "identities": {
     "lab-reports-user": {
       "expected_operations": [
-        {"event_source": "s3.amazonaws.com", "event_name": "GetObject", "resources": ["aegis-report-assets"]},
-        {"event_source": "s3.amazonaws.com", "event_name": "ListObjects*", "resources": ["aegis-report-assets"]},
-        {"event_source": "sts.amazonaws.com", "event_name": "GetCallerIdentity", "resources": ["*"]}
+        {
+          "event_source": "s3.amazonaws.com",
+          "event_name": "GetObject",
+          "resources": [
+            "aegis-report-assets"
+          ]
+        },
+        {
+          "event_source": "s3.amazonaws.com",
+          "event_name": "ListObjects*",
+          "resources": [
+            "aegis-report-assets"
+          ]
+        },
+        {
+          "event_source": "sts.amazonaws.com",
+          "event_name": "GetCallerIdentity",
+          "resources": [
+            "*"
+          ]
+        }
       ],
-      "max_operations_per_window": 6
+      "max_operations_per_window": 6,
+      "expected_source_cidrs": [
+        "10.20.0.0/16"
+      ]
     },
     "lab-document-user": {
       "expected_operations": [
-        {"event_source": "lambda.amazonaws.com", "event_name": "Invoke", "resources": ["aegis-document-service"]},
-        {"event_source": "sts.amazonaws.com", "event_name": "GetCallerIdentity", "resources": ["*"]}
+        {
+          "event_source": "lambda.amazonaws.com",
+          "event_name": "Invoke",
+          "resources": [
+            "aegis-document-service"
+          ]
+        },
+        {
+          "event_source": "sts.amazonaws.com",
+          "event_name": "GetCallerIdentity",
+          "resources": [
+            "*"
+          ]
+        }
       ],
-      "max_operations_per_window": 5
+      "max_operations_per_window": 5,
+      "expected_source_cidrs": [
+        "10.20.0.0/16"
+      ]
     },
     "lab-analytics-role": {
       "expected_operations": [],
-      "max_operations_per_window": 5
+      "max_operations_per_window": 5,
+      "expected_source_cidrs": [
+        "10.20.0.0/16"
+      ]
     },
     "lab-lambda-role": {
       "expected_operations": [
-        {"event_source": "s3.amazonaws.com", "event_name": "GetObject", "resources": ["aegis-sensitive-data"]},
-        {"event_source": "dynamodb.amazonaws.com", "event_name": "GetItem", "resources": ["aegis-customers"]},
-        {"event_source": "logs.amazonaws.com", "event_name": "*", "resources": ["*"]}
+        {
+          "event_source": "s3.amazonaws.com",
+          "event_name": "GetObject",
+          "resources": [
+            "aegis-sensitive-data"
+          ]
+        },
+        {
+          "event_source": "dynamodb.amazonaws.com",
+          "event_name": "GetItem",
+          "resources": [
+            "aegis-customers"
+          ]
+        },
+        {
+          "event_source": "logs.amazonaws.com",
+          "event_name": "*",
+          "resources": [
+            "*"
+          ]
+        }
       ],
       "max_operations_per_window": null,
       "service_role": true
     }
   },
-  "authorized_operators": ["aegistwin-lab-operator", "aegistwin-provisioner"]
+  "authorized_operators": [
+    "aegistwin-lab-operator",
+    "aegistwin-provisioner"
+  ]
 }

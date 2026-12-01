@@ -6,7 +6,9 @@ data clients), so verification reflects actual fixture-state changes.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import logging
 import io
 import json
 import threading
@@ -16,10 +18,11 @@ from pathlib import Path
 from ..config import REPO_ROOT, Settings
 from ..core.changes import apply_ops
 from ..core.lab_model import LabMap, fixture_lab_map, sample_data, utcnow
-from ..core.permissions import ALLOW, UNKNOWN, evaluate, trust_allows
+from ..core.permissions import ALLOW, UNKNOWN, authorize, principal_for, trust_allows
 from ..schemas import ChangeOp, Environment, RoleSession
 
 _lock = threading.Lock()
+log = logging.getLogger("aegistwin.fixture")
 
 
 @dataclass
@@ -53,8 +56,18 @@ class FixtureLab:
         self.state_path: Path = settings.runtime_dir / "fixture_state.json"
         self.baseline_path: Path = settings.fixture_dir / "baseline.json"
         self.designated_keys = json.loads(self.baseline_path.read_text(encoding="utf-8"))["lab"]["designated_keys"]
+        self.digest_path = self.state_path.with_suffix(".baseline-sha256")
+        digest = hashlib.sha256(self.baseline_path.read_bytes()).hexdigest()
         if not self.state_path.exists():
             self.reset_state()
+        elif not self.digest_path.exists() or self.digest_path.read_text().strip() != digest:
+            # The fixture baseline changed (e.g. regenerated fixtures). Rebuild the simulated lab state so it matches,
+            # keeping the previous state for inspection. Resource configuration is not otherwise reset-able.
+            backup = self.state_path.with_suffix(".previous.json")
+            backup.write_bytes(self.state_path.read_bytes())
+            log.warning("fixture baseline changed; simulated lab state rebuilt (previous state saved to %s)", backup.name)
+            self.reset_state()
+        self.digest_path.write_text(digest)
 
     # ---- state --------------------------------------------------------------------------
     def baseline_environment(self) -> Environment:
@@ -108,31 +121,33 @@ class FixtureLab:
             if not session.active_at(utcnow()):
                 return ProbeResult("SESSION_EXPIRED", "known role session has expired")
             role = env.identity(session.role_id)
-            policies, context, principal_arn = role.policies, {"token_issue_time": session.issued_at}, role.arn
+            principal = principal_for(role, {"token_issue_time": session.issued_at})
         else:
             ident = env.identity(spec["principal"])
             if ident is None:
                 return ProbeResult("NO_TEST_CREDENTIALS", f"no controlled test identity {spec['principal']}")
             if ident.type == "IAM_USER" and not ident.credential_active:
                 return ProbeResult("INVALID_CREDENTIAL", "designated access key is inactive (credential rejected)")
-            policies, context, principal_arn = ident.policies, {}, ident.arn
+            principal = principal_for(ident)
+        principal_arn = principal.arn
 
-        def decide(action: str, arn: str) -> str:
-            return evaluate(policies, action, arn, context).result
+        def decide(action: str, arn: str, resource=None) -> str:
+            return authorize(principal, action, arn, resource.resource_policy if resource else None,
+                             account_id=env.account_id).result
 
         kind = spec["kind"]
         if kind == "s3_get":
             res = env.resource(spec["resource"])
             if res is None or spec["key"] not in res.objects:
                 return ProbeResult("MISSING_RESOURCE", "object not found")
-            result = decide("s3:GetObject", f"{res.arn}/{spec['key']}")
+            result = decide("s3:GetObject", f"{res.arn}/{spec['key']}", res)
             if result == ALLOW:
                 data = sample_data()
                 body = data["sensitive_documents"].get(spec["key"]) or data["report_files"].get(spec["key"])
                 return ProbeResult("ALLOWED", f"GetObject {spec['key']} succeeded", {"bytes": len(json.dumps(body))})
         elif kind == "ddb_get":
             res = env.resource(spec["resource"])
-            result = decide("dynamodb:GetItem", res.arn)
+            result = decide("dynamodb:GetItem", res.arn, res)
             if result == ALLOW:
                 return ProbeResult("ALLOWED", "GetItem succeeded", {"customer_id": spec.get("customer_id", "CUST001")})
         elif kind == "assume_role":
@@ -145,7 +160,7 @@ class FixtureLab:
                 return ProbeResult("ALLOWED", f"AssumeRole {role.name} succeeded (no session retained)")
         elif kind == "invoke":
             fn = env.resource("aegis-document-service")
-            result = decide("lambda:InvokeFunction", fn.arn)
+            result = decide("lambda:InvokeFunction", fn.arn, fn)
             if result == ALLOW:
                 return self._run_lambda(env, spec.get("customer_id", "CUST001"))
         else:
@@ -156,14 +171,14 @@ class FixtureLab:
 
     def _run_lambda(self, env: Environment, customer_id: str) -> ProbeResult:
         """Run the real lab Lambda handler with in-memory clients bound to the execution role's permissions."""
-        role = env.identity("lab-lambda-role")
+        role = principal_for(env.identity("lab-lambda-role"))
         table = env.resource("aegis-customers")
         bucket = env.resource("aegis-sensitive-data")
         data = sample_data()
 
         class _Dynamo:
             def get_item(self, TableName, Key):
-                if evaluate(role.policies, "dynamodb:GetItem", table.arn).result != ALLOW:
+                if authorize(role, "dynamodb:GetItem", table.arn, table.resource_policy, account_id=env.account_id).result != ALLOW:
                     raise _FixtureAccessDenied("lambda role denied dynamodb:GetItem")
                 cid = Key["customer_id"]["S"]
                 rec = next((c for c in data["customers"] if c["customer_id"] == cid), None)
@@ -173,7 +188,7 @@ class FixtureLab:
 
         class _S3:
             def get_object(self, Bucket, Key):
-                if evaluate(role.policies, "s3:GetObject", f"{bucket.arn}/{Key}").result != ALLOW:
+                if authorize(role, "s3:GetObject", f"{bucket.arn}/{Key}", bucket.resource_policy, account_id=env.account_id).result != ALLOW:
                     raise _FixtureAccessDenied("lambda role denied s3:GetObject")
                 return {"Body": io.BytesIO(json.dumps(data["sensitive_documents"][Key]).encode())}
 

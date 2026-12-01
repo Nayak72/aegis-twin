@@ -54,6 +54,16 @@ class AwsDiscovery:
             out.append(Policy(name=a["PolicyName"], document=_doc(ver["Document"]), kind="managed", arn=a["PolicyArn"]))
         return out
 
+    def _boundary(self, iam, entity: dict) -> Policy | None:
+        """Fetch the permissions boundary document (managed policy) if one is attached."""
+        pb = entity.get("PermissionsBoundary")
+        if not pb:
+            return None
+        arn = pb["PermissionsBoundaryArn"]
+        pol = iam.get_policy(PolicyArn=arn)["Policy"]
+        ver = iam.get_policy_version(PolicyArn=arn, VersionId=pol["DefaultVersionId"])["PolicyVersion"]
+        return Policy(name=pol["PolicyName"], document=_doc(ver["Document"]), kind="managed", arn=arn)
+
     def _discover(self) -> Environment:
         iam = self._client("iam")
         warnings: list[str] = []
@@ -69,17 +79,15 @@ class AwsDiscovery:
                 keys = [AccessKey(access_key_id=k["AccessKeyId"], status=k["Status"],
                                   designated=k["AccessKeyId"] == self.designated_keys.get(logical))
                         for k in iam.list_access_keys(UserName=name)["AccessKeyMetadata"]]
-                if user.get("PermissionsBoundary"):
-                    warnings.append(f"{logical}: permissions boundary present - not modelled")
-                ident = Identity(id=logical, name=name, type="IAM_USER", arn=user["Arn"], policies=policies, access_keys=keys, tags=tags)
+                ident = Identity(id=logical, name=name, type="IAM_USER", arn=user["Arn"], policies=policies, access_keys=keys, tags=tags,
+                                 permissions_boundary=self._boundary(iam, user))
             else:
                 role = iam.get_role(RoleName=name)["Role"]
                 policies = [Policy(name=p, document=_doc(iam.get_role_policy(RoleName=name, PolicyName=p)["PolicyDocument"]))
                             for p in iam.list_role_policies(RoleName=name)["PolicyNames"]]
                 policies += self._managed(iam, iam.list_attached_role_policies(RoleName=name)["AttachedPolicies"])
-                if role.get("PermissionsBoundary"):
-                    warnings.append(f"{logical}: permissions boundary present - not modelled")
-                ident = Identity(id=logical, name=name, type="IAM_ROLE", arn=role["Arn"], policies=policies,
+                ident = Identity(permissions_boundary=self._boundary(iam, role),
+                                 id=logical, name=name, type="IAM_ROLE", arn=role["Arn"], policies=policies,
                                  trust_policy=_doc(role["AssumeRolePolicyDocument"]), tags=_tags(role.get("Tags")),
                                  protected=logical == "lab-lambda-role")
             if ident.arn != self.lab.arn(logical):
@@ -105,8 +113,6 @@ class AwsDiscovery:
                     r.objects = sorted(o["Key"] for o in s3.list_objects_v2(Bucket=name, Prefix=prefix).get("Contents", []))
                 try:
                     r.resource_policy = _doc(s3.get_bucket_policy(Bucket=name)["Policy"])
-                    if not r.monitoring:
-                        warnings.append(f"{logical}: bucket policy present; only identity policies are modelled for access")
                 except ClientError as exc:
                     if exc.response["Error"]["Code"] != "NoSuchBucketPolicy":
                         raise
@@ -128,7 +134,6 @@ class AwsDiscovery:
                 ]
                 try:
                     r.resource_policy = _doc(lam.get_policy(FunctionName=name)["Policy"])
-                    warnings.append(f"{logical}: Lambda resource policy present; cross-principal grants are not modelled")
                 except ClientError as exc:
                     if exc.response["Error"]["Code"] != "ResourceNotFoundException":
                         raise

@@ -9,6 +9,13 @@ export default defineConfig({
   server: {
     host: 'localhost',
     port: 5173,
-    proxy: { '/api': { target: process.env.AEGIS_BACKEND || 'http://127.0.0.1:8000', changeOrigin: true } },
+    proxy: {
+      '/api': {
+        target: process.env.AEGIS_BACKEND || 'http://127.0.0.1:8000',
+        changeOrigin: true,
+        // Optional API token injected server-side by the dev proxy (never bundled into browser code).
+        headers: process.env.AEGIS_API_TOKEN ? { Authorization: `Bearer ${process.env.AEGIS_API_TOKEN}` } : {},
+      },
+    },
   },
 })

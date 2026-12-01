@@ -63,6 +63,7 @@
           }
         ],
         "trust_policy": null,
+        "permissions_boundary": null,
         "access_keys": [
           {
             "access_key_id": "AKIAFIXTUREREPORTS01",
@@ -101,6 +102,7 @@
           }
         ],
         "trust_policy": null,
+        "permissions_boundary": null,
         "access_keys": [
           {
             "access_key_id": "AKIAFIXTUREDOCUMENT1",
@@ -152,6 +154,7 @@
             }
           ]
         },
+        "permissions_boundary": null,
         "access_keys": [],
         "protected": false,
         "tags": {
@@ -213,6 +216,7 @@
             }
           ]
         },
+        "permissions_boundary": null,
         "access_keys": [],
         "protected": true,
         "tags": {
@@ -239,7 +243,26 @@
         ],
         "execution_role": null,
         "returns_data_from": [],
-        "resource_policy": null,
+        "resource_policy": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "DenyInsecureTransport",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:*",
+              "Resource": [
+                "arn:aws:s3:::aegistwin-lab-sensitive-data-fx01",
+                "arn:aws:s3:::aegistwin-lab-sensitive-data-fx01/*"
+              ],
+              "Condition": {
+                "Bool": {
+                  "aws:SecureTransport": "false"
+                }
+              }
+            }
+          ]
+        },
         "tags": {
           "aegistwin": "lab"
         }
@@ -262,7 +285,26 @@
         ],
         "execution_role": null,
         "returns_data_from": [],
-        "resource_policy": null,
+        "resource_policy": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "DenyInsecureTransport",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:*",
+              "Resource": [
+                "arn:aws:s3:::aegistwin-lab-report-assets-fx01",
+                "arn:aws:s3:::aegistwin-lab-report-assets-fx01/*"
+              ],
+              "Condition": {
+                "Bool": {
+                  "aws:SecureTransport": "false"
+                }
+              }
+            }
+          ]
+        },
         "tags": {
           "aegistwin": "lab"
         }

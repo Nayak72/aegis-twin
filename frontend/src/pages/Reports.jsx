@@ -17,6 +17,7 @@ export default function Reports() {
   const { tick, notify, selectedIncident, setSelectedIncident } = useApp()
   const incidents = useApi(() => api.incidents(), [tick])
   const metrics = useApi(() => api.metrics(), [tick])
+  const suggestions = useApi(() => api.ruleSuggestions(), [tick])
   const report = useApi(() => (selectedIncident ? api.report(selectedIncident) : Promise.resolve(null)), [selectedIncident, tick])
   const [busy, setBusy] = useState(false)
   const r = report.data
@@ -90,8 +91,30 @@ export default function Reports() {
             <table className="w-full text-xs"><thead className="text-muted text-left"><tr>{Object.keys(ev.cases[0]).map((k) => <th key={k} className="py-1 pr-2 font-medium">{k}</th>)}</tr></thead>
               <tbody>{ev.cases.map((c, i) => <tr key={i} className="border-t border-line/60">{Object.keys(ev.cases[0]).map((k) => <td key={k} className="py-1 pr-2">{String(c[k] ?? '')}</td>)}</tr>)}</tbody></table>
           </div>
+          {ev.detection_cases && (<>
+            <h4 className="text-xs uppercase text-muted mt-4 mb-1">Detection robustness cases</h4>
+            <div className="overflow-auto">
+              <table className="w-full text-xs"><thead className="text-muted text-left"><tr><th className="py-1 pr-2 font-medium">Case</th><th className="pr-2 font-medium">Label</th><th className="pr-2 font-medium">Outcome</th><th className="pr-2 font-medium">Open incidents</th><th className="pr-2 font-medium">Superseded</th><th className="font-medium">Description</th></tr></thead>
+                <tbody>{ev.detection_cases.map((c) => <tr key={c.case} className="border-t border-line/60"><td className="py-1 pr-2">{c.case}</td><td className="pr-2">{c.label}</td><td className={`pr-2 font-medium ${['TP', 'TN'].includes(c.outcome) ? 'text-ok' : 'text-bad'}`}>{c.outcome}</td><td className="pr-2">{c.open_incidents} {c.severities}</td><td className="pr-2">{c.superseded_incidents}</td><td className="text-muted">{c.description}</td></tr>)}</tbody></table>
+            </div>
+          </>)}
+          {ev.r06_sensitivity && (<>
+            <h4 className="text-xs uppercase text-muted mt-4 mb-1">R06 sensitivity – Document Service calls within 45 s (normal limit 5 / 60 s)</h4>
+            <div className="flex flex-wrap gap-1">{ev.r06_sensitivity.map((r) => (
+              <span key={r.invocations_in_45s} className={`rounded border px-2 py-1 text-xs ${r.incident ? 'border-bad/50 text-red-300' : 'border-line text-muted'}`}>
+                {r.invocations_in_45s} calls: {r.incident ? `alert (${r.severity})` : 'no alert'}</span>))}</div>
+          </>)}
           <p className="text-xs text-muted mt-2">{ev.note}</p>
         </>)}
+      </Card>
+      <Card title="Rule refinement suggestions" subtitle="Feedback loop: derived from incidents analysts marked benign or false positive. Nothing is applied automatically.">
+        {suggestions.data && (suggestions.data.expected_operation_candidates.length || suggestions.data.expected_source_candidates.length) ? (
+          <div className="text-xs space-y-1">
+            {suggestions.data.expected_source_candidates.map((s, i) => <div key={`s${i}`}>Add <span className="mono">{s.add_expected_source_cidr}</span> to <b>{s.identity}</b> expected_source_cidrs <span className="text-muted">(incidents {s.incidents.join(', ')}; {s.dispositions.join(', ')})</span></div>)}
+            {suggestions.data.expected_operation_candidates.map((s, i) => <div key={`o${i}`}>Add expected operation <b>{s.service}:{s.event_name}</b> on {s.resources.join(', ') || '*'} for <b>{s.identity}</b> <span className="text-muted">(incidents {s.incidents.join(', ')})</span></div>)}
+            <p className="text-muted pt-1">{suggestions.data.note}</p>
+          </div>
+        ) : <EmptyState title="No suggestions yet">Record analyst feedback on incidents (Threat Intelligence page).</EmptyState>}
       </Card>
     </div>
   )
