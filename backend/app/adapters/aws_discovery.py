@@ -89,7 +89,8 @@ class AwsDiscovery:
                 ident = Identity(permissions_boundary=self._boundary(iam, role),
                                  id=logical, name=name, type="IAM_ROLE", arn=role["Arn"], policies=policies,
                                  trust_policy=_doc(role["AssumeRolePolicyDocument"]), tags=_tags(role.get("Tags")),
-                                 protected=logical == "lab-lambda-role")
+                                 protected=logical == "lab-lambda-role",
+                                 last_used=(role.get("RoleLastUsed") or {}).get("LastUsedDate"))
             if ident.arn != self.lab.arn(logical):
                 raise DiscoveryError(f"{logical}: discovered ARN {ident.arn} does not match expected {self.lab.arn(logical)}")
             warnings += unsupported_policy_warnings(ident, self.lab.account_id)
@@ -141,5 +142,30 @@ class AwsDiscovery:
                 raise DiscoveryError(f"{logical}: discovered ARN {r.arn} does not match expected {self.lab.arn(logical)}")
             resources.append(r)
 
+        scps, scp_warning = self._scps()
+        if scp_warning:
+            warnings.append(scp_warning)
         return Environment(mode="aws", account_id=self.lab.account_id, region=self.lab.region, discovered_at=utcnow(),
-                           identities=identities, resources=resources, services=services(), warnings=warnings)
+                           identities=identities, resources=resources, services=services(), scps=scps, warnings=warnings)
+
+    def _scps(self) -> tuple[list[Policy], str | None]:
+        """Service control policies attached directly to the lab account (if it is in an Organization).
+
+        Only directly attached SCPs are read (OU-inherited ones need management-account access); absence of
+        permission is reported as a warning, never as "no SCPs".
+        """
+        org = self._client("organizations")
+        try:
+            listed = org.list_policies_for_target(TargetId=self.lab.account_id, Filter="SERVICE_CONTROL_POLICY")["Policies"]
+            out = []
+            for p in listed:
+                if p.get("AwsManaged") and p["Name"] == "FullAWSAccess":
+                    continue  # allow-all default SCP: no effect
+                content = org.describe_policy(PolicyId=p["Id"])["Policy"]["Content"]
+                out.append(Policy(name=f"scp:{p['Name']}", document=_doc(content), kind="managed", arn=p.get("Arn")))
+            return out, None
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code")
+            if code == "AWSOrganizationsNotInUseException":
+                return [], None
+            return [], f"SCPs could not be read ({code}); organisation guardrails are not modelled"

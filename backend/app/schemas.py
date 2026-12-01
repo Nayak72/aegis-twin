@@ -31,6 +31,7 @@ class Identity(BaseModel):
     policies: list[Policy] = Field(default_factory=list)
     trust_policy: dict[str, Any] | None = None
     permissions_boundary: Policy | None = None
+    last_used: datetime | None = None  # roles: RoleLastUsed from discovery (unobserved sessions are plausible if recent)
     access_keys: list[AccessKey] = Field(default_factory=list)
     protected: bool = False
     tags: dict[str, str] = Field(default_factory=dict)
@@ -93,6 +94,8 @@ class RoleSession(BaseModel):
     issued_at: datetime
     expires_at: datetime | None = None
     source_event_id: str | None = None
+    session_name: str | None = None
+    session_policy: dict[str, Any] | None = None  # inline session policy passed to AssumeRole, if observed
 
     def active_at(self, now: datetime) -> bool:
         return self.expires_at is None or now < self.expires_at
@@ -107,6 +110,7 @@ class Environment(BaseModel):
     resources: list[Resource]
     services: list[Service] = Field(default_factory=list)
     services_running: bool = True
+    scps: list[Policy] = Field(default_factory=list)  # service control policies that apply to the lab account
     warnings: list[str] = Field(default_factory=list)
 
     def identity(self, logical_id: str) -> Identity | None:
@@ -118,8 +122,8 @@ class Environment(BaseModel):
 
 class ChangeOp(BaseModel):
     """A single, reviewable configuration change on a lab identity."""
-    op: Literal["put_inline_policy", "delete_inline_policy", "set_access_key_status", "put_trust_policy"]
-    target: str  # logical identity id
+    op: Literal["put_inline_policy", "delete_inline_policy", "set_access_key_status", "put_trust_policy", "put_resource_policy"]
+    target: str  # logical identity id (or logical bucket id for put_resource_policy)
     policy_name: str | None = None
     document: dict[str, Any] | None = None
     access_key_id: str | None = None

@@ -68,6 +68,12 @@ sequenceDiagram
 - **Feedback**: analyst dispositions are stored on incidents and turned into reviewable suggestions for `data/expected_behavior.json`.
 - **Measured latency**: processing latency (received → incident) and per-source delivery delay are reported separately from event-time-based detection latency.
 
+## Model checks and data-driven inputs
+- **Observed usage** (`core/usage.py`): distinct successful operations from the event history (excluding incident evidence) are re-authorized against each strategy's predicted environment.
+- **Oracle** (AWS mode): first-hop permissions of every critical path are re-evaluated with `iam:SimulatePrincipalPolicy`; agreement is stored with the analysis.
+- **Monitoring health** (AWS mode): trail logging, EventBridge rule state and SQS backlog at `/api/monitoring/health`.
+- **Threshold suggestions**: busiest non-incident window per identity vs the configured R06 limit, at `/api/threat-rules/suggestions`.
+
 ## Simulation workflow
 1. Load the current environment (fresh discovery) and incident context (affected identity, known sessions, observed access).
 2. Build graph, compute A0 and service status.

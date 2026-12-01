@@ -5,7 +5,7 @@ import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAx
 import { api } from '../api/client'
 import MetricCard from '../components/MetricCard'
 import SeverityBadge from '../components/SeverityBadge'
-import { Button, Card, EmptyState, ErrorBox, IncidentStatus, Loading, PageHeader, fmtClock } from '../components/ui'
+import { Button, Card, EmptyState, ErrorBox, IncidentStatus, Loading, PageHeader, StatusBadge, fmtClock } from '../components/ui'
 import { useApp } from '../context/AppContext'
 import { useApi } from '../hooks/usePolling'
 
@@ -18,6 +18,7 @@ export default function Overview() {
   const incidents = useApi(() => api.incidents(), [tick], 5000)
   const scenarios = useApi(() => api.scenarios(), [])
   const env = useApi(() => api.environment(), [tick])
+  const health = useApi(() => api.monitoringHealth(), [tick], 30000)
   const [running, setRunning] = useState(null)
   const m = metrics.data
 
@@ -114,6 +115,11 @@ export default function Overview() {
                 <div key={k} className="flex justify-between gap-3"><dt className="text-muted">{k}</dt><dd className="text-right">{String(v ?? '—')}</dd></div>
               ))}
               <p className="text-[11px] text-muted pt-1">{status.monitoring.note}</p>
+              {health.data?.checks?.length > 0 && (
+                <ul className="pt-1 space-y-0.5">{health.data.checks.map((c) => (
+                  <li key={c.check} className="flex justify-between gap-2 text-xs"><span className="text-muted">{c.check}</span><StatusBadge status={c.status} label={c.detail} /></li>))}
+                </ul>
+              )}
             </dl>
           ) : <Loading />}
         </Card>

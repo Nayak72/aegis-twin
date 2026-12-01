@@ -68,6 +68,15 @@ export default function Simulator() {
                   <h4 className="text-xs uppercase text-muted mb-1">Potential attack paths</h4>
                   <ul className="text-xs space-y-1.5">{analysis.paths.map((p, i) => <li key={i}>{p.labels.join(' → ')} <span className="text-muted">· {p.evidence}</span></li>)}</ul>
                   <p className="text-[11px] text-muted mt-2">{analysis.note}</p>
+                  {inc.data?.analysis?.oracle && (
+                    <div className="mt-2 text-[11px]">
+                      <span className="text-muted">Independent check (AWS IAM policy simulator): </span>
+                      {inc.data.analysis.oracle.available
+                        ? (inc.data.analysis.oracle.agreement == null ? 'no checkable hops'
+                          : <span className={inc.data.analysis.oracle.agreement === 1 ? 'text-ok' : 'text-bad'}>{Math.round(inc.data.analysis.oracle.agreement * 100)}% agreement on {inc.data.analysis.oracle.results.length} permission(s)</span>)
+                        : <span className="text-muted">{inc.data.analysis.oracle.reason}</span>}
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -117,6 +126,14 @@ export default function Simulator() {
                   <div className="text-xs space-y-1 mb-3">
                     <div><span className="text-muted">Predicted broken services: </span>{chosen.result.services_affected?.join(', ') || 'none'}</div>
                     <div><span className="text-muted">Predicted preserved services: </span>{chosen.result.services_preserved?.join(', ') || 'none'}</div>
+                    {chosen.result.observed_usage && (
+                      <div><span className="text-muted">Observed legitimate usage: </span>
+                        {chosen.result.observed_usage.checked === 0 ? 'no history yet'
+                          : chosen.result.observed_usage.broken.length
+                            ? <span className="text-warn">{chosen.result.observed_usage.broken.length} of {chosen.result.observed_usage.checked} distinct operation(s) would be denied – {chosen.result.observed_usage.broken.join('; ')}</span>
+                            : <span className="text-ok">all {chosen.result.observed_usage.checked} observed operation(s) still allowed</span>}
+                      </div>
+                    )}
                     <div><span className="text-muted">Residual paths: </span>{chosen.result.residual_paths?.map((p) => p.join(' → ')).join('; ') || 'none'}</div>
                     {chosen.result.safety_warnings?.map((w, i) => <div key={i} className="text-warn">⚠ {w}</div>)}
                   </div>

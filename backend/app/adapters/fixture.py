@@ -113,6 +113,13 @@ class FixtureLab:
         self._save(env)
         return results
 
+    # ---- monitoring / oracle ---------------------------------------------------------------
+    def monitoring_health(self) -> dict:
+        return {"mode": "fixture", "checks": [], "note": "Fixture mode replays recorded events; there is no live trail, rule or queue to check."}
+
+    def oracle_check(self, items: list[dict]) -> dict:
+        return {"available": False, "reason": "The AWS IAM policy simulator is only available in AWS mode.", "results": []}
+
     # ---- verification probes -------------------------------------------------------------
     def probe(self, spec: dict) -> ProbeResult:
         env = self._load()
@@ -121,19 +128,19 @@ class FixtureLab:
             if not session.active_at(utcnow()):
                 return ProbeResult("SESSION_EXPIRED", "known role session has expired")
             role = env.identity(session.role_id)
-            principal = principal_for(role, {"token_issue_time": session.issued_at})
+            principal = principal_for(role, {"token_issue_time": session.issued_at}, env=env, session=session)
         else:
             ident = env.identity(spec["principal"])
             if ident is None:
                 return ProbeResult("NO_TEST_CREDENTIALS", f"no controlled test identity {spec['principal']}")
             if ident.type == "IAM_USER" and not ident.credential_active:
                 return ProbeResult("INVALID_CREDENTIAL", "designated access key is inactive (credential rejected)")
-            principal = principal_for(ident)
+            principal = principal_for(ident, env=env)
         principal_arn = principal.arn
 
         def decide(action: str, arn: str, resource=None) -> str:
             return authorize(principal, action, arn, resource.resource_policy if resource else None,
-                             account_id=env.account_id).result
+                             account_id=env.account_id, resource_tags=resource.tags if resource else None).result
 
         kind = spec["kind"]
         if kind == "s3_get":
@@ -154,7 +161,7 @@ class FixtureLab:
             role = env.identity(spec["role"])
             result = decide("sts:AssumeRole", role.arn)
             if result == ALLOW:
-                trust = trust_allows(role, principal_arn, env.account_id)
+                trust = trust_allows(role, principal_arn, env.account_id, principal.context)
                 result = trust if trust in (ALLOW, UNKNOWN) else "DENY"
             if result == ALLOW:
                 return ProbeResult("ALLOWED", f"AssumeRole {role.name} succeeded (no session retained)")
@@ -171,7 +178,7 @@ class FixtureLab:
 
     def _run_lambda(self, env: Environment, customer_id: str) -> ProbeResult:
         """Run the real lab Lambda handler with in-memory clients bound to the execution role's permissions."""
-        role = principal_for(env.identity("lab-lambda-role"))
+        role = principal_for(env.identity("lab-lambda-role"), env=env)
         table = env.resource("aegis-customers")
         bucket = env.resource("aegis-sensitive-data")
         data = sample_data()

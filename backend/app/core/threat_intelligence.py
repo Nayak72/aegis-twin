@@ -17,11 +17,12 @@ from fnmatch import fnmatchcase
 from typing import Any
 
 from ..schemas import RoleSession
-from .lab_model import LabMap, approved_policies, approved_trust, as_utc, containment_prefix, knowledge
+from .lab_model import LabMap, approved_policies, approved_resource_policy, approved_trust, as_utc, containment_prefix, knowledge
 
 SERVICE_SHORT = {"s3.amazonaws.com": "S3", "dynamodb.amazonaws.com": "DynamoDB", "lambda.amazonaws.com": "Lambda",
                  "iam.amazonaws.com": "IAM", "sts.amazonaws.com": "STS", "logs.amazonaws.com": "CloudWatch Logs"}
 IAM_POLICY_EVENTS = {"PutUserPolicy", "PutRolePolicy", "DeleteUserPolicy", "DeleteRolePolicy", "UpdateAssumeRolePolicy"}
+BUCKET_POLICY_EVENTS = {"PutBucketPolicy", "DeleteBucketPolicy"}
 SENSITIVE_KEYS = {"secretAccessKey", "sessionToken", "password", "SecretAccessKey", "SessionToken"}
 
 
@@ -91,7 +92,7 @@ def normalize(record: dict, lab: LabMap, received: datetime, data_source: str) -
     target_identity = None
     object_key = None
     policy_name = rp.get("policyName")
-    policy_doc = _policy_document(rp.get("policyDocument"))
+    policy_doc = _policy_document(rp.get("policyDocument") or rp.get("bucketPolicy"))
     src = record.get("eventSource", "")
     name = record.get("eventName", "")
     if src == "s3.amazonaws.com":
@@ -151,6 +152,8 @@ def normalize(record: dict, lab: LabMap, received: datetime, data_source: str) -
         "credential_ref": credential_ref(ui.get("accessKeyId")),
         "issued_credential_ref": issued_cred,
         "session_duration": rp.get("durationSeconds"),
+        "role_session_name": rp.get("roleSessionName"),
+        "session_policy": _policy_document(rp.get("policy")),
         "target_identity": target_identity,
         "target_resources": targets,
         "object_key": object_key,
@@ -283,7 +286,8 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
             duration = int(ev.get("session_duration") or 3600)
             sessions[ev["issued_credential_ref"]] = {
                 "role_id": ev.get("target_identity"), "issued_to": ev.get("actor_identity"), "issued_at": issued,
-                "expires_at": issued + timedelta(seconds=duration), "event_id": ev["event_id"]}
+                "expires_at": issued + timedelta(seconds=duration), "event_id": ev["event_id"],
+                "session_name": ev.get("role_session_name"), "session_policy": ev.get("session_policy")}
 
     def root_of(ev: dict) -> str | None:
         if ev.get("actor_type") == "AssumedRole" and ev.get("credential_ref") in sessions:
@@ -304,6 +308,28 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
             labels[ev["event_id"]] = "observed"
         t = ev["event_time"]
 
+        # R03 also covers bucket-policy changes on lab buckets: the affected identities are the lab principals granted.
+        if ev["event_source"] == "s3.amazonaws.com" and ev["event_name"] in BUCKET_POLICY_EVENTS and ev["outcome"] == "success":
+            bucket = (ev.get("target_resources") or [None])[0]
+            approved = approved_resource_policy(ctx.lab, bucket) if bucket in ctx.lab.names else None
+            current = ev.get("policy_document") if ev["event_name"] == "PutBucketPolicy" else None
+            if approved is not None and current != approved:
+                stmts = (current or {}).get("Statement") or []
+                granted = sorted({ctx.lab.logical_for_arn(a) for st in (stmts if isinstance(stmts, list) else [stmts])
+                                  if st.get("Effect") == "Allow" and isinstance(st.get("Principal"), dict)
+                                  for a in (st["Principal"].get("AWS") if isinstance(st["Principal"].get("AWS"), list)
+                                            else [st["Principal"].get("AWS")]) if a} - {None})
+                public = any(st.get("Effect") == "Allow" and st.get("Principal") in ("*", {"AWS": "*"})
+                             for st in (stmts if isinstance(stmts, list) else [stmts]))
+                for root in granted or [bucket]:
+                    evidence.append({"rule": "R03", "category": "policy_deviation", "event_id": ev["event_id"], "time": t,
+                                     "root": root, "indicators": ["policy_deviation_grant"] + (["public_grant"] if public else []),
+                                     "description": f"{ev['event_name']} on {bucket} deviates from the approved bucket policy"
+                                                    f"{' and grants PUBLIC access' if public else ''} (changed by "
+                                                    f"{ev.get('actor_name') or ev.get('actor_arn')}; {labels[ev['event_id']]})",
+                                     "actor": ev.get("actor_name") or ev.get("actor_arn"),
+                                     "authorized_actor": labels[ev["event_id"]] != "observed"})
+            continue
         # R03 evaluates the resulting policy state regardless of who changed it.
         if ev["event_source"] == "iam.amazonaws.com" and ev["event_name"] in IAM_POLICY_EVENTS and ev["outcome"] == "success":
             status = _policy_change_status(ev, ctx.lab)
@@ -416,7 +442,7 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
         expected_in_burst = [e for e in win if e.get("_expected")]
         if expected_in_burst:
             evidence.append({"rule": "R01", "category": "unexpected_identity_behavior", "event_id": last["event_id"],
-                             "time": last["event_time"], "root": root, "indicators": [],
+                             "time": last["event_time"], "root": root, "indicators": [], "derived_from": "R06",
                              "description": f"Behavioural deviation: {len(expected_in_burst)} normally-permitted operations in a burst"})
             crit = [e for e in expected_in_burst if e["outcome"] == "success" and
                     any(t in ("aegis-sensitive-data", "aegis-customers") or _lambda_exposes_critical(t) for t in e.get("target_resources") or [])]
@@ -483,7 +509,8 @@ def _build_draft(root: str, cluster: list[dict], events: list[dict], sessions: d
         used = any(ev.get("credential_ref") == ref for ev in supporting) or s["event_id"] in event_ids
         if s["issued_to"] == root and used:
             sess.append({"id": ref, "role_id": s["role_id"], "issued_to": s["issued_to"], "issued_at": s["issued_at"].isoformat(),
-                         "expires_at": s["expires_at"].isoformat(), "source_event_id": s["event_id"]})
+                         "expires_at": s["expires_at"].isoformat(), "source_event_id": s["event_id"],
+                         "session_name": s.get("session_name"), "session_policy": s.get("session_policy")})
     actors = sorted({e.get("actor") for e in cluster if e.get("actor")} |
                     {ev.get("actor_name") or ev.get("actor_identity") for ev in supporting if ev.get("actor_identity")})
     has_success = any(ev["outcome"] == "success" for ev in supporting)
@@ -532,5 +559,6 @@ def _investigation(categories: list[str], root: str, sessions: list) -> list[str
 
 def sessions_from_incident(incident_analysis: dict) -> list[RoleSession]:
     return [RoleSession(id=s["id"], role_id=s["role_id"], issued_to=s["issued_to"], issued_at=parse_time(s["issued_at"]),
-                        expires_at=parse_time(s["expires_at"]) if s.get("expires_at") else None, source_event_id=s.get("source_event_id"))
+                        expires_at=parse_time(s["expires_at"]) if s.get("expires_at") else None, source_event_id=s.get("source_event_id"),
+                        session_name=s.get("session_name"), session_policy=s.get("session_policy"))
             for s in incident_analysis.get("sessions", []) if s.get("role_id")]

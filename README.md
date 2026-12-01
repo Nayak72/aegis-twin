@@ -6,14 +6,15 @@ AegisTwin is an engineering lab prototype for *Cloud Security* and *Threat Intel
 
 It runs completely offline in **fixture mode** (default, no AWS account or credentials). **AWS mode** uses the same analysis code against a Terraform-provisioned lab account.
 
-> Status: fixture mode complete and tested (115 automated tests). AWS adapters are implemented and tested with mocked AWS APIs only. **Live AWS integration has NOT been executed** – see [docs/AWS_SETUP.md](docs/AWS_SETUP.md).
+> Status: fixture mode complete and tested (144 automated tests). AWS adapters are implemented and tested with mocked AWS APIs only. **Live AWS integration has NOT been executed** – see [docs/AWS_SETUP.md](docs/AWS_SETUP.md).
 
 ## Key features
 - Security digital twin (NetworkX) of IAM users/roles, S3, DynamoDB, Lambda, role sessions and application dependencies
-- IAM evaluator for the lab model: identity policies, permission boundaries, S3 bucket / Lambda resource policies, trust + permission for AssumeRole, `aws:TokenIssueTime` and `aws:SecureTransport` conditions; explicit deny wins; anything unsupported → **UNKNOWN**, never "safe"
+- IAM evaluator for the lab model: identity policies, permission boundaries, session policies, SCPs, S3 bucket / Lambda resource policies, trust + permission for AssumeRole, String/Arn/Bool/Null/Date conditions on resolvable keys (incl. ABAC tags); explicit deny wins; anything unsupported or attacker-controlled → **UNKNOWN**, never "safe"
+- AWS-mode independent oracle (IAM policy simulator) and monitoring-health checks
 - Threat-intelligence lifecycle: 6 rules (R01–R06), source-network baselines and a local IOC list, correlation per identity / role session (with out-of-order re-attribution), weighted severity, MITRE ATT&CK mapping with justification, analyst feedback → rule-refinement suggestions
 - Four controlled scenarios + normal-activity evaluation case
-- Counterfactual simulator: restore approved policy (incl. role trust), disable designated key, targeted deny, session revocation (known or precautionary), combined plans, and a simulation-only "stop application clients" baseline
+- Counterfactual simulator: restore approved policy (incl. role trust and bucket policy), disable designated key, targeted deny, session revocation (known or precautionary), combined plans, a simulation-only "stop application clients" baseline, and an observed-legitimate-usage impact check per strategy
 - Scoring: `R = (A0−A1)/A0`, `D = Σbroken weights / Σweights`, `S = 0.7(1−R) + 0.3D`, explainable ranking
 - Backend-enforced safety gate: account check, allowlist, tag/ARN match, protected identities, approved-template-only policies, approval bound to revision + expiry, snapshots, duplicate-execution guard, dry-run
 - Verification by fresh discovery + controlled-identity probes; PASS / FAIL / UNKNOWN / NOT_APPLICABLE; predicted vs actual disruption
@@ -57,8 +58,8 @@ Fixture lab state lives in `data/runtime/fixture_state.json` (recreated from `da
 
 ## Testing
 ```bash
-cd backend && .venv/Scripts/python -m pytest -q        # 115 tests, no AWS credentials, no network
-python scripts/run_evaluation.py                       # 12 labelled cases + R06 sweep -> reports/evaluation/*.json|csv
+cd backend && .venv/Scripts/python -m pytest -q        # 144 tests, no AWS credentials, no network
+python scripts/run_evaluation.py                       # 46 labelled cases (incl. 34 randomized) + R06 sweep
 python scripts/generate_fixtures.py                    # regenerate fixture baseline/scenarios/events (deterministic)
 ```
 Real AWS integration tests are intentionally not part of the suite and never run automatically.

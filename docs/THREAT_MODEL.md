@@ -19,9 +19,9 @@ A lab identity's credentials are treated as *potentially* compromised. AegisTwin
 | Lambda / service uses an identity | `RUNS_AS` (not attacker-traversable) |
 | Legitimate dependency | `REQUIRES` (not attacker-traversable) |
 
-Explicit Deny in any identity policy, permission boundary or resource policy overrides Allow. Access is allowed by an identity-policy Allow that the permission boundary also allows, **or** by a resource-policy (bucket / Lambda) grant naming the principal or `*`; a grant to a role ARN applies to its sessions. Wildcards in Action/Resource are supported. Supported Conditions: `DateLessThan aws:TokenIssueTime` (AWS session revocation) and `Bool aws:SecureTransport` (requests are TLS). Invoking Lambda never grants the caller the execution role.
+Explicit Deny in any SCP, identity policy, permission boundary, session policy or resource policy overrides Allow. SCPs (if present) must allow. Access is then allowed by an identity-policy Allow that the boundary and (for sessions) the session policy also allow, **or** by a resource-policy grant: grants naming a user ARN or a session ARN are not limited by boundaries/session policies, grants naming a role ARN are limited for that role's sessions. Conditions: String/Arn/Bool/Null/Date operators (with IfExists and AWS missing-key semantics) on `aws:PrincipalArn/Account/Type`, `aws:PrincipalTag/*`, `aws:ResourceTag/*`, `aws:ResourceAccount`, `aws:RequestedRegion`, `aws:username`, `aws:userid`, `aws:SecureTransport`, `aws:TokenIssueTime`. Invoking Lambda never grants the caller the execution role.
 
-**Unsupported → UNKNOWN**: other Conditions, NotAction/NotResource/NotPrincipal, cross-account trust, SCPs, session policies, ABAC, KMS key policies, S3 ACLs.
+**Unsupported → UNKNOWN**: attacker-controlled or request-specific condition keys (source IP, MFA, request tags, VPC, service-specific keys), set operators, NotAction/NotResource/NotPrincipal, cross-account trust; policy variables do not resolve (no match). KMS key policies and S3 ACLs are out of scope.
 
 ## Known role sessions
 Sessions observed in incident evidence (successful `AssumeRole` + later use of the issued credential) become additional **starting identities**. Because sessions issued outside the evidence window cannot be seen, the simulator also offers *precautionary* revocation for every role the identity can assume and warns on strategies that would leave such sessions alive. Removing permission to assume a role does not revoke them; disabling the caller's long-term key does not revoke them. They are contained only by a role-side Deny conditioned on `aws:TokenIssueTime` (or by expiry).
@@ -29,7 +29,7 @@ Sessions observed in incident evidence (successful `AssumeRole` + later use of t
 ## Supported containment mechanisms
 | Mechanism | AWS calls | Executable |
 |---|---|---|
-| RESTORE_APPROVED_POLICY | put/delete user/role inline policy; restore approved role trust policy | yes |
+| RESTORE_APPROVED_POLICY | put/delete user/role inline policy; restore approved role trust policy; restore approved application bucket policy (`s3:PutBucketPolicy`, never the CloudTrail bucket) | yes |
 | DISABLE_LAB_ACCESS_KEY (designated key only) | `iam:UpdateAccessKey` Inactive | yes |
 | APPLY_TARGETED_DENY (incl. revoke older sessions) | put inline Deny policy `aegistwin-containment-*` | yes |
 | Combined plan | sequence of the above | yes |

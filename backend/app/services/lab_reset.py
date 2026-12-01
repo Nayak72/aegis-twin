@@ -4,8 +4,8 @@ from __future__ import annotations
 import json
 from datetime import timedelta
 
-from ..core.changes import describe_op, environment_revision, restore_policy_ops
-from ..core.lab_model import REMEDIABLE_IDENTITIES, utcnow
+from ..core.changes import describe_op, environment_revision, restore_policy_ops, restore_resource_policy_ops
+from ..core.lab_model import REMEDIABLE_IDENTITIES, REMEDIABLE_RESOURCES, utcnow
 from ..core.safety import SafetyError, approval_expiry, validate_account, validate_ops
 from ..database import session_scope
 from ..errors import ServiceError, bad_request
@@ -24,6 +24,8 @@ def reset_ops(env, lab, reactivate_keys: bool) -> list[ChangeOp]:
                 if k.designated and k.status != "Active":
                     ops.append(ChangeOp(op="set_access_key_status", target=target, access_key_id=k.access_key_id, status="Active",
                                         description="Re-activate designated controlled lab key (explicitly approved)"))
+    for bucket in sorted(REMEDIABLE_RESOURCES):
+        ops += restore_resource_policy_ops(env, lab, bucket)
     return ops
 
 

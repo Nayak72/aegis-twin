@@ -18,6 +18,8 @@ IDENTITY_IDS = ["lab-reports-user", "lab-document-user", "lab-analytics-role", "
 RESOURCE_IDS = ["aegis-sensitive-data", "aegis-report-assets", "aegis-cloudtrail-logs", "aegis-customers", "aegis-document-service"]
 # Identities whose configuration remediation may change. The Lambda execution role is protected.
 REMEDIABLE_IDENTITIES = {"lab-reports-user", "lab-document-user", "lab-analytics-role"}
+# Application buckets whose bucket policy may be restored to the approved template (never the CloudTrail bucket).
+REMEDIABLE_RESOURCES = {"aegis-sensitive-data", "aegis-report-assets"}
 
 RESOURCE_META = {
     "aegis-sensitive-data": {"type": "S3_BUCKET", "criticality": 10, "critical": True},

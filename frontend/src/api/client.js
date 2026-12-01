@@ -60,6 +60,7 @@ export const api = {
   reportHtmlUrl: (id) => `${BASE}/api/incidents/${id}/report?format=html`,
   evaluationCsvUrl: () => `${BASE}/api/metrics/evaluation.csv`,
   metrics: () => request('GET', '/api/metrics'),
+  monitoringHealth: () => request('GET', '/api/monitoring/health'),
   resetPreview: (body) => request('POST', '/api/lab/reset/preview', body || {}),
   reset: (body) => request('POST', '/api/lab/reset', body),
 }

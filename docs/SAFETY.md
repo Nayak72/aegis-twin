@@ -5,7 +5,7 @@ All checks are enforced in backend code (`backend/app/core/safety.py`, `services
 | Control | Enforcement |
 |---|---|
 | Account validation | `STS GetCallerIdentity` must equal `AEGIS_ALLOWED_ACCOUNT_ID` before every live remediation, rollback, reset and scenario run. Terraform also sets `allowed_account_ids`. |
-| Resource allowlist | Only `lab-reports-user`, `lab-document-user`, `lab-analytics-role` may be modified; ARN must equal the Terraform-derived ARN; `aegistwin=lab` tag required. |
+| Resource allowlist | Only `lab-reports-user`, `lab-document-user`, `lab-analytics-role` (policies, trust, designated key) and the bucket policies of the two application buckets may be modified; ARN must equal the Terraform-derived ARN; `aegistwin=lab` tag required. Bucket policies can only be set to the approved template (or the exact snapshot on rollback). |
 | Protected resources | Root, provisioning and operator identities, the Lambda execution role, CloudTrail, EventBridge, SQS and the CloudTrail bucket are never targets. The operator IAM policy itself only permits changes on the three remediable identities. |
 | No arbitrary changes | Policies written must be the approved baseline document, a Deny-only `aegistwin-containment-*` policy, a predefined `aegistwin-scenario-*` policy (scenario runs only) or the exact snapshot document (rollback). The API never accepts policies or AWS commands from the client; ops come from server-side simulation rows. Keys: only the designated controlled key; remediation may only deactivate. |
 | Dry run | `AEGIS_DRY_RUN=true` (default): AWS-mode remediation / scenario / rollback / reset produce previews and make **no** mutating calls (tested with Stubber and a recording adapter). |

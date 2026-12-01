@@ -4,7 +4,7 @@
 `scripts/run_evaluation.py` runs everything end-to-end through the HTTP API; every case uses an isolated temporary database and fixture lab state. Labels are **case-level** (one labelled case = one expected outcome); event-level labels are not mixed in.
 
 1. **Containment cases** – the four controlled scenarios: run → detection → analysis → simulation → approval of the *recommended* strategy → execution → verification → lab reset (baseline re-checked).
-2. **Detection robustness cases** – normal activity, out-of-order delivery (role-session events before their `AssumeRole`), duplicate delivery, scenario events interleaved with normal traffic, an expected operation from an unseen network, an expected operation from IOC-listed infrastructure, a burst exactly at the normal limit, and an expected operation that was denied once.
+2. **Detection robustness cases** (plus seeded randomized variants of every scenario and of normal activity) – normal activity, out-of-order delivery (role-session events before their `AssumeRole`), duplicate delivery, scenario events interleaved with normal traffic, an expected operation from an unseen network, an expected operation from IOC-listed infrastructure, a burst exactly at the normal limit, and an expected operation that was denied once.
 3. **R06 sensitivity sweep** – 2…12 Document Service invocations within 45 s (normal limit 5 per 60 s).
 
 ## Metric definitions
@@ -17,9 +17,9 @@
 - **Partial alternatives** = applicable executable strategies that would *not* fully contain the incident.
 
 ## Measured fixture results
-Generated 2026-12-01T07:42:08.392301+00:00 (fixture mode).
+Generated 2026-12-01T10:51:25.333335+00:00 (fixture mode).
 
-**Detection summary:** 12 labelled cases – TP=9, FP=0, TN=3, FN=0; precision=1.0, recall=1.0, FPR=0.0; average measured processing latency 14.7 ms.
+**Detection summary:** 46 labelled cases (34 of them seeded randomized variants) – TP=33, FP=0, TN=13, FN=0; precision=1.0, recall=1.0, FPR=0.0; average measured processing latency 14.1 ms.
 
 ### Containment cases
 | case | detection_outcome | severity | mitre | critical_before | critical_after_actual | risk_reduction | recommended_strategy | partial_alternatives | predicted_disruption | actual_disruption | services_preserved | verification | prediction_agreement | processing_latency_ms | reset_baseline_verified |
@@ -40,6 +40,17 @@ Generated 2026-12-01T07:42:08.392301+00:00 (fixture mode).
 | ioc_source | positive | TP | 1 | 0 | Medium | Expected operation from IOC-listed infrastructure |
 | benign_burst_at_limit | negative | TN | 0 | 0 |  | 5 Document Service calls in 40 s (normal limit 5 per 60 s) |
 | denied_expected_operation | negative | TN | 0 | 0 |  | Expected report read that was denied once |
+
+### Randomized variants (seed 2026)
+Each scenario dataset is perturbed: attacker address drawn from two IOC ranges and two unseen networks, timing rescaled, sensitive object keys changed, delivery order shuffled, and normal traffic mixed in for about half of the variants. Negative variants keep normal activity inside the office network with up to three extra legitimate Document Service calls spaced within the normal rate.
+
+| Dataset | Variants | Detected | Attacker networks used | Time scale range |
+|---|---|---|---|---|
+| scenario_1 | 6 | 6 | 100.64.12.x, 198.51.100.x, 203.0.113.x | 0.6–1.14 |
+| scenario_2 | 6 | 6 | 100.64.12.x, 198.51.100.x, 203.0.113.x | 0.6–1.13 |
+| scenario_3 | 6 | 6 | 100.64.12.x, 192.0.2.x, 198.51.100.x | 0.66–1.09 |
+| scenario_4 | 6 | 6 | 100.64.12.x, 192.0.2.x, 198.51.100.x, 203.0.113.x | 0.7–1.24 |
+| normal (negative) | 10 | false alarms: 0 | 10.20.0.0/16 | 1.04–1.99 |
 
 ### R06 sensitivity (Document identity, normal limit 5 / 60 s)
 2: — | 3: — | 4: — | 5: — | 6: alert | 7: alert | 8: alert | 9: alert | 10: alert | 11: alert | 12: alert

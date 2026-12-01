@@ -4,7 +4,8 @@ Three parts, all measured from runs (nothing hardcoded):
   1. Containment cases  - the four controlled scenarios: detect -> analyze -> simulate -> approve the recommendation
                           -> execute -> verify -> reset.
   2. Detection cases     - labelled robustness / benign cases (normal activity, out-of-order delivery, duplicate delivery,
-                          noise, new source network, IOC source, benign burst, expected-but-denied operation).
+                          noise, new source network, IOC source, benign burst, expected-but-denied operation), plus
+                          seeded randomized variants (timing, object keys, attacker networks, shuffled delivery, noise).
   3. R06 sensitivity     - burst size sweep for the Document identity (normal rate 5 per 60 s).
 
 Every case runs in an isolated temporary database and fixture lab state. Labels are CASE-level.
@@ -193,6 +194,70 @@ def run_detection_case(name, label, description, builder, check) -> dict:
             "classifications": " | ".join(i["evidence"]["classification"] for i in open_incs)}
 
 
+# ------------------------------------------------------------------ 2b. randomized variants
+def _rescale(records, scale, rng):
+    times = [ts(r["eventTime"]) for r in records]
+    end = max(times)
+    base = datetime.now(timezone.utc) - timedelta(seconds=5)
+    out = []
+    for r, t in zip(records, times):
+        r = copy.deepcopy(r)
+        r["eventTime"] = iso(base - (end - t) * scale)
+        out.append(r)
+    return out
+
+
+def randomized_cases(seed: int = 2026, per_scenario: int = 6, negatives: int = 10) -> list[dict]:
+    """Seeded perturbations of the recorded datasets. Positives keep the attack semantics; negatives stay within the
+    normal profile (office network, rate at or below the limit)."""
+    import random
+
+    rng = random.Random(seed)
+    attacker_ips = ["203.0.113.{}", "198.51.100.{}", "192.0.2.{}", "100.64.12.{}"]  # 2 IOC ranges + 2 unseen networks
+    rows = []
+    for dataset, scenario_id in SCENARIOS:
+        for k in range(per_scenario):
+            with fresh_client() as c:
+                rt = get_runtime()
+                recs, _ = render_dataset(rt, dataset)
+                ip = rng.choice(attacker_ips).format(rng.randint(2, 250))
+                scale = rng.uniform(0.6, 1.25)
+                noise, _ = render_dataset(rt, "normal") if rng.random() < 0.5 else ([], None)
+                for r in recs:
+                    r["eventID"] += f"-v{k}"
+                    if r.get("sourceIPAddress") == "203.0.113.45":
+                        r["sourceIPAddress"] = ip
+                    key = (r.get("requestParameters") or {}).get("key", "")
+                    if isinstance(key, str) and key.startswith("documents/") and r["userIdentity"]["type"] == "IAMUser":
+                        r["requestParameters"]["key"] = f"documents/customer00{rng.randint(1, 5)}.json"
+                batch = _rescale(recs, scale, rng) + noise
+                rng.shuffle(batch)  # delivery order is not guaranteed
+                ingest_records(rt, batch, "fixture")
+                incs = [i for i in c.get("/api/incidents").json() if i["status"] != "CLOSED"]
+            hit = any(i["scenario_id"] == scenario_id for i in incs)
+            rows.append({"case": f"{dataset}_v{k}", "label": "positive", "outcome": "TP" if hit else "FN",
+                         "source_ip": ip, "time_scale": round(scale, 2), "noise": bool(noise), "open_incidents": len(incs)})
+    for k in range(negatives):
+        with fresh_client() as c:
+            rt = get_runtime()
+            recs, _ = render_dataset(rt, "normal")
+            scale = rng.uniform(0.8, 2.0)
+            batch = _rescale(recs, scale, rng)
+            for r in batch:
+                r["eventID"] += f"-n{k}"
+                r["sourceIPAddress"] = r["sourceIPAddress"] if r["sourceIPAddress"] != "10.20.0.15" else f"10.20.{rng.randint(0, 255)}.{rng.randint(2, 250)}"
+            extra = rng.randint(0, 3)  # extra legitimate Document Service calls, spaced so the rate stays within the limit
+            inv = next(r for r in batch if r["eventName"] == "Invoke")
+            now = datetime.now(timezone.utc)
+            batch += [_clone(inv, f"neg-{k}-{i}", now - timedelta(seconds=30 + 70 * i)) for i in range(extra)]
+            rng.shuffle(batch)
+            ingest_records(rt, batch, "fixture")
+            incs = c.get("/api/incidents").json()
+        rows.append({"case": f"normal_v{k}", "label": "negative", "outcome": "FP" if incs else "TN", "source_ip": "10.20.0.0/16",
+                     "time_scale": round(scale, 2), "noise": False, "open_incidents": len(incs)})
+    return rows
+
+
 # ------------------------------------------------------------------ 3. sensitivity
 def sensitivity() -> list[dict]:
     rows = []
@@ -212,7 +277,8 @@ def main() -> None:
     containment = [containment_case(d, s) for d, s in SCENARIOS]
     detection = [run_detection_case(*case) for case in detection_cases()]
     sweep = sensitivity()
-    outcomes = [r["detection_outcome"] for r in containment] + [r["outcome"] for r in detection]
+    randomized = randomized_cases()
+    outcomes = [r["detection_outcome"] for r in containment] + [r["outcome"] for r in detection] + [r["outcome"] for r in randomized]
     tp, fp, tn, fn = (outcomes.count(x) for x in ("TP", "FP", "TN", "FN"))
     proc = [r["processing_latency_ms"] for r in containment if "processing_latency_ms" in r]
     summary = {
@@ -221,9 +287,11 @@ def main() -> None:
         "false_positive_rate": round(fp / (fp + tn), 3) if fp + tn else None,
         "avg_processing_latency_ms_measured": round(sum(proc) / len(proc), 1) if proc else None,
         "r06_first_detecting_burst": next((r["invocations_in_45s"] for r in sweep if r["incident"]), None),
+        "randomized_variants": len(randomized),
     }
     out = {"generated_at": datetime.now(timezone.utc).isoformat(), "mode": "fixture", "label_level": "case",
-           "detection": summary, "cases": containment, "detection_cases": detection, "r06_sensitivity": sweep,
+           "detection": summary, "cases": containment, "detection_cases": detection, "randomized_cases": randomized,
+           "r06_sensitivity": sweep,
            "note": "Fixture measurements on small synthetic, case-labelled datasets. Processing latency (received -> incident) is "
                    "measured; detection latency uses rebased replay timestamps and decision time reflects a scripted approval. "
                    "Results do not imply real-world detection accuracy; the rules were written with knowledge of these scenarios."}
@@ -245,6 +313,8 @@ def main() -> None:
               f"match={r.get('prediction_agreement')} :: {r.get('recommended_strategy')}")
     for r in detection:
         print(f"{r['case']:<26} {r['label']:<8} {r['outcome']}  open={r['open_incidents']} superseded={r['superseded_incidents']} {r['severities']}")
+    fails = [r["case"] for r in randomized if r["outcome"] in ("FN", "FP")]
+    print(f"randomized variants: {len(randomized)} (misses/false alarms: {fails or 'none'})")
     print("R06 sweep:", " ".join(f"{r['invocations_in_45s']}:{'Y' if r['incident'] else '-'}" for r in sweep))
     print(f"written to {dest}")
 

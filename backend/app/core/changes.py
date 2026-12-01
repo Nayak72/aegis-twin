@@ -11,7 +11,7 @@ import json
 from datetime import datetime
 
 from ..schemas import ChangeOp, Environment, Policy
-from .lab_model import LabMap, approved_policies, approved_trust, containment_prefix
+from .lab_model import LabMap, approved_policies, approved_resource_policy, approved_trust, containment_prefix
 
 
 class ChangeError(ValueError):
@@ -21,7 +21,7 @@ class ChangeError(ValueError):
 def environment_revision(env: Environment) -> str:
     """Content hash of the security-relevant configuration (ignores timestamps)."""
     payload = {
-        "identities": [i.model_dump(mode="json", exclude={"tags"}) for i in sorted(env.identities, key=lambda i: i.id)],
+        "identities": [i.model_dump(mode="json", exclude={"tags", "last_used"}) for i in sorted(env.identities, key=lambda i: i.id)],
         "resources": [r.model_dump(mode="json", include={"id", "arn", "resource_policy", "execution_role"}) for r in sorted(env.resources, key=lambda r: r.id)],
         "services_running": env.services_running,
     }
@@ -34,6 +34,12 @@ def apply_ops(env: Environment, ops: list[ChangeOp]) -> Environment:
     """Return a NEW environment with the operations applied. Never mutates the input."""
     new = env.model_copy(deep=True)
     for op in ops:
+        if op.op == "put_resource_policy":
+            res = new.resource(op.target)
+            if res is None or op.document is None:
+                raise ChangeError("put_resource_policy requires a known resource and a document")
+            res.resource_policy = op.document
+            continue
         ident = new.identity(op.target)
         if ident is None:
             raise ChangeError(f"unknown identity {op.target}")
@@ -58,8 +64,14 @@ def apply_ops(env: Environment, ops: list[ChangeOp]) -> Environment:
 
 def snapshot_targets(env: Environment, ops: list[ChangeOp]) -> dict:
     """Capture the previous state of everything the ops touch (no credential material)."""
-    snap: dict = {"policies": [], "access_keys": [], "trust_policies": []}
+    snap: dict = {"policies": [], "access_keys": [], "trust_policies": [], "resource_policies": []}
     for op in ops:
+        if op.op == "put_resource_policy":
+            res = env.resource(op.target)
+            if res is None:
+                raise ChangeError(f"unknown resource {op.target}")
+            snap["resource_policies"].append({"target": op.target, "document": res.resource_policy})
+            continue
         ident = env.identity(op.target)
         if ident is None:
             raise ChangeError(f"unknown identity {op.target}")
@@ -85,6 +97,10 @@ def inverse_ops(snapshot: dict) -> list[ChangeOp]:
         else:
             ops.append(ChangeOp(op="put_inline_policy", target=p["target"], policy_name=p["policy_name"], document=p["document"],
                                 description=f"Restore previous {p['policy_name']}"))
+    for r in snapshot.get("resource_policies", []):
+        if r["document"] is not None:
+            ops.append(ChangeOp(op="put_resource_policy", target=r["target"], document=r["document"],
+                                description="Restore previous bucket policy"))
     for t in snapshot.get("trust_policies", []):
         if t["document"] is not None:
             ops.append(ChangeOp(op="put_trust_policy", target=t["target"], document=t["document"],
@@ -133,8 +149,23 @@ def revoke_sessions_statement(before: datetime) -> dict:
             "Condition": {"DateLessThan": {"aws:TokenIssueTime": before.strftime("%Y-%m-%dT%H:%M:%SZ")}}}
 
 
+def restore_resource_policy_ops(env: Environment, lab: LabMap, target: str) -> list[ChangeOp]:
+    """Ops that make a remediable bucket's policy equal the approved template."""
+    res = env.resource(target)
+    approved = approved_resource_policy(lab, target)
+    if res is None or approved is None or res.resource_policy == approved:
+        return []
+    return [ChangeOp(op="put_resource_policy", target=target, document=approved,
+                     description="Restore the approved bucket policy (removes non-approved grants)")]
+
+
 def describe_op(op: ChangeOp, env: Environment) -> dict:
     """Human-reviewable diff for one op."""
+    if op.op == "put_resource_policy":
+        res = env.resource(op.target)
+        return {"op": op.op, "target": op.target, "target_arn": res.arn if res else None, "policy_name": "bucket policy",
+                "access_key_id": None, "description": op.description, "before": res.resource_policy if res else None,
+                "after": op.document}
     ident = env.identity(op.target)
     before = None
     after = None

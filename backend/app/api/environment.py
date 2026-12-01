@@ -29,6 +29,12 @@ def _env_payload(env):
                         "inactive_credentials": [i.id for i in env.identities if not i.credential_active]}}
 
 
+@router.get("/monitoring/health")
+def monitoring_health():
+    """Read-only check of the event pipeline (trail logging, rules enabled, queue backlog) in AWS mode."""
+    return get_runtime().adapter.monitoring_health()
+
+
 @router.get("/environment")
 def environment():
     return _env_payload(get_runtime().environment())

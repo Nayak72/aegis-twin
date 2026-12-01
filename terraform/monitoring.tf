@@ -99,7 +99,7 @@ resource "aws_cloudwatch_event_rule" "data_access" {
     source        = ["aws.s3", "aws.dynamodb", "aws.lambda"]
     "detail-type" = ["AWS API Call via CloudTrail"]
     detail = {
-      eventName = ["GetObject", "ListObjects", "ListObjectsV2", "GetItem", "Query", "Scan", "Invoke"]
+      eventName = ["GetObject", "ListObjects", "ListObjectsV2", "GetItem", "Query", "Scan", "Invoke", "PutBucketPolicy", "DeleteBucketPolicy"]
     }
   })
   tags = local.tags

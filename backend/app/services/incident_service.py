@@ -11,7 +11,7 @@ from sqlalchemy import func, select, update
 from ..core import reporting
 from ..core.attack_analysis import path_elements
 from ..core.changes import describe_op, environment_revision, inverse_ops, snapshot_targets
-from ..core.lab_model import approved_policies, approved_trust, as_utc, utcnow
+from ..core.lab_model import approved_policies, approved_resource_policy, approved_trust, as_utc, utcnow
 from ..core.safety import SafetyError, approval_expiry, new_token, tokens_match, validate_account, validate_ops
 from ..core.simulator import IncidentContext, analyze_environment, run_simulation
 from ..core.threat_intelligence import DetectionContext, detect, in_scope, normalize, parse_time, sessions_from_incident
@@ -122,11 +122,13 @@ def operation_contexts(db) -> list[dict]:
 
 def ops_match_entries(ops: list[ChangeOp]) -> list[dict]:
     names = {"put_inline_policy": ["PutUserPolicy", "PutRolePolicy"], "delete_inline_policy": ["DeleteUserPolicy", "DeleteRolePolicy"],
-             "set_access_key_status": ["UpdateAccessKey"], "put_trust_policy": ["UpdateAssumeRolePolicy"]}
+             "set_access_key_status": ["UpdateAccessKey"], "put_trust_policy": ["UpdateAssumeRolePolicy"],
+             "put_resource_policy": ["PutBucketPolicy"]}
     out = []
     for op in ops:
         for n in names[op.op]:
-            m = {"event_name": n, "target_identity": op.target}
+            m = {"event_name": n, "target_identity": op.target} if op.op != "put_resource_policy" else \
+                {"event_name": n, "target_resources": [op.target]}
             if op.policy_name:
                 m["policy_name"] = op.policy_name
             out.append(m)
@@ -290,6 +292,24 @@ def get_incident(incident_id: int) -> dict:
         return d
 
 
+def observed_usage(db, rt: Runtime, days: int = 30) -> list[dict]:
+    """Legitimate operations from the last `days` of events, excluding events that are themselves incident evidence.
+
+    In-profile operations that merely fall inside a burst window (R06 context) are still legitimate usage, so only the
+    evidence events - not every supporting event - are excluded.
+    """
+    from ..core.usage import usage_from_events
+
+    excluded = set()
+    for inc in db.scalars(select(IncidentRow)).all():
+        ev = json.loads(inc.evidence_json)
+        # Burst evidence (R06 and items derived from it) only anchors a window; the anchored event is not itself suspicious.
+        excluded |= {e["event_id"] for e in ev.get("evidence", []) if e.get("rule") != "R06" and e.get("derived_from") != "R06"}
+    rows = db.scalars(select(EventRow).where(EventRow.event_time >= utcnow() - timedelta(days=days),
+                                             EventRow.outcome == "success")).all()
+    return usage_from_events([json.loads(r.normalized_data_json) for r in rows], rt.lab, excluded)
+
+
 def _context(row: IncidentRow, now: datetime | None = None) -> IncidentContext:
     ev = json.loads(row.evidence_json)
     observed = set(ev.get("observed_critical_access") or [])
@@ -322,11 +342,38 @@ def analyze(rt: Runtime, incident_id: int) -> dict:
         analysis["attack_graph"] = to_cytoscape(g, nodes, edges, set(result["reachable_critical"]), compromised)
         analysis["analysis_revision"] = environment_revision(env)
         analysis["analyzed_at"] = utcnow().isoformat()
+        analysis["oracle"] = _oracle(rt, env, g, ctx, result)
         row.analysis_json = json.dumps(analysis, default=str)
         _supersede_pending(db, incident_id)
         transition(row, "ANALYZED")
         return {"incident_id": incident_id, "status": row.status, "analysis": result, "graph": analysis["attack_graph"],
                 "environment_revision": analysis["analysis_revision"]}
+
+
+def _oracle(rt: Runtime, env, g, ctx: IncidentContext, result: dict) -> dict:
+    """Independent cross-check of the first hop of every critical path (identity-side, IAM users/roles only)."""
+    from ..core.permissions import authorize, principal_for
+
+    items, seen = [], set()
+    for p in result["paths"]:
+        start, nxt = p["nodes"][0], p["nodes"][1]
+        ident = env.identity(start)
+        if ident is None:
+            continue  # role sessions cannot be simulated
+        for _, v, d in g.edges(start, data=True):
+            if v != nxt or d["type"] not in ("CAN_READ", "CAN_INVOKE", "CAN_ASSUME"):
+                continue
+            for action in d["actions"]:
+                arn = (d["resources"] or [g.nodes[v]["arn"]])[0]
+                if (start, action, arn) in seen:
+                    continue
+                seen.add((start, action, arn))
+                mine = authorize(principal_for(ident, env=env), action, arn, account_id=env.account_id).result
+                items.append({"principal": start, "principal_arn": ident.arn, "action": action, "resource_arn": arn, "aegis": mine})
+    try:
+        return rt.adapter.oracle_check(items) if items else {"available": True, "results": [], "agreement": None}
+    except Exception as exc:  # noqa: BLE001 - the oracle is advisory; never block analysis
+        return {"available": False, "reason": f"{type(exc).__name__}", "results": []}
 
 
 def _supersede_pending(db, incident_id: int) -> None:
@@ -342,7 +389,9 @@ def simulate(rt: Runtime, incident_id: int) -> dict:
         if row.status not in ("ANALYZED", "SIMULATED", "APPROVED", "PARTIALLY_CONTAINED", "FAILED", "ROLLED_BACK"):
             raise conflict("not_analyzed", f"incident must be analyzed before simulation (status {row.status})")
         env = rt.environment(fresh=True)
-        result = run_simulation(env, _context(row), rt.lab)
+        ctx = _context(row)
+        ctx.observed_usage = observed_usage(db, rt)
+        result = run_simulation(env, ctx, rt.lab)
         ids = []
         created = utcnow()
         for s in result["strategies"]:
@@ -629,6 +678,9 @@ def rollback(rt: Runtime, incident_id: int, req: RollbackRequest) -> dict:
             if p["document"] is not None and approved.get(p["policy_name"]) != p["document"]:
                 warnings.append(f"WARNING: rollback restores non-approved policy '{p['policy_name']}' on {p['target']} - "
                                 "this re-introduces the vulnerable scenario configuration.")
+        for r in snapshot.get("resource_policies", []):
+            if r["document"] is not None and r["document"] != approved_resource_policy(rt.lab, r["target"]):
+                warnings.append(f"WARNING: rollback restores a non-approved bucket policy on {r['target']}.")
         for t in snapshot.get("trust_policies", []):
             if t["document"] is not None and t["document"] != approved_trust(rt.lab, t["target"]):
                 warnings.append(f"WARNING: rollback restores a non-approved trust policy on {t['target']}.")
@@ -653,7 +705,7 @@ def rollback(rt: Runtime, incident_id: int, req: RollbackRequest) -> dict:
             if not rt.settings.is_fixture:
                 validate_account(rt.adapter)
             allowed_docs = [p["document"] for p in snapshot.get("policies", []) + snapshot.get("trust_policies", [])
-                            if p["document"] is not None]
+                            + snapshot.get("resource_policies", []) if p["document"] is not None]
             validate_ops(ops, env, rt.lab, "rollback", _safety_tag(rt), allowed_docs)
         except SafetyError as exc:
             raise ServiceError(403, "safety_rejected", str(exc)) from exc
@@ -751,6 +803,7 @@ def rule_suggestions() -> dict:
     fix = lambda d: {**d, "incidents": sorted(d["incidents"]), "dispositions": sorted(d["dispositions"])}  # noqa: E731
     return {"expected_operation_candidates": [fix(v) for v in ops.values()],
             "expected_source_candidates": [fix(v) for v in sources.values()],
+            "rate_thresholds": rate_threshold_suggestions(),
             "note": "Candidates only. Review them, then edit data/expected_behavior.json (version-controlled) and restart the backend."}
 
 
@@ -840,3 +893,56 @@ def _delivery_delays(rows) -> dict:
     for e in rows:
         out.setdefault(e.data_source, []).append((as_utc(e.received_at) - as_utc(e.event_time)).total_seconds())
     return {k: round(sum(v) / len(v), 1) for k, v in out.items()}
+
+
+def rate_threshold_suggestions(days: int = 30) -> list[dict]:
+    """Data-driven R06 tuning: per identity, the busiest sliding window of NON-incident activity vs the configured limit.
+
+    Suggests raising a limit that legitimate activity already exceeds (would cause false positives) and tightening one
+    far above anything observed (would delay detection). Requires enough history to be meaningful; nothing is applied.
+    """
+    from ..core.lab_model import knowledge
+
+    window = timedelta(seconds=get_runtime_settings().correlation_window_seconds)
+    expected = knowledge("expected_behavior.json")["identities"]
+    with session_scope() as db:
+        excluded = set()
+        for inc in db.scalars(select(IncidentRow)).all():
+            excluded |= set(json.loads(inc.evidence_json).get("supporting_event_ids", []))
+        rows = db.scalars(select(EventRow).where(EventRow.event_time >= utcnow() - timedelta(days=days))
+                          .order_by(EventRow.event_time)).all()
+        times: dict[str, list[datetime]] = {}
+        for r in rows:
+            if r.event_id in excluded or r.actor_identity not in expected:
+                continue
+            times.setdefault(r.actor_identity, []).append(as_utc(r.event_time))
+    out = []
+    for ident, prof in expected.items():
+        limit = prof.get("max_operations_per_window")
+        ts = times.get(ident, [])
+        if limit is None or prof.get("service_role"):
+            continue
+        peak, j = 0, 0
+        for i in range(len(ts)):
+            while ts[i] - ts[j] > window:
+                j += 1
+            peak = max(peak, i - j + 1)
+        if len(ts) < 20:
+            advice, suggested = "insufficient history (fewer than 20 legitimate operations)", None
+        elif peak > limit:
+            suggested = peak + 1
+            advice = "legitimate activity already exceeds the limit: raise it or investigate the workload"
+        elif peak * 3 < limit:
+            suggested = max(peak * 2, 2)
+            advice = "limit is far above observed legitimate activity: consider tightening"
+        else:
+            advice, suggested = "limit is consistent with observed legitimate activity", None
+        out.append({"identity": ident, "current_limit": limit, "observed_peak_per_window": peak, "legitimate_operations": len(ts),
+                    "suggested_limit": suggested, "advice": advice})
+    return out
+
+
+def get_runtime_settings():
+    from .runtime import get_runtime
+
+    return get_runtime().settings

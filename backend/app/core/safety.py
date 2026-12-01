@@ -6,7 +6,7 @@ import secrets
 from datetime import datetime, timedelta
 
 from ..schemas import ChangeOp, Environment
-from .lab_model import REMEDIABLE_IDENTITIES, LabMap, approved_policies, approved_trust, as_utc, containment_prefix, utcnow
+from .lab_model import REMEDIABLE_IDENTITIES, REMEDIABLE_RESOURCES, LabMap, approved_resource_policy, approved_policies, approved_trust, as_utc, containment_prefix, utcnow
 
 SCENARIO_PREFIX = "aegistwin-scenario-"
 
@@ -34,6 +34,9 @@ def validate_ops(ops: list[ChangeOp], env: Environment, lab: LabMap, kind: str, 
     checks = []
     prefix = containment_prefix()
     for op in ops:
+        if op.op == "put_resource_policy":
+            checks.append(_validate_resource_op(op, env, lab, kind, tag, allowed_documents))
+            continue
         if op.target not in REMEDIABLE_IDENTITIES:
             raise SafetyError(f"{op.target} is not in the remediation allowlist (protected or unknown)")
         ident = env.identity(op.target)
@@ -75,6 +78,24 @@ def validate_ops(ops: list[ChangeOp], env: Environment, lab: LabMap, kind: str, 
         checks.append({"check": f"{op.op} {op.target}", "status": "PASS",
                        "detail": "allowlisted lab identity, ARN and tag match, approved template"})
     return checks
+
+
+def _validate_resource_op(op: ChangeOp, env: Environment, lab: LabMap, kind: str, tag: tuple[str, str],
+                          allowed_documents: list[dict] | None) -> dict:
+    if op.target not in REMEDIABLE_RESOURCES:
+        raise SafetyError(f"{op.target} is not a remediable resource (monitoring/protected or unknown)")
+    res = env.resource(op.target)
+    if res is None or res.protected or res.monitoring:
+        raise SafetyError(f"{op.target} is protected or missing")
+    if res.arn != lab.arn(op.target):
+        raise SafetyError(f"{op.target} ARN mismatch: {res.arn}")
+    if res.tags.get(tag[0]) != tag[1]:
+        raise SafetyError(f"{op.target} is missing lab tag {tag[0]}={tag[1]}")
+    approved = approved_resource_policy(lab, op.target)
+    is_restore = kind == "rollback" and allowed_documents is not None and op.document in allowed_documents
+    if op.document != approved and not is_restore:
+        raise SafetyError(f"bucket policy for {op.target} is not the approved template")
+    return {"check": f"{op.op} {op.target}", "status": "PASS", "detail": "allowlisted application bucket, ARN and tag match, approved template"}
 
 
 def new_token() -> str:

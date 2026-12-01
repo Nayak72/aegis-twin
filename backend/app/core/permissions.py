@@ -1,11 +1,13 @@
 """Restricted IAM policy evaluator for the lab policy patterns.
 
-Supported: Effect / Action / Resource with '*' and '?' wildcards, explicit Deny
-overriding Allow, same-account trust policies, and the single condition used by
-AWS session revocation (DateLessThan aws:TokenIssueTime).
+Supported: Effect / Action / Resource with '*' and '?' wildcards; explicit Deny
+overriding Allow; identity policies, permission boundaries, session policies,
+SCP guardrails and S3/Lambda resource policies (same account); same-account trust
+policies; String/Arn/Bool/Null/Date condition operators on resolvable context keys.
 
-Anything else (NotAction, NotResource, other Conditions, Principal in identity
-policies, ...) is reported as UNKNOWN - never assumed safe.
+Anything else (NotAction, NotResource, NotPrincipal, attacker-controlled condition
+keys such as aws:SourceIp, set operators, ...) is reported as UNKNOWN - never
+assumed safe.
 """
 from __future__ import annotations
 
@@ -46,31 +48,111 @@ class Decision:
         return self.result == ALLOW
 
 
-def _condition_state(condition: dict, context: dict) -> str:
-    """Return 'true', 'false' or 'unknown' for a statement Condition block (all operators AND-ed).
+NEGATED = {"StringNotEquals", "StringNotEqualsIgnoreCase", "StringNotLike", "ArnNotEquals", "ArnNotLike"}
+# Keys whose value an attacker controls or that AegisTwin cannot know for a hypothetical request -> UNKNOWN.
+UNRESOLVABLE_PREFIXES = ("aws:SourceIp", "aws:SourceVpc", "aws:SourceVpce", "aws:MultiFactorAuth", "aws:CurrentTime",
+                         "aws:EpochTime", "aws:UserAgent", "aws:Referer", "aws:RequestTag/", "aws:TagKeys", "aws:CalledVia",
+                         "aws:ViaAWSService", "aws:SourceArn", "aws:SourceAccount", "aws:PrincipalOrg", "s3:", "dynamodb:", "lambda:",
+                         "sts:", "iam:")
 
-    Supported keys:
-      DateLessThan aws:TokenIssueTime  - AWS session revocation pattern
-      Bool aws:SecureTransport         - AegisTwin and the AWS SDKs always use TLS (context secure_transport=True)
+
+class _Unresolvable(Exception):
+    pass
+
+
+def _context_value(key: str, context: dict):
+    """Resolve a condition key from the evaluation context. Returns (present, value) or raises _Unresolvable."""
+    k = key.lower()
+    simple = {"aws:tokenissuetime": "token_issue_time", "aws:principalarn": "principal_arn", "aws:principalaccount": "account_id",
+              "aws:resourceaccount": "account_id", "aws:requestedregion": "region", "aws:principaltype": "principal_type",
+              "aws:username": "username", "aws:userid": "userid"}
+    if k == "aws:securetransport":
+        return True, context.get("secure_transport", True)
+    if k == "aws:tokenissuetime":
+        # Absent for long-term access keys and for sessions that would be issued in the future (new assumptions).
+        v = context.get("token_issue_time")
+        return v is not None, v
+    if k in simple:
+        if simple[k] not in context:
+            raise _Unresolvable(key)
+        v = context[simple[k]]
+        return v is not None, v
+    if k.startswith("aws:principaltag/"):
+        tags = context.get("principal_tags")
+        if tags is None:
+            raise _Unresolvable(key)
+        name = key.split("/", 1)[1]
+        return name in tags, tags.get(name)
+    if k.startswith("aws:resourcetag/"):
+        tags = context.get("resource_tags")
+        if tags is None:
+            raise _Unresolvable(key)
+        name = key.split("/", 1)[1]
+        return name in tags, tags.get(name)
+    raise _Unresolvable(key)
+
+
+def _compare(op: str, actual, wanted: list) -> bool:
+    base = op.replace("IfExists", "")
+    if base in ("StringEquals", "ArnEquals", "StringNotEquals", "ArnNotEquals"):
+        hit = str(actual) in [str(w) for w in wanted]
+    elif base in ("StringEqualsIgnoreCase", "StringNotEqualsIgnoreCase"):
+        hit = str(actual).lower() in [str(w).lower() for w in wanted]
+    elif base in ("StringLike", "ArnLike", "StringNotLike", "ArnNotLike"):
+        hit = any(fnmatchcase(str(actual), str(w)) for w in wanted)
+    elif base == "Bool":
+        hit = str(actual).lower() in [str(w).lower() for w in wanted]
+    elif base.startswith("Date"):
+        a = actual if isinstance(actual, datetime) else datetime.fromisoformat(str(actual).replace("Z", "+00:00"))
+        ws = [datetime.fromisoformat(str(w).replace("Z", "+00:00")) for w in wanted]
+        hit = {"DateEquals": any(a == w for w in ws), "DateNotEquals": all(a != w for w in ws),
+               "DateLessThan": any(a < w for w in ws), "DateLessThanEquals": any(a <= w for w in ws),
+               "DateGreaterThan": any(a > w for w in ws), "DateGreaterThanEquals": any(a >= w for w in ws)}[base]
+        return hit
+    else:
+        raise _Unresolvable(op)
+    return (not hit) if base in NEGATED else hit
+
+
+SUPPORTED_OPERATORS = {"StringEquals", "StringNotEquals", "StringEqualsIgnoreCase", "StringNotEqualsIgnoreCase", "StringLike",
+                       "StringNotLike", "ArnEquals", "ArnLike", "ArnNotEquals", "ArnNotLike", "Bool", "Null", "DateEquals",
+                       "DateNotEquals", "DateLessThan", "DateLessThanEquals", "DateGreaterThan", "DateGreaterThanEquals"}
+
+
+def _condition_state(condition: dict, context: dict) -> str:
+    """Return 'true', 'false' or 'unknown' for a statement Condition block (operators and keys AND-ed).
+
+    Supported operators: String*, Arn*, Bool, Null, Date* (with ...IfExists). Supported keys: aws:TokenIssueTime,
+    aws:SecureTransport (requests are TLS), aws:PrincipalArn/Account/Type, aws:username, aws:userid, aws:ResourceAccount,
+    aws:RequestedRegion, aws:PrincipalTag/*, aws:ResourceTag/*. Attacker-controlled or request-specific keys (source IP,
+    MFA, request tags, service-specific keys, ...) and set operators (ForAnyValue/ForAllValues) are UNKNOWN.
+    Missing keys follow AWS semantics: positive operators are false, negated operators true, ...IfExists true.
     """
     if not condition:
         return "true"
-    results = []
-    for operator, block in condition.items():
-        if not isinstance(block, dict):
-            return "unknown"
-        for key, value in block.items():
-            if operator == "DateLessThan" and key == "aws:TokenIssueTime":
-                limit = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-                issued = context.get("token_issue_time")
-                # None: long-term credentials or a session issued in the future (new assumption)
-                results.append(issued is not None and issued < limit)
-            elif operator == "Bool" and key == "aws:SecureTransport":
-                wanted = [str(v).lower() == "true" for v in as_list(value)]
-                results.append(context.get("secure_transport", True) in wanted)
-            else:
+    try:
+        for operator, block in condition.items():
+            if not isinstance(block, dict) or ":" in operator:  # ForAnyValue:/ForAllValues:
                 return "unknown"
-    return "true" if all(results) else "false"
+            base = operator.replace("IfExists", "")
+            if base not in SUPPORTED_OPERATORS:
+                return "unknown"
+            for key, value in block.items():
+                if key.startswith(UNRESOLVABLE_PREFIXES) and not key.lower().startswith("aws:principaltag/"):
+                    return "unknown"
+                present, actual = _context_value(key, context)
+                wanted = as_list(value)
+                if base == "Null":
+                    ok = (not present) == (str(wanted[0]).lower() == "true")
+                elif not present:
+                    ok = operator.endswith("IfExists") or base in NEGATED or base == "DateNotEquals"
+                else:
+                    ok = _compare(operator, actual, wanted)
+                if not ok:
+                    return "false"
+    except (_Unresolvable, ValueError, IndexError):
+        return "unknown"
+    return "true"
 
 
 def statement_ref(policy: Policy, idx: int, stmt: dict) -> str:
@@ -135,8 +217,8 @@ def evaluate_all(policies: list[Policy], action: str, resources: list[str], cont
     return UNKNOWN
 
 
-def trust_allows(role: Identity, caller_arn: str, account_id: str) -> str:
-    """Does the role trust policy allow this same-account IAM principal to assume it?"""
+def trust_allows(role: Identity, caller_arn: str, account_id: str, context: dict | None = None) -> str:
+    """Does the role trust policy allow this same-account IAM principal to assume it? Conditions use the caller's context."""
     if not role.trust_policy:
         return IMPLICIT_DENY
     allowed, unknown = False, False
@@ -144,7 +226,13 @@ def trust_allows(role: Identity, caller_arn: str, account_id: str) -> str:
         if not _action_match(as_list(stmt.get("Action")), "sts:AssumeRole"):
             continue
         principal = stmt.get("Principal")
-        if stmt.get("Condition") or set(stmt) - {"Sid", "Effect", "Action", "Principal"}:
+        if set(stmt) - {"Sid", "Effect", "Action", "Principal", "Condition"}:
+            unknown = True
+            continue
+        cond = _condition_state(stmt.get("Condition") or {}, dict(context or {}, account_id=account_id))
+        if cond == "false":
+            continue
+        if cond == "unknown":
             unknown = True
             continue
         if principal == "*" or (isinstance(principal, dict) and "*" in as_list(principal.get("AWS"))):
@@ -188,19 +276,47 @@ RESOURCE_STMT_KEYS = {"Sid", "Effect", "Principal", "Action", "Resource", "Condi
 
 @dataclass
 class Principal:
-    """Who is asking. For a role session, policies/boundary/arn are the role's and context carries token_issue_time."""
+    """Who is asking.
+
+    kind: "user" | "role" | "session". For a session, arn/policies/boundary are the role's, session_arn is the
+    assumed-role ARN and session_policy (if the AssumeRole call passed one) further limits the session.
+    scps: service control policies that apply to the account (every one must allow).
+    """
     arn: str
     policies: list[Policy]
     boundary: Policy | None = None
     context: dict = field(default_factory=dict)
+    kind: str = "user"
+    session_arn: str | None = None
+    session_policy: Policy | None = None
+    scps: list[Policy] = field(default_factory=list)
 
 
-def principal_for(identity: Identity, context: dict | None = None) -> Principal:
-    return Principal(identity.arn, identity.policies, identity.permissions_boundary, dict(context or {}))
+def principal_for(identity: Identity, context: dict | None = None, env=None, session=None) -> Principal:
+    """Build the evaluation principal (and its condition context) for an identity or one of its role sessions."""
+    account = identity.arn.split(":")[4] if identity.arn.count(":") >= 5 else ""
+    ctx = {"principal_arn": identity.arn, "account_id": account, "principal_tags": dict(identity.tags),
+           "principal_type": "User" if identity.type == "IAM_USER" else "AssumedRole", "secure_transport": True}
+    if identity.type == "IAM_USER":
+        ctx["username"] = identity.name
+    if env is not None:
+        ctx["region"] = env.region
+    ctx.update(context or {})
+    kind = "user" if identity.type == "IAM_USER" else ("session" if session is not None or "token_issue_time" in ctx else "role")
+    session_arn = None
+    session_policy = None
+    if session is not None:
+        session_arn = f"arn:aws:sts::{account}:assumed-role/{identity.name}/{session.session_name or session.id}"
+        session_policy = Policy(name=f"session-policy:{session.id}", document=session.session_policy) if session.session_policy else None
+    return Principal(identity.arn, identity.policies, identity.permissions_boundary, ctx, kind, session_arn, session_policy,
+                     list(getattr(env, "scps", []) or []) if env is not None else [])
 
 
-def _principal_matches(stmt_principal, principal_arn: str, account_id: str, effect: str) -> str:
-    """'match' | 'skip' | 'unknown' for a resource-policy Principal element (same-account model)."""
+def _principal_matches(stmt_principal, principal: Principal, account_id: str, effect: str) -> str:
+    """'match' | 'session' | 'skip' | 'unknown' for a resource-policy Principal element (same-account model).
+
+    'session' means the grant names the assumed-role SESSION ARN (not limited by boundary/session policy).
+    """
     if stmt_principal == "*":
         return "match"
     if not isinstance(stmt_principal, dict):
@@ -208,20 +324,24 @@ def _principal_matches(stmt_principal, principal_arn: str, account_id: str, effe
     aws = as_list(stmt_principal.get("AWS"))
     if not aws:
         return "skip"  # Service / Federated principals never apply to IAM users or role sessions
-    if "*" in aws or principal_arn in aws:
+    if principal.session_arn and principal.session_arn in aws:
+        return "session"
+    if "*" in aws or principal.arn in aws:
         return "match"
     root = f"arn:aws:iam::{account_id}:root"
     if root in aws or account_id in aws:
         # Allow to the account root delegates to IAM policies (no direct grant); a Deny applies to everyone.
         return "match" if effect == "Deny" else "skip"
-    if any(":assumed-role/" in a for a in aws):
-        return "unknown"
+    if principal.kind == "session" and not principal.session_arn and any(":assumed-role/" in a for a in aws):
+        return "unknown"  # session name unknown: cannot tell whether a session-ARN grant matches
     return "skip"
 
 
 def evaluate_resource_policy(doc: dict | None, label: str, principal: Principal, account_id: str, action: str,
-                             resource: str) -> Decision:
+                             resource: str, context: dict | None = None) -> Decision:
+    """Evaluate a resource policy. Allow refs that name the session ARN are tagged with a 'session::' prefix."""
     d = Decision(IMPLICIT_DENY)
+    context = context if context is not None else principal.context
     for idx, stmt in enumerate(as_list((doc or {}).get("Statement"))):
         ref = f"{label}#{stmt.get('Sid') or idx}"
         if set(stmt) - RESOURCE_STMT_KEYS:  # NotPrincipal, NotAction, NotResource ...
@@ -230,52 +350,89 @@ def evaluate_resource_policy(doc: dict | None, label: str, principal: Principal,
             continue
         if not _action_match(as_list(stmt.get("Action")), action) or not _resource_match(as_list(stmt.get("Resource")), resource):
             continue
-        who = _principal_matches(stmt.get("Principal"), principal.arn, account_id, stmt.get("Effect", "Allow"))
+        who = _principal_matches(stmt.get("Principal"), principal, account_id, stmt.get("Effect", "Allow"))
         if who == "skip":
             continue
-        cond = _condition_state(stmt.get("Condition") or {}, principal.context)
+        cond = _condition_state(stmt.get("Condition") or {}, context)
         if cond == "false":
             continue
         if who == "unknown" or cond == "unknown":
             d.unknown_refs.append(ref)
             continue
-        (d.deny_refs if stmt.get("Effect") == "Deny" else d.allow_refs).append(ref)
+        if stmt.get("Effect") == "Deny":
+            d.deny_refs.append(ref)
+        else:
+            d.allow_refs.append(("session::" if who == "session" else "") + ref)
     d.result = DENY if d.deny_refs else UNKNOWN if d.unknown_refs else ALLOW if d.allow_refs else IMPLICIT_DENY
     return d
 
 
 def authorize(principal: Principal, action: str, resource: str, resource_policy: dict | None = None,
-              resource_label: str = "resource-policy", account_id: str = "") -> Decision:
-    """Same-account decision: explicit Deny anywhere wins; allowed if (identity Allow within boundary) OR resource-policy Allow.
+              resource_label: str = "resource-policy", account_id: str = "", resource_tags: dict | None = None) -> Decision:
+    """Same-account AWS policy evaluation for the supported model.
 
-    Simplification (documented): a resource-policy grant naming the principal ARN is not limited by the boundary.
+    1. Explicit Deny in any SCP, identity policy, boundary, session policy or resource policy -> DENY.
+    2. SCPs (if any) must allow.
+    3. Allowed by an identity-policy Allow that the boundary and (for sessions) the session policy also allow, OR by a
+       resource-policy grant. Grants naming a user ARN or a role-session ARN are not limited by the boundary / session
+       policy; grants naming a ROLE ARN are, for its sessions (AWS documented behaviour).
     """
-    ident = evaluate(principal.policies, action, resource, principal.context)
-    bnd = evaluate([principal.boundary], action, resource, principal.context) if principal.boundary else None
-    res = evaluate_resource_policy(resource_policy, resource_label, principal, account_id, action, resource) \
+    ctx = dict(principal.context)
+    ctx.setdefault("account_id", account_id)
+    if resource_tags is not None:
+        ctx["resource_tags"] = resource_tags
+    ident = evaluate(principal.policies, action, resource, ctx)
+    bnd = evaluate([principal.boundary], action, resource, ctx) if principal.boundary else None
+    sess = evaluate([principal.session_policy], action, resource, ctx) if principal.session_policy else None
+    scp = evaluate(principal.scps, action, resource, ctx) if principal.scps else None
+    if principal.scps:  # every SCP must allow (flat model of the organisation hierarchy)
+        per_scp = [evaluate([p], action, resource, ctx) for p in principal.scps]
+        scp.result = (DENY if any(x.result == DENY for x in per_scp) else
+                      UNKNOWN if any(x.result == UNKNOWN for x in per_scp) else
+                      ALLOW if all(x.result == ALLOW for x in per_scp) else IMPLICIT_DENY)
+    res = evaluate_resource_policy(resource_policy, resource_label, principal, account_id, action, resource, ctx) \
         if resource_policy else Decision(IMPLICIT_DENY)
-    parts = [x for x in (ident, bnd, res) if x is not None]
+    parts = [x for x in (ident, bnd, sess, scp, res) if x is not None]
     out = Decision(IMPLICIT_DENY, deny_refs=[r for x in parts for r in x.deny_refs],
                    unknown_refs=[r for x in parts for r in x.unknown_refs])
     if out.deny_refs:
         out.result = DENY
         return out
-    identity_ok = ident.result == ALLOW and (bnd is None or bnd.result == ALLOW)
-    identity_unknown = ident.result in (ALLOW, UNKNOWN) and (bnd is None or bnd.result in (ALLOW, UNKNOWN)) and not identity_ok
-    if identity_ok or res.result == ALLOW:
+    if scp is not None and scp.result != ALLOW:
+        out.result = UNKNOWN if scp.result == UNKNOWN else IMPLICIT_DENY
+        return out
+
+    def within(*limits) -> str:
+        states = [x.result for x in limits if x is not None]
+        if all(s == ALLOW for s in states):
+            return ALLOW
+        return UNKNOWN if all(s in (ALLOW, UNKNOWN) for s in states) else IMPLICIT_DENY
+
+    identity_state = within(ident, bnd, sess)
+    direct_grant = any(not r.startswith("session::") for r in res.allow_refs)
+    session_grant = any(r.startswith("session::") for r in res.allow_refs)
+    if res.result == ALLOW and (session_grant or principal.kind != "session"):
+        resource_state = ALLOW  # user ARN / session ARN grants are not limited by boundary or session policy
+    elif res.result == ALLOW and direct_grant:
+        resource_state = within(res, bnd, sess)  # role-ARN grant used by a session: limited like identity policies
+    else:
+        resource_state = res.result if res.result == UNKNOWN else IMPLICIT_DENY
+    if ALLOW in (identity_state, resource_state):
         out.result = ALLOW
-        out.allow_refs = (ident.allow_refs + (bnd.allow_refs if bnd else []) if identity_ok else []) + res.allow_refs
-    elif identity_unknown or res.result == UNKNOWN:
+        out.allow_refs = (ident.allow_refs if identity_state == ALLOW else []) + \
+            ([r.replace("session::", "") for r in res.allow_refs] if resource_state == ALLOW else [])
+    elif UNKNOWN in (identity_state, resource_state):
         out.result = UNKNOWN
     return out
 
 
 def authorize_any(principal: Principal, action: str, resources: list[str], resource_policy: dict | None = None,
-                  resource_label: str = "resource-policy", account_id: str = "") -> tuple[str, list[str], list[str]]:
+                  resource_label: str = "resource-policy", account_id: str = "",
+                  resource_tags: dict | None = None) -> tuple[str, list[str], list[str]]:
     """ALLOW if any resource is allowed; else UNKNOWN if any unknown. Returns (result, statement refs, allowed resources)."""
     allowed, refs, unknown = [], [], False
     for r in resources:
-        d = authorize(principal, action, r, resource_policy, resource_label, account_id)
+        d = authorize(principal, action, r, resource_policy, resource_label, account_id, resource_tags)
         if d.allowed:
             allowed.append(r)
             refs.extend(d.allow_refs)
@@ -288,8 +445,9 @@ def authorize_any(principal: Principal, action: str, resources: list[str], resou
 
 
 def authorize_all(principal: Principal, action: str, resources: list[str], resource_policy: dict | None = None,
-                  account_id: str = "") -> str:
-    results = {authorize(principal, action, r, resource_policy, account_id=account_id).result for r in resources}
+                  account_id: str = "", resource_tags: dict | None = None) -> str:
+    results = {authorize(principal, action, r, resource_policy, account_id=account_id, resource_tags=resource_tags).result
+               for r in resources}
     if results == {ALLOW}:
         return ALLOW
     if DENY in results or IMPLICIT_DENY in results:

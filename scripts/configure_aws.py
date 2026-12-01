@@ -19,7 +19,7 @@ MAPPING = {
     "operator_user_name": "OPERATOR_USER_NAME", "sensitive_bucket_name": "SENSITIVE_BUCKET_NAME",
     "report_bucket_name": "REPORT_BUCKET_NAME", "cloudtrail_bucket_name": "CLOUDTRAIL_BUCKET_NAME",
     "dynamodb_table_name": "DYNAMODB_TABLE_NAME", "lambda_function_name": "LAMBDA_FUNCTION_NAME",
-    "sqs_queue_url": "SQS_QUEUE_URL", "cloudtrail_name": "CLOUDTRAIL_NAME",
+    "sqs_queue_url": "SQS_QUEUE_URL", "cloudtrail_name": "CLOUDTRAIL_NAME", "eventbridge_rules": "EVENTBRIDGE_RULE_NAMES",
 }
 
 
@@ -27,7 +27,8 @@ def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     outputs = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    values = {env: str(outputs[k]["value"]) for k, env in MAPPING.items() if k in outputs}
+    values = {env: ",".join(outputs[k]["value"]) if isinstance(outputs[k]["value"], list) else str(outputs[k]["value"])
+              for k, env in MAPPING.items() if k in outputs}
     env_path = ROOT / ".env"
     lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else \
         (ROOT / ".env.example").read_text(encoding="utf-8").splitlines()

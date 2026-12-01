@@ -84,6 +84,21 @@ data "aws_iam_policy_document" "operator" {
     resources = [aws_s3_bucket.sensitive.arn, aws_s3_bucket.reports.arn, aws_s3_bucket.trail.arn]
   }
   statement {
+    sid       = "RestoreAppBucketPoliciesOnly" # never the CloudTrail bucket
+    actions   = ["s3:PutBucketPolicy"]
+    resources = [aws_s3_bucket.sensitive.arn, aws_s3_bucket.reports.arn]
+  }
+  statement {
+    sid       = "OracleAndMonitoringHealth"
+    actions   = ["iam:SimulatePrincipalPolicy", "cloudtrail:GetTrailStatus", "events:DescribeRule"]
+    resources = ["*"]
+  }
+  statement {
+    sid       = "ReadAccountGuardrails"
+    actions   = ["organizations:ListPoliciesForTarget", "organizations:DescribePolicy"]
+    resources = ["*"]
+  }
+  statement {
     sid       = "DiscoverTableAndFunction"
     actions   = ["dynamodb:DescribeTable", "dynamodb:ListTagsOfResource", "lambda:GetFunction", "lambda:GetPolicy"]
     resources = [aws_dynamodb_table.customers.arn, aws_lambda_function.document.arn]

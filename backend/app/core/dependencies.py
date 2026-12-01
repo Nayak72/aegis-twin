@@ -12,8 +12,8 @@ def evaluate_requirement(env: Environment, req) -> dict:
         return {"id": req.id, "status": "UNKNOWN", "reason": "principal or resource missing from environment"}
     if req.requires_active_credential and not principal.credential_active:
         return {"id": req.id, "status": "FAIL", "reason": f"{principal.name} has no active credential"}
-    result = authorize_all(principal_for(principal), req.action, resource.probe_arns(req.object_prefix), resource.resource_policy,
-                           env.account_id)
+    result = authorize_all(principal_for(principal, env=env), req.action, resource.probe_arns(req.object_prefix),
+                           resource.resource_policy, env.account_id, resource.tags)
     if result == ALLOW:
         return {"id": req.id, "status": "PASS", "reason": f"{req.action} allowed on {resource.name}"}
     if result == UNKNOWN:

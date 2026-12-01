@@ -12,10 +12,11 @@ from datetime import datetime
 from ..schemas import ChangeOp, Environment, RoleSession
 from . import scoring
 from .attack_analysis import analyze, path_elements
-from .changes import (apply_ops, deny_policy, describe_op, environment_revision, restore_policy_ops,
+from .changes import (apply_ops, deny_policy, describe_op, environment_revision, restore_policy_ops, restore_resource_policy_ops,
                       revoke_sessions_statement)
 from .dependencies import evaluate_services
-from .lab_model import REMEDIABLE_IDENTITIES, LabMap, containment_prefix
+from .usage import usage_impact
+from .lab_model import REMEDIABLE_IDENTITIES, REMEDIABLE_RESOURCES, LabMap, containment_prefix
 from .twin import build_graph, session_node_id, to_cytoscape
 
 TYPE_PRIORITY = {"RESTORE_APPROVED_POLICY": 0, "APPLY_TARGETED_DENY": 1, "COMBINED": 2, "DISABLE_LAB_ACCESS_KEY": 3,
@@ -29,6 +30,7 @@ class IncidentContext:
     sessions: list[RoleSession] = field(default_factory=list)
     observed_resources: set[str] = field(default_factory=set)
     now: datetime | None = None
+    observed_usage: list[dict] = field(default_factory=list)  # legitimate operations seen in the event history
     assumable_roles: set[str] = field(default_factory=set)  # roles the affected identity can assume (filled during simulation)
 
     def start_nodes(self) -> list[str]:
@@ -97,6 +99,24 @@ def generate_strategies(env: Environment, ctx: IncidentContext, lab: LabMap, bef
         strategies.append(Strategy(sid, "RESTORE_APPROVED_POLICY", title,
                                    f"Replace the inline policies of {ident.name} with the approved least-privilege baseline "
                                    "and remove non-approved inline policies.", ops, [target]))
+
+    # A2 - restore approved bucket policy for remediable buckets that are on a critical path and have drifted
+    on_path = {n for p in before["paths"] for n in p["nodes"]}
+    for bucket in sorted(REMEDIABLE_RESOURCES & on_path):
+        ops = restore_resource_policy_ops(env, lab, bucket)
+        if ops:
+            res = env.resource(bucket)
+            strategies.append(Strategy(f"RESTORE_APPROVED_RESOURCE_POLICY:{bucket}", "RESTORE_APPROVED_POLICY",
+                                       f"Restore approved bucket policy ({res.name})",
+                                       "Replace the bucket policy with the approved template, removing non-approved grants.",
+                                       ops, [bucket]))
+    resource_restores = [s for s in strategies if s.id.startswith("RESTORE_APPROVED_RESOURCE_POLICY:")]
+    identity_restore = next((s for s in strategies if s.id == f"RESTORE_APPROVED_POLICY:{ctx.affected_identity}" and s.applicable), None)
+    if resource_restores and identity_restore:
+        ops = identity_restore.ops + [o for s in resource_restores for o in s.ops]
+        strategies.append(Strategy("COMBINED:restore-identity+resource", "COMBINED", "Combined: restore identity and bucket policies",
+                                   "Restore the affected identity's approved policies AND the approved bucket policy.",
+                                   ops, sorted({o.target for o in ops})))
 
     # B - disable designated controlled credential
     sid = f"DISABLE_LAB_ACCESS_KEY:{ctx.affected_identity}"
@@ -196,6 +216,7 @@ def simulate_strategy(env: Environment, ctx: IncidentContext, strategy: Strategy
         after_env.services_running = False
     after, g_after = analyze_environment(after_env, ctx)
     services_after = evaluate_services(after_env)
+    usage = usage_impact(env, after_env, ctx.observed_usage)
     a1 = len(after["reachable_critical"])
     r = scoring.risk_reduction(a0, a1)
     d = scoring.disruption(services_after)
@@ -209,14 +230,19 @@ def simulate_strategy(env: Environment, ctx: IncidentContext, strategy: Strategy
         warnings.append(f"Critical security outcome UNKNOWN for {', '.join(after['unknown_critical'])}")
     unrevoked = ctx.assumable_roles - {o.target for o in strategy.ops if o.policy_name and "revoke" in o.policy_name}
     if unrevoked and not strategy.stop_clients and not any(o.policy_name and "revoke" in o.policy_name for o in strategy.ops):
+        recent = [f"{r} last used {env.identity(r).last_used:%Y-%m-%d %H:%M} UTC" for r in sorted(unrevoked)
+                  if env.identity(r) and env.identity(r).last_used]
         warnings.append(f"{ctx.affected_identity} can assume {', '.join(sorted(unrevoked))}: sessions issued outside the observed "
-                        "evidence would not be modelled or revoked by this strategy.")
+                        "evidence would not be modelled or revoked by this strategy" + (f" ({'; '.join(recent)})." if recent else "."))
     if strategy.type == "DISABLE_LAB_ACCESS_KEY" and ctx.sessions:
         warnings.append("Disabling a long-term access key does not revoke already-issued temporary role sessions.")
     if strategy.stop_clients:
         warnings.append("Simulation-only baseline; never executed live. Credentials remain valid.")
     if strategy.type == "COMBINED" or "revoke" in strategy.id:
         warnings.append("Session revocation denies ALL actions for sessions issued before the policy timestamp, including legitimate ones.")
+    if usage["broken"]:
+        warnings.append(f"Would deny {len(usage['broken'])} distinct operation(s) observed in legitimate activity "
+                        f"(e.g. {usage['broken'][0]['principal']} {usage['broken'][0]['action']}).")
     broken = [x for x in services_after if x["status"] != "PASS"]
     for b in broken:
         was_ok = next((x for x in before_services if x["id"] == b["id"]), {}).get("status") == "PASS"
@@ -245,6 +271,8 @@ def simulate_strategy(env: Environment, ctx: IncidentContext, strategy: Strategy
         "complete_containment": complete, "safety_warnings": warnings,
         "predicted_graph": predicted_graph, "modifications": len(strategy.ops),
         "after_revision": environment_revision(after_env), "recommended": False,
+        "observed_usage": {"checked": usage["observed_operations"], "preserved": usage["preserved"],
+                           "broken": [f"{u['principal']} {u['action']} {u['arn']} (seen {u['count']}x)" for u in usage["broken"]]},
     }
 
 

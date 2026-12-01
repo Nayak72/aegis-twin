@@ -52,13 +52,22 @@ class AwsLab:
         """Execute predefined ops in order; stops at the first failure (partial completion is reported)."""
         if dry_run:
             return [{"op": o.op, "target": o.target, "policy_name": o.policy_name, "status": "dry_run"} for o in ops]
-        iam = self.session.client("iam")
+        clients: dict = {}
+
+        def client(name):
+            if name not in clients:
+                clients[name] = self.session.client(name)
+            return clients[name]
+
         results = []
         for op in ops:
+            iam = client("iam") if op.op != "put_resource_policy" else None
             name = self.lab.names[op.target]
             is_user = op.target.endswith("-user")
             try:
-                if op.op == "put_inline_policy":
+                if op.op == "put_resource_policy":
+                    client("s3").put_bucket_policy(Bucket=name, Policy=json.dumps(op.document))
+                elif op.op == "put_inline_policy":
                     doc = json.dumps(op.document)
                     if is_user:
                         iam.put_user_policy(UserName=name, PolicyName=op.policy_name, PolicyDocument=doc)
@@ -83,6 +92,61 @@ class AwsLab:
                 results.append({"op": op.op, "target": op.target, "policy_name": op.policy_name, "status": "failed", "error": code})
                 break
         return results
+
+    # ---- monitoring health / independent oracle ---------------------------------------------
+    def monitoring_health(self) -> dict:
+        """Read-only checks that the event pipeline can deliver: trail logging, rules enabled, queue backlog."""
+        checks = []
+
+        def run(name, fn):
+            try:
+                ok, detail = fn()
+                checks.append({"check": name, "status": "PASS" if ok else "FAIL", "detail": detail})
+            except (ClientError, BotoCoreError) as exc:
+                code = exc.response["Error"]["Code"] if isinstance(exc, ClientError) else type(exc).__name__
+                checks.append({"check": name, "status": "UNKNOWN", "detail": code})
+
+        if self.settings.cloudtrail_name:
+            def trail():
+                st = self.session.client("cloudtrail").get_trail_status(Name=self.settings.cloudtrail_name)
+                err = st.get("LatestDeliveryError")
+                return bool(st.get("IsLogging")) and not err, f"IsLogging={st.get('IsLogging')}" + (f", delivery error {err}" if err else "")
+            run("CloudTrail logging", trail)
+        for rule in self.settings.eventbridge_rules:
+            def rule_state(rule=rule):
+                state = self.session.client("events").describe_rule(Name=rule)["State"]
+                return state.startswith("ENABLED"), f"{rule}: {state}"
+            run(f"EventBridge rule {rule}", rule_state)
+        if self.settings.sqs_queue_url:
+            def queue():
+                attrs = self.session.client("sqs").get_queue_attributes(
+                    QueueUrl=self.settings.sqs_queue_url, AttributeNames=["ApproximateNumberOfMessages"])["Attributes"]
+                backlog = int(attrs.get("ApproximateNumberOfMessages", 0))
+                return backlog < 500, f"backlog {backlog} message(s)"
+            run("SQS queue backlog", queue)
+        return {"mode": "aws", "checks": checks}
+
+    def oracle_check(self, items: list[dict]) -> dict:
+        """Cross-check AegisTwin identity-side decisions with AWS's own IAM policy simulator (read-only).
+
+        items: [{"principal_arn", "action", "resource_arn", "aegis"}]. The simulator evaluates identity policies,
+        permission boundaries and SCPs (not resource policies here), so the comparison uses AegisTwin's identity-side result.
+        """
+        iam = self.session.client("iam")
+        results = []
+        for it in items:
+            try:
+                r = iam.simulate_principal_policy(PolicySourceArn=it["principal_arn"], ActionNames=[it["action"]],
+                                                  ResourceArns=[it["resource_arn"]])["EvaluationResults"][0]
+                aws = {"allowed": "ALLOW", "explicitDeny": "DENY", "implicitDeny": "IMPLICIT_DENY"}.get(r["EvalDecision"], r["EvalDecision"])
+                agree = aws == it["aegis"] or (aws in ("DENY", "IMPLICIT_DENY") and it["aegis"] in ("DENY", "IMPLICIT_DENY"))
+                results.append({**it, "aws": aws, "agree": agree})
+            except (ClientError, BotoCoreError) as exc:
+                code = exc.response["Error"]["Code"] if isinstance(exc, ClientError) else type(exc).__name__
+                results.append({**it, "aws": "ERROR", "agree": None, "error": code})
+        return {"available": True, "results": results,
+                "agreement": sum(1 for r in results if r["agree"]) / len([r for r in results if r["agree"] is not None])
+                if any(r["agree"] is not None for r in results) else None}
 
     # ---- verification probes -------------------------------------------------------------
     def test_session(self, principal: str):

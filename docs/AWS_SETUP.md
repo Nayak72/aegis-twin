@@ -40,10 +40,10 @@ Put only the **access key IDs** (not secrets) of the two lab users into `.env` a
 cd terraform && terraform output -json > ../data/runtime/tf_outputs.json && cd ..
 python scripts/configure_aws.py data/runtime/tf_outputs.json --verify
 ```
-Then in `.env`: `AEGIS_MODE=aws`, keep `AEGIS_DRY_RUN=true`, `AWS_PROFILE=aegistwin-operator`.
+Then in `.env`: `AEGIS_MODE=aws`, keep `AEGIS_DRY_RUN=true`, `AWS_PROFILE=aegistwin-operator`. The import also fills `EVENTBRIDGE_RULE_NAMES` (used by the monitoring-health check). The operator policy includes read-only `iam:SimulatePrincipalPolicy` (independent oracle), `cloudtrail:GetTrailStatus`, `events:DescribeRule` and `organizations:ListPoliciesForTarget/DescribePolicy` (SCPs; harmless if the account is not in an Organization).
 
 ## 6. Bring-up checklist (in order)
-1. Start backend; `/api/status` shows `aws_connection: connected` and a discovery timestamp.
+1. Start backend; `/api/status` shows `aws_connection: connected` and a discovery timestamp; `/api/monitoring/health` shows the trail logging and rules enabled.
 2. Cloud Twin shows the baseline graph with no critical exposure for the reports user.
 3. Run a harmless read with a test profile (`aws s3 cp s3://<report-bucket>/reports/report-2026-01.csv - --profile aegistwin-reports-test`) and wait a few minutes for the event to appear (monitoring source `sqs`).
 4. Preview a scenario in dry-run; confirm no change happened.

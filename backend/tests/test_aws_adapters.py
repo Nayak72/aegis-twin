@@ -87,9 +87,10 @@ def _stub_discovery(iam_stub, s3_stub, ddb_stub, lam_stub, lm):
 
 def test_discovery_builds_normalized_environment():
     lm = lab()
-    clients = {n: client(n) for n in ("iam", "s3", "dynamodb", "lambda")}
+    clients = {n: client(n) for n in ("iam", "s3", "dynamodb", "lambda", "organizations")}
     stubs = {n: Stubber(c) for n, c in clients.items()}
     _stub_discovery(stubs["iam"], stubs["s3"], stubs["dynamodb"], stubs["lambda"], lm)
+    stubs["organizations"].add_client_error("list_policies_for_target", "AWSOrganizationsNotInUseException")
     for s in stubs.values():
         s.activate()
     env = AwsDiscovery(FakeSession(clients), lm, {"lab-reports-user": "AKIAREPORTSKEY000001"}).discover()

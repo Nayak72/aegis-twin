@@ -98,6 +98,9 @@ export default function Reports() {
                 <tbody>{ev.detection_cases.map((c) => <tr key={c.case} className="border-t border-line/60"><td className="py-1 pr-2">{c.case}</td><td className="pr-2">{c.label}</td><td className={`pr-2 font-medium ${['TP', 'TN'].includes(c.outcome) ? 'text-ok' : 'text-bad'}`}>{c.outcome}</td><td className="pr-2">{c.open_incidents} {c.severities}</td><td className="pr-2">{c.superseded_incidents}</td><td className="text-muted">{c.description}</td></tr>)}</tbody></table>
             </div>
           </>)}
+          {ev.randomized_cases && (
+            <p className="text-xs mt-3"><b>Randomized variants:</b> {ev.randomized_cases.length} seeded cases (timing, object keys, attacker networks, shuffled delivery, noise) – {ev.randomized_cases.filter((r) => ['TP', 'TN'].includes(r.outcome)).length} correct, misses / false alarms: {ev.randomized_cases.filter((r) => ['FN', 'FP'].includes(r.outcome)).map((r) => r.case).join(', ') || 'none'}.</p>
+          )}
           {ev.r06_sensitivity && (<>
             <h4 className="text-xs uppercase text-muted mt-4 mb-1">R06 sensitivity – Document Service calls within 45 s (normal limit 5 / 60 s)</h4>
             <div className="flex flex-wrap gap-1">{ev.r06_sensitivity.map((r) => (
@@ -108,6 +111,10 @@ export default function Reports() {
         </>)}
       </Card>
       <Card title="Rule refinement suggestions" subtitle="Feedback loop: derived from incidents analysts marked benign or false positive. Nothing is applied automatically.">
+        {suggestions.data?.rate_thresholds?.length > 0 && (
+          <table className="w-full text-xs mb-3"><thead className="text-muted text-left"><tr><th className="py-1 font-medium">Identity</th><th className="font-medium">R06 limit</th><th className="font-medium">Observed peak / window</th><th className="font-medium">Legit ops</th><th className="font-medium">Suggested</th><th className="font-medium">Advice</th></tr></thead>
+            <tbody>{suggestions.data.rate_thresholds.map((r) => <tr key={r.identity} className="border-t border-line/60"><td className="py-1">{r.identity}</td><td>{r.current_limit}</td><td>{r.observed_peak_per_window}</td><td>{r.legitimate_operations}</td><td>{r.suggested_limit ?? '—'}</td><td className="text-muted">{r.advice}</td></tr>)}</tbody></table>
+        )}
         {suggestions.data && (suggestions.data.expected_operation_candidates.length || suggestions.data.expected_source_candidates.length) ? (
           <div className="text-xs space-y-1">
             {suggestions.data.expected_source_candidates.map((s, i) => <div key={`s${i}`}>Add <span className="mono">{s.add_expected_source_cidr}</span> to <b>{s.identity}</b> expected_source_cidrs <span className="text-muted">(incidents {s.incidents.join(', ')}; {s.dispositions.join(', ')})</span></div>)}

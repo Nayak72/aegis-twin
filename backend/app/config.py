@@ -70,6 +70,7 @@ class Settings:
     operator_user_name: str = ""
     sqs_queue_url: str = ""
     cloudtrail_name: str = ""
+    eventbridge_rules: list[str] = field(default_factory=list)
     fixture_dir: Path = DATA_DIR / "fixtures"
     snapshot_dir: Path = REPO_ROOT / "snapshots"
     report_dir: Path = REPO_ROOT / "reports"
@@ -146,6 +147,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         operator_user_name=e("OPERATOR_USER_NAME", ""),
         sqs_queue_url=e("SQS_QUEUE_URL", ""),
         cloudtrail_name=e("CLOUDTRAIL_NAME", ""),
+        eventbridge_rules=[x.strip() for x in (e("EVENTBRIDGE_RULE_NAMES", "") or "").split(",") if x.strip()],
         fixture_dir=_path(e("FIXTURE_DIRECTORY"), "./data/fixtures"),
         snapshot_dir=_path(e("SNAPSHOT_DIRECTORY"), "./snapshots"),
         report_dir=_path(e("REPORT_DIRECTORY"), "./reports"),

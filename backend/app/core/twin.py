@@ -30,7 +30,7 @@ def _principal_edges(g: nx.MultiDiGraph, env: Environment, source: str, principa
         allowed_actions, refs, arns, unknown = [], [], set(), False
         for action in actions:
             result, r, allowed_arns = authorize_any(principal, action, res.probe_arns(), res.resource_policy,
-                                                    resource_label(res), env.account_id)
+                                                    resource_label(res), env.account_id, res.tags)
             if result == ALLOW:
                 allowed_actions.append(action)
                 refs += r
@@ -45,10 +45,11 @@ def _principal_edges(g: nx.MultiDiGraph, env: Environment, source: str, principa
     for role in env.identities:
         if role.type != "IAM_ROLE" or role.id == source:
             continue
-        result, refs, _ = authorize_any(principal, "sts:AssumeRole", [role.arn], account_id=env.account_id)
+        result, refs, _ = authorize_any(principal, "sts:AssumeRole", [role.arn], account_id=env.account_id,
+                                        resource_tags=role.tags)
         if result not in (ALLOW, UNKNOWN):
             continue
-        trust = trust_allows(role, principal.arn, env.account_id)
+        trust = trust_allows(role, principal.arn, env.account_id, principal.context)
         if trust not in (ALLOW, UNKNOWN):
             continue
         status = "allow" if result == ALLOW and trust == ALLOW else "unknown"
@@ -72,7 +73,7 @@ def build_graph(env: Environment, sessions: list[RoleSession] | None = None, now
                    protected=False, status="running" if env.services_running else "stopped")
 
     for ident in env.identities:
-        _principal_edges(g, env, ident.id, principal_for(ident))
+        _principal_edges(g, env, ident.id, principal_for(ident, env=env))
 
     for sess in sessions or []:
         role = env.identity(sess.role_id)
@@ -84,7 +85,7 @@ def build_graph(env: Environment, sessions: list[RoleSession] | None = None, now
                    protected=False, credential_active=active, status="active" if active else "expired",
                    issued_to=sess.issued_to, issued_at=sess.issued_at.isoformat(), role=sess.role_id)
         g.add_edge(nid, sess.role_id, key="RUNS_AS", type="RUNS_AS", status="allow", actions=[], resources=[], statements=[])
-        _principal_edges(g, env, nid, principal_for(role, {"token_issue_time": sess.issued_at}))
+        _principal_edges(g, env, nid, principal_for(role, {"token_issue_time": sess.issued_at}, env=env, session=sess))
 
     for res in env.resources:
         if res.type != "LAMBDA_FUNCTION" or not res.execution_role:
@@ -95,8 +96,9 @@ def build_graph(env: Environment, sessions: list[RoleSession] | None = None, now
             target = env.resource(exposure["resource"])
             if role is None or target is None:
                 continue
-            result, refs, arns = authorize_any(principal_for(role), exposure["action"], target.probe_arns(exposure.get("object_prefix")),
-                                               target.resource_policy, resource_label(target), env.account_id)
+            result, refs, arns = authorize_any(principal_for(role, env=env), exposure["action"],
+                                               target.probe_arns(exposure.get("object_prefix")), target.resource_policy,
+                                               resource_label(target), env.account_id, target.tags)
             if result in (ALLOW, UNKNOWN):
                 g.add_edge(res.id, target.id, key="EXPOSES_DATA", type="EXPOSES_DATA",
                            status="allow" if result == ALLOW else "unknown", actions=[exposure["action"]],
