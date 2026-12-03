@@ -1,10 +1,12 @@
 # ---- CloudTrail with narrowly scoped data events -> EventBridge (default bus) -> SQS
 resource "aws_cloudtrail" "lab" {
-  count                         = var.enable_monitoring ? 1 : 0
-  name                          = local.names.trail
-  s3_bucket_name                = aws_s3_bucket.trail.id
-  is_multi_region_trail         = false
-  include_global_service_events = true # IAM and STS management events are global
+  count          = var.enable_monitoring ? 1 : 0
+  name           = local.names.trail
+  s3_bucket_name = aws_s3_bucket.trail.id
+  # Multi-region so global IAM events (emitted in us-east-1) are written to this trail's bucket even when the lab runs
+  # in another region. The backend reads them from S3 because EventBridge only receives IAM events in us-east-1.
+  is_multi_region_trail         = true
+  include_global_service_events = true
   enable_log_file_validation    = true
 
   advanced_event_selector {

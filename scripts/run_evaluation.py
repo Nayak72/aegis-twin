@@ -81,7 +81,7 @@ def containment_case(dataset: str, scenario_id: str) -> dict:
             "mitre": " ".join(m["id"] for m in inc["mitre"]),
             "indicators": " ".join(inc["evidence"]["indicators"]),
             "detection_latency_s_synthetic": round((ts(inc["detected_at"]) - ts(inc["evidence"]["first_evidence_at"])).total_seconds(), 1),
-            "processing_latency_ms": round((ts(stages["DETECTED"]) - ts(inc["evidence"]["last_received_at"])).total_seconds() * 1000, 1),
+            "processing_latency_ms": round((ts(stages["DETECTED"]) - ts(det["analysis"]["detection_input_received_at"])).total_seconds() * 1000, 1),
             "critical_before": len(a["analysis"]["reachable_critical"]),
             "critical_after_actual": len(res["critical_assets_still_reachable"]),
             "risk_reduction": f"{round(rec['risk_reduction'] * 100)}%",

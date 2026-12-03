@@ -84,6 +84,11 @@ data "aws_iam_policy_document" "operator" {
     resources = [aws_s3_bucket.sensitive.arn, aws_s3_bucket.reports.arn, aws_s3_bucket.trail.arn]
   }
   statement {
+    sid       = "ReadTrailLogFiles" # global (IAM) events are read from the trail's log files
+    actions   = ["s3:GetObject"]
+    resources = ["${aws_s3_bucket.trail.arn}/AWSLogs/${var.account_id}/CloudTrail/*"]
+  }
+  statement {
     sid       = "RestoreAppBucketPoliciesOnly" # never the CloudTrail bucket
     actions   = ["s3:PutBucketPolicy"]
     resources = [aws_s3_bucket.sensitive.arn, aws_s3_bucket.reports.arn]
@@ -113,8 +118,15 @@ data "aws_iam_policy_document" "operator" {
   }
 }
 
-resource "aws_iam_user_policy" "operator" {
-  name   = "aegistwin-operator"
-  user   = aws_iam_user.operator.name
-  policy = data.aws_iam_policy_document.operator.json
+# Customer-managed policy: the operator statements exceed the 2,048-character limit for inline user policies.
+resource "aws_iam_policy" "operator" {
+  name        = "aegistwin-operator"
+  description = "AegisTwin backend: read the lab, remediate allowlisted lab identities/bucket policies, consume events"
+  policy      = data.aws_iam_policy_document.operator.json
+  tags        = local.tags
+}
+
+resource "aws_iam_user_policy_attachment" "operator" {
+  user       = aws_iam_user.operator.name
+  policy_arn = aws_iam_policy.operator.arn
 }

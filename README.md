@@ -6,7 +6,7 @@ AegisTwin is an engineering lab prototype for *Cloud Security* and *Threat Intel
 
 It runs completely offline in **fixture mode** (default, no AWS account or credentials). **AWS mode** uses the same analysis code against a Terraform-provisioned lab account.
 
-> Status: fixture mode complete and tested (144 automated tests). AWS adapters are implemented and tested with mocked AWS APIs only. **Live AWS integration has NOT been executed** – see [docs/AWS_SETUP.md](docs/AWS_SETUP.md).
+> Status: fixture mode complete and tested (159 automated tests). AWS adapters are tested with mocked AWS APIs and against a live lab account (one controlled scenario so far) – see [docs/EVALUATION.md](docs/EVALUATION.md) and [docs/AWS_SETUP.md](docs/AWS_SETUP.md).
 
 ## Key features
 - Security digital twin (NetworkX) of IAM users/roles, S3, DynamoDB, Lambda, role sessions and application dependencies
@@ -58,7 +58,7 @@ Fixture lab state lives in `data/runtime/fixture_state.json` (recreated from `da
 
 ## Testing
 ```bash
-cd backend && .venv/Scripts/python -m pytest -q        # 144 tests, no AWS credentials, no network
+cd backend && .venv/Scripts/python -m pytest -q        # 159 tests, no AWS credentials, no network
 python scripts/run_evaluation.py                       # 46 labelled cases (incl. 34 randomized) + R06 sweep
 python scripts/generate_fixtures.py                    # regenerate fixture baseline/scenarios/events (deterministic)
 ```
@@ -99,4 +99,4 @@ Lab-only, same-account, dummy data, restricted IAM model, heuristic severity, ma
 | 6 React dashboard (6 pages) | ✅ built and exercised in a browser |
 | 7 AWS adapters | ✅ implemented · tested with Botocore Stubber only |
 | 8 Evaluation & documentation | ✅ fixture evaluation generated |
-| 9 Live AWS integration | ⛔ **not tested** – requires human-approved provisioning |
+| 9 Live AWS integration | ✅ lab provisioned (ap-southeast-2); Scenario 3 run live end to end (detect → remediate → verify → rollback → reset) · other scenarios not yet run live |

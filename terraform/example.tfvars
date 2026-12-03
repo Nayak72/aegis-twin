@@ -1,6 +1,6 @@
 # Copy to terraform.tfvars (git-ignored) and edit. No credentials belong here.
-region               = "us-east-1"
-account_id           = "123456789012"
+region               = "ap-southeast-2"
+account_id           = "533011766672"
 resource_prefix      = "aegistwin-lab"
 unique_suffix        = "abc123"
 provisioning_profile = "aegistwin-provisioner"

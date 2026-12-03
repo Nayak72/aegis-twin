@@ -138,7 +138,7 @@ def ops_match_entries(ops: list[ChangeOp]) -> list[dict]:
 # ---------------------------------------------------------------------------------------------- ingestion
 def ingest_records(rt: Runtime, records: list[dict], data_source: str, received: datetime | None = None) -> dict:
     received = received or utcnow()
-    stored, duplicates, out_of_scope = 0, 0, 0
+    stored, duplicates, out_of_scope, operator_reads = 0, 0, 0, 0
     new_times: list[datetime] = []
     with session_scope() as db:
         for rec in records:
@@ -150,6 +150,9 @@ def ingest_records(rt: Runtime, records: list[dict], data_source: str, received:
                 continue
             if not in_scope(ev, rt.lab):
                 out_of_scope += 1
+                continue
+            if ev.get("actor_is_operator") and ev.get("read_only") is True:
+                operator_reads += 1  # AegisTwin's own discovery/verification reads: not security-relevant, not stored
                 continue
             if db.scalar(select(EventRow.id).where(EventRow.event_id == ev["event_id"])):
                 duplicates += 1
@@ -166,7 +169,9 @@ def ingest_records(rt: Runtime, records: list[dict], data_source: str, received:
     if new_times:
         rt.monitor["last_event_time"] = max(new_times).isoformat()
         rt.monitor["last_received_at"] = received.isoformat()
+    rt.monitor["operator_reads_skipped"] = rt.monitor.get("operator_reads_skipped", 0) + operator_reads
     result = {"received": len(records), "stored": stored, "duplicates": duplicates, "out_of_scope": out_of_scope,
+              "operator_reads_skipped": operator_reads,
               "incidents_created": [], "incidents_updated": []}
     if new_times:
         result.update(run_detection(rt, min(new_times)))
@@ -181,7 +186,8 @@ def run_detection(rt: Runtime, since: datetime) -> dict:
         rows = db.scalars(select(EventRow).where(EventRow.event_time >= lower).order_by(EventRow.event_time)).all()
         events = [json.loads(r.normalized_data_json) for r in rows]
         ctx = DetectionContext(rt.lab, burst_seconds=s.correlation_window_seconds, unexpected_threshold=s.abnormal_request_threshold,
-                               merge_seconds=s.incident_merge_window_seconds, operations=operation_contexts(db))
+                               merge_seconds=s.incident_merge_window_seconds, operations=operation_contexts(db),
+                               source_cidrs_override=list(s.expected_source_cidrs))
         drafts, labels = detect(events, ctx)
         for r in rows:  # persist classification labels (setup / verification / observed)
             d = json.loads(r.normalized_data_json)
@@ -208,14 +214,29 @@ def run_detection(rt: Runtime, since: datetime) -> dict:
                 open_inc.updated_at = utcnow()
                 updated.append(open_inc.id)
                 continue
-            if related:  # every related incident is already contained/closed: open exactly one follow-up
+            if related:
+                held_all = set().union(*(h for _, h in related))
+                new_items = [e for e in draft["evidence"] if e["event_id"] not in held_all]
+                if new_items and all(e.get("authorized_actor") for e in new_items):
+                    # Late-arriving records of our OWN authorized changes (setup, remediation, rollback, reset):
+                    # add them to the latest incident's audit trail instead of opening a new incident.
+                    latest = related[0][0]
+                    keep_title, keep_sev, keep_score = latest.title, latest.severity, latest.severity_score
+                    _apply_draft(latest, draft)
+                    latest.title, latest.severity, latest.severity_score = keep_title, keep_sev, keep_score
+                    latest.updated_at = utcnow()
+                    updated.append(latest.id)
+                    continue
+                # every related incident is already contained/closed and there is new suspicious evidence: one follow-up
                 draft = {**draft, "title": f"Follow-up: {draft['title']}"}
             _supersede_misattributed(db, draft)
             inc = IncidentRow(status="DETECTED", mode=rt.settings.mode, detected_at=utcnow(), analysis_json="{}", title="",
                               affected_identity=draft["affected_identity"], severity="Low", severity_score=0,
                               evidence_json="{}", mitre_json="[]")
             _apply_draft(inc, draft)
-            inc.analysis_json = json.dumps({"stage_times": {"DETECTED": utcnow().isoformat()}})
+            # Arrival time of the evidence that triggered creation (later evidence must not change processing latency).
+            inc.analysis_json = json.dumps({"stage_times": {"DETECTED": utcnow().isoformat()},
+                                            "detection_input_received_at": draft.get("last_received_at")})
             db.add(inc)
             db.flush()
             existing.append(inc)
@@ -343,6 +364,17 @@ def analyze(rt: Runtime, incident_id: int) -> dict:
         analysis["analysis_revision"] = environment_revision(env)
         analysis["analyzed_at"] = utcnow().isoformat()
         analysis["oracle"] = _oracle(rt, env, g, ctx, result)
+        denied = {(r["action"], r["resource_arn"]) for r in analysis["oracle"].get("results", []) if r.get("allowed_by_org") is False}
+        if denied - rt.scp_denials:
+            # AWS enforces an organization guardrail the model could not read: model it and recompute the analysis.
+            rt.scp_denials |= denied
+            env = rt.environment(fresh=True)
+            result, g = analyze_environment(env, ctx)
+            nodes, edges = path_elements(result)
+            analysis["attack"] = result
+            analysis["attack_graph"] = to_cytoscape(g, nodes, edges, set(result["reachable_critical"]), compromised)
+            analysis["analysis_revision"] = environment_revision(env)
+            analysis["oracle"]["scp_adjusted"] = sorted(f"{a} on {r}" for a, r in denied)
         row.analysis_json = json.dumps(analysis, default=str)
         _supersede_pending(db, incident_id)
         transition(row, "ANALYZED")
@@ -351,29 +383,46 @@ def analyze(rt: Runtime, incident_id: int) -> dict:
 
 
 def _oracle(rt: Runtime, env, g, ctx: IncidentContext, result: dict) -> dict:
-    """Independent cross-check of the first hop of every critical path (identity-side, IAM users/roles only)."""
-    from ..core.permissions import authorize, principal_for
+    """Independent cross-check of EVERY identity-side permission edge in the twin (guardrail sweep)."""
+    return guardrail_sweep(rt, env, g)
 
+
+def guardrail_sweep(rt: Runtime, env, g=None) -> dict:
+    """Ask AWS's IAM policy simulator about every allowed permission edge of every lab IAM user/role.
+
+    Covers the whole modelled permission surface (not only attack-path hops), so organization SCP denials are learned
+    for every lab permission. Results are cached per environment revision. Role sessions cannot be simulated.
+    """
+    from ..core.permissions import authorize, principal_for
+    from ..core.twin import build_graph
+
+    revision = environment_revision(env)
+    cached = rt.guardrail_cache.get(revision)
+    if cached is not None:
+        return cached
+    g = g if g is not None else build_graph(env)
     items, seen = [], set()
-    for p in result["paths"]:
-        start, nxt = p["nodes"][0], p["nodes"][1]
-        ident = env.identity(start)
-        if ident is None:
-            continue  # role sessions cannot be simulated
-        for _, v, d in g.edges(start, data=True):
-            if v != nxt or d["type"] not in ("CAN_READ", "CAN_INVOKE", "CAN_ASSUME"):
+    for u, v, d in g.edges(data=True):
+        ident = env.identity(u)
+        if ident is None or d.get("type") not in ("CAN_READ", "CAN_INVOKE", "CAN_ASSUME") or d.get("status") != "allow":
+            continue
+        for action in d["actions"]:
+            arn = (d["resources"] or [g.nodes[v]["arn"]])[0]
+            if (u, action, arn) in seen:
                 continue
-            for action in d["actions"]:
-                arn = (d["resources"] or [g.nodes[v]["arn"]])[0]
-                if (start, action, arn) in seen:
-                    continue
-                seen.add((start, action, arn))
-                mine = authorize(principal_for(ident, env=env), action, arn, account_id=env.account_id).result
-                items.append({"principal": start, "principal_arn": ident.arn, "action": action, "resource_arn": arn, "aegis": mine})
+            seen.add((u, action, arn))
+            mine = authorize(principal_for(ident, env=env), action, arn, account_id=env.account_id).result
+            items.append({"principal": u, "principal_arn": ident.arn, "action": action, "resource_arn": arn, "aegis": mine})
     try:
-        return rt.adapter.oracle_check(items) if items else {"available": True, "results": [], "agreement": None}
+        out = rt.adapter.oracle_check(items) if items else {"available": True, "results": [], "agreement": None}
     except Exception as exc:  # noqa: BLE001 - the oracle is advisory; never block analysis
         return {"available": False, "reason": f"{type(exc).__name__}", "results": []}
+    out["scope"] = f"{len(items)} identity-side permission edge(s) - all lab users/roles"
+    if out.get("available"):
+        rt.guardrail_cache[revision] = out
+        denied = {(r["action"], r["resource_arn"]) for r in out.get("results", []) if r.get("allowed_by_org") is False}
+        rt.scp_denials |= denied
+    return out
 
 
 def _supersede_pending(db, incident_id: int) -> None:
@@ -838,8 +887,9 @@ def metrics(rt: Runtime) -> dict:
             st = json.loads(inc.analysis_json or "{}").get("stage_times", {})
             if ev.get("first_evidence_at"):
                 det_lat.append((as_utc(inc.detected_at) - parse_time(ev["first_evidence_at"])).total_seconds())
-            if ev.get("last_received_at") and st.get("DETECTED"):
-                proc_lat.append((parse_time(st["DETECTED"]) - parse_time(ev["last_received_at"])).total_seconds() * 1000)
+            received = json.loads(inc.analysis_json or "{}").get("detection_input_received_at")
+            if received and st.get("DETECTED"):
+                proc_lat.append((parse_time(st["DETECTED"]) - parse_time(received)).total_seconds() * 1000)
             fb = (json.loads(inc.analysis_json or "{}").get("analyst_feedback") or [None])[-1]
             if fb:
                 labelled[fb["disposition"]] += 1

@@ -26,7 +26,13 @@ MAPPING = {
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
-    outputs = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    raw = Path(sys.argv[1]).read_bytes()
+    # Windows PowerShell writes UTF-8 with a BOM (Out-File) or UTF-16 (the > operator); accept all of them.
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16")
+    else:
+        text = raw.decode("utf-8-sig")
+    outputs = json.loads(text)
     values = {env: ",".join(outputs[k]["value"]) if isinstance(outputs[k]["value"], list) else str(outputs[k]["value"])
               for k, env in MAPPING.items() if k in outputs}
     env_path = ROOT / ".env"

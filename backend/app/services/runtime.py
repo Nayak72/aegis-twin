@@ -29,12 +29,18 @@ class Runtime:
             else "EventBridge -> SQS delivery is near-real-time (typically minutes), not instantaneous.",
         }
         self.consumer = None
+        self.log_poller = None
+        # (action, resource ARN) pairs AWS's policy simulator reported as denied by organization SCPs. Used when the
+        # account cannot read its SCPs directly, so the model still respects the guardrails AWS actually enforces.
+        self.scp_denials: set[tuple[str, str]] = set()
+        self.guardrail_cache: dict[str, dict] = {}  # environment revision -> guardrail sweep result
 
     def environment(self, fresh: bool = False) -> Environment:
         with self.lock:
             if fresh or self._env is None:
                 try:
                     self._env = self.adapter.discover()
+                    self._apply_observed_scps(self._env)
                     self.last_discovery_error = None
                 except Exception as exc:  # noqa: BLE001
                     self.last_discovery_error = f"{type(exc).__name__}: {exc}"[:400]
@@ -42,6 +48,18 @@ class Runtime:
                     raise ServiceError(503, "discovery_failed", "Environment discovery failed; no result is reported as successful.",
                                        {"error": self.last_discovery_error}) from exc
             return self._env
+
+    def _apply_observed_scps(self, env) -> None:
+        from ..schemas import Policy
+
+        if env.scps or not self.scp_denials:
+            return  # real SCPs were readable, or nothing observed
+        statements = [{"Sid": "ObservedAllow", "Effect": "Allow", "Action": "*", "Resource": "*"}]
+        statements += [{"Sid": f"ObservedOrgDeny{i}", "Effect": "Deny", "Action": [a], "Resource": [r]}
+                       for i, (a, r) in enumerate(sorted(self.scp_denials))]
+        env.scps = [Policy(name="scp:observed-via-iam-policy-simulator", kind="managed", document={"Statement": statements})]
+        env.warnings.append(f"{len(self.scp_denials)} organization SCP denial(s) observed via the IAM policy simulator are "
+                            "modelled as an account guardrail")
 
     def revision(self, fresh: bool = True) -> str:
         return environment_revision(self.environment(fresh=fresh))

@@ -44,11 +44,25 @@ def test_abac_resource_tag_condition(fixture_env):
     e.identity("lab-reports-user").policies.append(Policy(name="abac", document={"Statement": [
         {"Effect": "Allow", "Action": "dynamodb:GetItem", "Resource": "*",
          "Condition": {"StringEquals": {"aws:ResourceTag/aegistwin": "${aws:PrincipalTag/aegistwin}"}}}]}))
-    # policy variables are not resolved -> literal comparison fails safely to "no match" for this tag value
-    g = build_graph(e)
-    assert not edge_types(g, "lab-reports-user", "aegis-customers")
-    e.identity("lab-reports-user").policies[-1].document["Statement"][0]["Condition"] = {"StringEquals": {"aws:ResourceTag/aegistwin": "lab"}}
+    # policy variable resolved from the principal's tags: both carry aegistwin=lab -> allowed
     assert "CAN_READ" in edge_types(build_graph(e), "lab-reports-user", "aegis-customers")
+    e.identity("lab-reports-user").tags["aegistwin"] = "other"
+    assert not edge_types(build_graph(e), "lab-reports-user", "aegis-customers")
+    del e.identity("lab-reports-user").tags["aegistwin"]  # missing variable -> never matches
+    assert not edge_types(build_graph(e), "lab-reports-user", "aegis-customers")
+
+
+@pytest.mark.parametrize("resource, ctx, want", [
+    ("arn:aws:s3:::b/home/${aws:username}/*", {"username": "alice"}, ALLOW),
+    ("arn:aws:s3:::b/home/${aws:username}/*", {"username": "bob"}, IMPLICIT_DENY),
+    ("arn:aws:s3:::b/home/${aws:username}/*", {}, UNKNOWN),                       # key cannot be resolved
+    ("arn:aws:s3:::b/home/${aws:PrincipalTag/team}/*", {"principal_tags": {}}, IMPLICIT_DENY),  # missing -> no match
+    ("arn:aws:s3:::b/home/${aws:SourceIp}/*", {"username": "alice"}, UNKNOWN),    # attacker-controlled
+    ("arn:aws:s3:::b/literal${*}", {}, IMPLICIT_DENY),                             # ${*} is a literal '*'
+])
+def test_policy_variables_in_resources(resource, ctx, want):
+    p = Policy(name="v", document={"Statement": [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": resource}]})
+    assert evaluate([p], "s3:GetObject", "arn:aws:s3:::b/home/alice/doc.txt", ctx).result == want
 
 
 # ------------------------------------------------------------------ session policies, SCPs, boundaries

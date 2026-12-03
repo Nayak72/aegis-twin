@@ -71,6 +71,10 @@ class Settings:
     sqs_queue_url: str = ""
     cloudtrail_name: str = ""
     eventbridge_rules: list[str] = field(default_factory=list)
+    cloudtrail_global_regions: list[str] = field(default_factory=lambda: ["us-east-1"])  # where global IAM events land
+    cloudtrail_log_poll_seconds: int = 60
+    drift_check_enabled: bool = True
+    expected_source_cidrs: list[str] = field(default_factory=list)  # deployment override for the identities' expected networks
     fixture_dir: Path = DATA_DIR / "fixtures"
     snapshot_dir: Path = REPO_ROOT / "snapshots"
     report_dir: Path = REPO_ROOT / "reports"
@@ -148,6 +152,10 @@ def load_settings(env_file: Path | None = None) -> Settings:
         sqs_queue_url=e("SQS_QUEUE_URL", ""),
         cloudtrail_name=e("CLOUDTRAIL_NAME", ""),
         eventbridge_rules=[x.strip() for x in (e("EVENTBRIDGE_RULE_NAMES", "") or "").split(",") if x.strip()],
+        cloudtrail_global_regions=[x.strip() for x in (e("CLOUDTRAIL_GLOBAL_REGIONS", "us-east-1") or "us-east-1").split(",") if x.strip()],
+        cloudtrail_log_poll_seconds=int(e("CLOUDTRAIL_LOG_POLL_SECONDS", "60")),
+        drift_check_enabled=_bool(e("DRIFT_CHECK_ENABLED"), True),
+        expected_source_cidrs=[x.strip() for x in (e("AEGIS_EXPECTED_SOURCE_CIDRS", "") or "").split(",") if x.strip()],
         fixture_dir=_path(e("FIXTURE_DIRECTORY"), "./data/fixtures"),
         snapshot_dir=_path(e("SNAPSHOT_DIRECTORY"), "./snapshots"),
         report_dir=_path(e("REPORT_DIRECTORY"), "./reports"),

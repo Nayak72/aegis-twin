@@ -57,8 +57,45 @@ Each scenario dataset is perturbed: attacker address drawn from two IOC ranges a
 
 The first alerting burst is 6 calls, i.e. the rule fires exactly when the normal rate is exceeded; a burst at the limit stays silent.
 
-## AWS measurements
-**Not yet measured.** Live AWS integration (Phase 9) has not been executed. When it is, record the same columns here separately, including real delivery delay (`delivery_delay_seconds.live` from `/api/metrics`) and IAM-propagation retry counts.
+## AWS measurements (live lab, 2026-12-03)
+Account 533011766672, region **ap-southeast-2** (the account's organization SCP allows only this region), multi-region
+CloudTrail trail, EventBridge -> SQS for regional events, trail S3 log files for global IAM events, drift check every 60 s.
+One controlled run of Scenario 3 (unauthorized Lambda permission) with human approval at every mutating step.
+
+| Measure | Result |
+|---|---|
+| Scenario setup | `aegistwin-scenario-lambda-invoke` put on `aegistwin-lab-reports-user` (operator profile) |
+| Controlled activity | 3 Lambda invocations by the reports test identity: 2 succeeded, 1 AccessDenied during IAM propagation |
+| Detection | Incident #4, **High (100)**, rules R01 / R03 / R05, MITRE T1078.004, T1530, T1098.003, confidence High |
+| Detection latency | **31 s** from the first malicious API call to the incident |
+| Delivery delay (Lambda data events, EventBridge -> SQS) | 3.5 – 11.7 s |
+| Policy change evidence | first via the configuration-drift check (actor unknown), later via the trail's S3 logs |
+| Critical assets before | 2 (sensitive S3 data, DynamoDB customer records) via the Document Service Lambda |
+| Independent oracle (AWS IAM policy simulator) | 100 % agreement on the first-hop permission (after the context fix below) |
+| Recommended strategy | Restore approved policy (R = 100 %, predicted D = 0 %); observed-usage check: nothing broken |
+| Execution | SUCCEEDED, live (account, allowlist, tag and snapshot checks passed) |
+| Verification (real probes with the test identities) | reports-user Invoke **ACCESS_DENIED**; Document Service **PASS**; Reporting Service **PASS**; 1 attempt each |
+| Critical assets after (fresh discovery) | 0 |
+| Predicted vs actual disruption | 0 % vs 0 % — prediction matched, verification confidence **High** |
+| Rollback | SUCCEEDED (warned that it restores the vulnerable policy) |
+| Lab reset | SUCCEEDED, baseline verified, drift check clean |
+| Lifecycle | detected 12:29:44 -> analyzed 12:34 -> simulated 12:34 -> approved 12:35 -> executed 12:35 -> verified 12:36 (UTC) |
+
+**Issues found by the live run and fixed before recording these results**
+- Lambda service `AssumeRole` of its execution role was treated as an unexpected role assumption (false positive) — AWS
+  service principals are now labelled `aws_service`.
+- The IAM policy simulator was called without request context, so the region-restricting SCP denied everything — the
+  oracle now passes `aws:RequestedRegion` and `aws:SecureTransport`.
+- Expected source networks were fixture values; they are now configurable per deployment (`AEGIS_EXPECTED_SOURCE_CIDRS`).
+  Two Low incidents from setup checks were dispositioned *benign* through the analyst-feedback loop.
+- Processing latency used later evidence and could go negative — it now uses the evidence present at creation.
+- Late CloudTrail records (via S3, ~6–9 min after the change) of our own authorized setup and rollback opened a spurious
+  "Follow-up" incident — late evidence that is entirely authorized-operator activity now joins the existing incident's audit
+  trail; when several recorded operations match one change, the most recent one labels it (rollback/reset were mislabelled).
+- AegisTwin's own read-only discovery calls dominated stored events (~1,000 within 20 minutes) — operator reads are now
+  dropped at ingestion. After the fixes, a full log re-read produced no new incidents.
+
+One live run is a demonstration, not a statistical evaluation; the other three scenarios have not been run live.
 
 ## Interpretation
 - All scenarios and robustness variants were detected and classified; no benign case raised an incident.

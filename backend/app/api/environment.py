@@ -35,6 +35,24 @@ def monitoring_health():
     return get_runtime().adapter.monitoring_health()
 
 
+@router.post("/monitoring/guardrail-sweep")
+def guardrail_sweep():
+    """AWS mode: cross-check every lab permission with AWS's IAM policy simulator; learns organization SCP denials."""
+    rt = get_runtime()
+    out = inc.guardrail_sweep(rt, rt.environment(fresh=True))
+    if any(r.get("allowed_by_org") is False for r in out.get("results", [])):
+        rt.environment(fresh=True)  # re-apply learned guardrails to the cached environment
+    return out
+
+
+@router.post("/monitoring/drift-check")
+def drift_check():
+    """Compare the discovered configuration with the approved baseline and raise R03 evidence for any drift."""
+    from ..services.drift import check_drift
+
+    return check_drift(get_runtime())
+
+
 @router.get("/environment")
 def environment():
     return _env_payload(get_runtime().environment())

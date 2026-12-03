@@ -13,6 +13,19 @@ aws configure --profile aegistwin-provisioner     # admin-capable identity in th
 aws sts get-caller-identity --profile aegistwin-provisioner   # confirm the account ID
 ```
 
+## 2b. Region and organization guardrails
+If the account belongs to an AWS Organization, a service control policy (SCP) may restrict it to one region. Check before
+planning — the IAM policy simulator reports SCP decisions and changes nothing:
+```powershell
+aws iam simulate-principal-policy --policy-source-arn <provisioner-user-arn> --action-names s3:CreateBucket lambda:CreateFunction cloudtrail:CreateTrail --context-entries "ContextKeyName=aws:RequestedRegion,ContextKeyValues=<region>,ContextKeyType=string" --profile aegistwin-provisioner
+```
+Set `region` in `terraform.tfvars` (and `AWS_REGION` in `.env`) to a region where these are `allowed`.
+
+The trail is **multi-region** and includes global service events, so IAM changes (emitted in us-east-1) land in the
+trail bucket even when the lab runs elsewhere. EventBridge only receives IAM events in us-east-1, so the backend also
+**reads global events from the trail's S3 log files** (`CLOUDTRAIL_GLOBAL_REGIONS=us-east-1`, typically 5–15 minutes
+behind) and runs a **configuration-drift check** each cycle that catches policy changes even without an event.
+
 ## 3. Review and provision
 ```bash
 cd terraform

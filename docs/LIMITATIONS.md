@@ -15,16 +15,29 @@
 | Missed event delivery invisible | AWS-mode monitoring health: CloudTrail `IsLogging` / delivery errors, EventBridge rule state, SQS backlog. |
 | Model checked only against itself | AWS-mode **independent oracle**: first-hop permissions on every critical path are re-evaluated by AWS's IAM policy simulator and agreement is reported. |
 | Terraform never validated | Terraform 1.17.2 installed; `terraform fmt -check` and `terraform validate` pass; provider lock file (aws 5.100.0, archive 2.8.1) committed with hashes for Windows, Linux and macOS. `terraform plan` still needs your AWS profile. |
+| Live AWS integration never executed | Live lab provisioned (52 resources, ap-southeast-2); Scenario 3 run end to end with real detection, approved remediation, real verification probes, rollback and reset — see EVALUATION.md. |
+| Organisation SCPs unreadable from a member account | Organization denials reported by AWS's IAM policy simulator are modelled as an account guardrail, so attack paths and simulations respect SCPs the account cannot read. |
+| Policy variables not resolved | `${aws:username}`, `${aws:userid}`, `${aws:PrincipalTag/*}`, `${aws:ResourceTag/*}` and the literal forms `${*}` `${?}` `${$}` are resolved in resources and condition values; missing keys never match; attacker-controlled variables stay UNKNOWN. |
+| Live false positives (service role assumption, fixture networks) | Fixed after the live run: AWS service principals are labelled platform activity; expected networks are configurable per deployment. |
 | Unobserved sessions | Precautionary revocation strategies; warnings now include the role's `RoleLastUsed` time from discovery. |
 | No API protection / synthetic-only latency / stale fixture state / out-of-order misattribution | Resolved earlier (CSRF header + optional token, measured processing latency, baseline-change rebuild, superseding). |
 
-## Remaining limitations (cannot be removed in code alone)
-- **Live AWS integration has not been executed** – it needs your dedicated lab account and human-approved provisioning (Phase 9). All AWS adapters, including the oracle and monitoring health, are tested with mocked AWS responses only.
-- **Organisation-level SCPs** inherited from OUs/root are only visible from the management account; AegisTwin reads SCPs attached directly to the lab account and says so when it cannot read them.
-- **Cross-account access** and **policy variables** (`${aws:username}` inside policies) are not resolved; they evaluate as no-match or UNKNOWN, never as safe allows. KMS key policies and S3 ACLs are out of scope.
-- **Attacker-controlled condition keys** (`aws:SourceIp`, MFA, request tags, VPC endpoints, …) are inherently unknowable for a hypothetical attacker request and stay UNKNOWN by design.
-- **Fixture verification is model-based** – the oracle that removes this circularity exists only in AWS mode, because only AWS can act as ground truth.
-- **Synthetic data** – randomized variants broaden coverage but are still derived from scenarios the rules were designed for; they do not establish real-world detection accuracy.
-- **Observed-usage impact depends on history** – with little legitimate history it reports "no history yet"; it cannot see usage that never produced events.
-- **Heuristic severity** – deliberately rule-based and explainable (no ML per project scope).
-- **No production readiness / no recovery guarantee** – single-user local tool; containing modelled access does not prove credentials were recovered.
+## Region-restricted accounts
+Organizations often restrict member accounts to one region with an SCP. AegisTwin then runs the whole lab in that region:
+regional events arrive through EventBridge → SQS (near real time), global IAM events are read from the multi-region trail's
+S3 log files (minutes of delay), and configuration-drift detection raises R03 evidence even when no event arrives (actor
+unknown). Detection of IAM policy changes is therefore slower than in us-east-1, but not lost.
+
+## Remaining limitations
+- **Only Scenario 3 has been run live.** Scenarios 1, 2 and 4 are validated in fixture mode and with mocked AWS calls;
+  running them live needs your approval for each controlled change.
+- **SCPs are learned, not read.** Organization denials are only known for the permissions the simulator was asked about
+  (first hops of critical paths); other guardrails are invisible to a member account. Cross-account access is not modelled.
+- **Attacker-controlled condition keys** (`aws:SourceIp`, MFA, request tags, VPC endpoints, …) are inherently unknowable for
+  a hypothetical attacker request and stay UNKNOWN by design. KMS key policies and S3 ACLs are out of scope.
+- **IAM events in a non-us-east-1 lab** arrive through the trail's S3 logs (minutes of delay); the drift check closes the gap
+  for policy changes within about a minute but cannot name the actor.
+- **Fixture verification is model-based**; only AWS mode (probes plus the IAM-simulator oracle) is ground truth.
+- **Synthetic data** – randomized variants and one live run do not establish real-world detection accuracy.
+- **Observed-usage impact depends on history**; **expected networks** must be updated if the operator's public IP changes.
+- **Heuristic severity** (deliberately rule-based, no ML per project scope); **no production readiness / recovery guarantee.**

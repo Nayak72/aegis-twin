@@ -136,11 +136,18 @@ class AwsLab:
         results = []
         for it in items:
             try:
-                r = iam.simulate_principal_policy(PolicySourceArn=it["principal_arn"], ActionNames=[it["action"]],
-                                                  ResourceArns=[it["resource_arn"]])["EvaluationResults"][0]
+                # Pass the context a real request carries; without aws:RequestedRegion, region-restricting SCPs
+                # evaluate the key as missing and deny everything.
+                r = iam.simulate_principal_policy(
+                    PolicySourceArn=it["principal_arn"], ActionNames=[it["action"]], ResourceArns=[it["resource_arn"]],
+                    ContextEntries=[{"ContextKeyName": "aws:RequestedRegion", "ContextKeyValues": [self.settings.aws_region],
+                                     "ContextKeyType": "string"},
+                                    {"ContextKeyName": "aws:SecureTransport", "ContextKeyValues": ["true"],
+                                     "ContextKeyType": "boolean"}])["EvaluationResults"][0]
                 aws = {"allowed": "ALLOW", "explicitDeny": "DENY", "implicitDeny": "IMPLICIT_DENY"}.get(r["EvalDecision"], r["EvalDecision"])
                 agree = aws == it["aegis"] or (aws in ("DENY", "IMPLICIT_DENY") and it["aegis"] in ("DENY", "IMPLICIT_DENY"))
-                results.append({**it, "aws": aws, "agree": agree})
+                org = (r.get("OrganizationsDecisionDetail") or {}).get("AllowedByOrganizations")
+                results.append({**it, "aws": aws, "agree": agree, "allowed_by_org": org})
             except (ClientError, BotoCoreError) as exc:
                 code = exc.response["Error"]["Code"] if isinstance(exc, ClientError) else type(exc).__name__
                 results.append({**it, "aws": "ERROR", "agree": None, "error": code})

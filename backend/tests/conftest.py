@@ -9,6 +9,16 @@ sys.path.insert(0, str(ROOT / "backend"))
 from app.config import Settings  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _isolate_from_real_aws(monkeypatch, tmp_path):
+    """Tests must never see the developer's AWS profiles, credentials or .env AWS settings."""
+    for var in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no-aws-config"))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-aws-credentials"))
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+
 @pytest.fixture
 def settings(tmp_path):
     return Settings(mode="fixture", database_url=f"sqlite:///{(tmp_path / 'test.db').as_posix()}",

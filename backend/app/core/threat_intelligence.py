@@ -168,6 +168,7 @@ def normalize(record: dict, lab: LabMap, received: datetime, data_source: str) -
         "outcome": outcome,
         "data_source": data_source,
         "raw_event_reference": f"{data_source}:{record['eventID']}",
+        "read_only": record.get("readOnly"),
         "raw": _redact({k: record.get(k) for k in ("eventVersion", "eventTime", "eventSource", "eventName", "awsRegion",
                                                     "sourceIPAddress", "userAgent", "errorCode", "errorMessage",
                                                     "requestParameters", "responseElements", "userIdentity", "readOnly",
@@ -196,6 +197,7 @@ class DetectionContext:
     expected: dict = field(default_factory=lambda: knowledge("expected_behavior.json"))
     mitre: dict = field(default_factory=lambda: knowledge("mitre_mapping.json"))
     iocs: list = field(default_factory=lambda: knowledge("ioc.json")["indicators"])
+    source_cidrs_override: list = field(default_factory=list)  # deployment-specific networks (AEGIS_EXPECTED_SOURCE_CIDRS)
     approved_assumptions: list = field(default_factory=lambda: knowledge("baseline_permissions.json")["approved_role_assumptions"])
 
     @property
@@ -204,15 +206,18 @@ class DetectionContext:
 
 
 def _match_operation(ev: dict, ctx: DetectionContext) -> dict | None:
+    """The most recent recorded operation that started before the event and matches it (setup, remediation,
+    rollback and reset can all match the same policy change; the latest one is the one that caused it)."""
     t = parse_time(ev["event_time"])
+    best = None
     for op in ctx.operations:
         start, end = parse_time(op["window_start"]), parse_time(op["window_end"])
         if not (start <= t <= end):
             continue
-        for m in op.get("match", []):
-            if all(ev.get(k) == v for k, v in m.items()):
-                return op
-    return None
+        if any(all(ev.get(k) == v for k, v in m.items()) for m in op.get("match", [])):
+            if best is None or start > parse_time(best["window_start"]):
+                best = op
+    return best
 
 
 def _expected(ev: dict, profile_id: str | None, ctx: DetectionContext) -> bool:
@@ -226,6 +231,12 @@ def _expected(ev: dict, profile_id: str | None, ctx: DetectionContext) -> bool:
         if all(any(fnmatchcase(t, p) for p in exp["resources"]) for t in targets):
             return True
     return False
+
+
+def _changed_by(ev: dict) -> str:
+    if ev.get("data_source") == "drift":
+        return "found by configuration-drift check; actor unknown"
+    return f"changed by {ev.get('actor_name') or ev.get('actor_arn') or 'unknown actor'}"
 
 
 def _ip(value: str | None):
@@ -281,7 +292,7 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
     # Session map from successful AssumeRole events (handles out-of-order by pre-scanning).
     sessions: dict[str, dict] = {}
     for ev in events:
-        if ev["event_name"] == "AssumeRole" and ev["outcome"] == "success" and ev.get("issued_credential_ref"):
+        if ev["event_name"] == "AssumeRole" and ev["outcome"] == "success" and ev.get("issued_credential_ref")                 and ev.get("actor_type") != "AWSService":  # service sessions stay attributed to the role itself
             issued = parse_time(ev["event_time"])
             duration = int(ev.get("session_duration") or 3600)
             sessions[ev["issued_credential_ref"]] = {
@@ -325,8 +336,8 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
                     evidence.append({"rule": "R03", "category": "policy_deviation", "event_id": ev["event_id"], "time": t,
                                      "root": root, "indicators": ["policy_deviation_grant"] + (["public_grant"] if public else []),
                                      "description": f"{ev['event_name']} on {bucket} deviates from the approved bucket policy"
-                                                    f"{' and grants PUBLIC access' if public else ''} (changed by "
-                                                    f"{ev.get('actor_name') or ev.get('actor_arn')}; {labels[ev['event_id']]})",
+                                                    f"{' and grants PUBLIC access' if public else ''} ({_changed_by(ev)}; "
+                                                    f"{labels[ev['event_id']]})",
                                      "actor": ev.get("actor_name") or ev.get("actor_arn"),
                                      "authorized_actor": labels[ev["event_id"]] != "observed"})
             continue
@@ -340,10 +351,14 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
                 evidence.append({"rule": "R03", "category": "policy_deviation", "event_id": ev["event_id"], "time": t,
                                  "root": ev["target_identity"], "indicators": ["policy_deviation_grant"] if grants else [],
                                  "description": f"{ev['event_name']} '{ev.get('policy_name')}' on {ev['target_identity']} deviates "
-                                                f"from the approved baseline (changed by {ev.get('actor_name') or ev.get('actor_arn')}; "
-                                                f"{labels[ev['event_id']]})",
+                                                f"from the approved baseline ({_changed_by(ev)}; {labels[ev['event_id']]})",
                                  "actor": ev.get("actor_name") or ev.get("actor_arn"),
                                  "authorized_actor": labels[ev["event_id"]] != "observed"})
+            continue
+        if ev.get("actor_type") == "AWSService":
+            # e.g. lambda.amazonaws.com assuming its execution role. AWS only allows a service to assume a role whose
+            # trust policy names that service, so this is platform activity, not identity misuse.
+            labels[ev["event_id"]] = "aws_service"
             continue
         if labels[ev["event_id"]] != "observed":
             continue  # recorded operator / verification / setup activity is not attacker behaviour
@@ -368,6 +383,8 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
                              "description": f"Source matches local indicator {ioc['value']} – {ioc['label']} "
                                             f"(confidence {ioc['confidence']}, {ioc['source']})"})
         cidrs = (ctx.expected["identities"].get(profile or "") or {}).get("expected_source_cidrs") or []
+        if cidrs and ctx.source_cidrs_override:
+            cidrs = ctx.source_cidrs_override  # the identity is network-checked; use this deployment's networks
         if ip is not None and cidrs and not any(ip in ipaddress.ip_network(c) for c in cidrs) \
                 and (root, "src", str(ip)) not in seen_sources:
             seen_sources.add((root, "src", str(ip)))

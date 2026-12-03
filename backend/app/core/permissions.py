@@ -11,6 +11,7 @@ assumed safe.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from fnmatch import fnmatchcase
@@ -141,7 +142,11 @@ def _condition_state(condition: dict, context: dict) -> str:
                 if key.startswith(UNRESOLVABLE_PREFIXES) and not key.lower().startswith("aws:principaltag/"):
                     return "unknown"
                 present, actual = _context_value(key, context)
-                wanted = as_list(value)
+                try:
+                    wanted = [_resolve(str(v), context, wildcard_safe=base in ("StringLike", "StringNotLike", "ArnLike", "ArnNotLike"))
+                              if isinstance(v, str) else v for v in as_list(value)]
+                except _MissingVariable:
+                    wanted = []  # a missing policy variable never equals anything
                 if base == "Null":
                     ok = (not present) == (str(wanted[0]).lower() == "true")
                 elif not present:
@@ -153,6 +158,50 @@ def _condition_state(condition: dict, context: dict) -> str:
     except (_Unresolvable, ValueError, IndexError):
         return "unknown"
     return "true"
+
+
+_POLICY_VAR = re.compile(r"\$\{([^}]+)\}")
+_SPECIAL_VARS = {"*": "[*]", "?": "[?]", "$": "$"}  # ${*} and ${?} are literal characters, not wildcards
+
+
+class _MissingVariable(Exception):
+    """A policy variable whose key is absent: AWS treats the element as not matching."""
+
+
+def _resolve(text: str, context: dict, wildcard_safe: bool) -> str:
+    """Substitute IAM policy variables (${aws:username}, ${aws:PrincipalTag/team}, ...). Raises _MissingVariable when a
+    key is absent and _Unresolvable for keys AegisTwin cannot know (attacker-controlled / request-specific)."""
+    if "${" not in text:
+        return text
+
+    def sub(m):
+        name = m.group(1)
+        if name in _SPECIAL_VARS:
+            return _SPECIAL_VARS[name] if wildcard_safe else name
+        if name.startswith(UNRESOLVABLE_PREFIXES) and not name.lower().startswith("aws:principaltag/"):
+            raise _Unresolvable(name)
+        present, value = _context_value(name, context)
+        if not present:
+            raise _MissingVariable(name)
+        value = str(value)
+        return value.replace("*", "[*]").replace("?", "[?]") if wildcard_safe else value
+
+    return _POLICY_VAR.sub(sub, text)
+
+
+def _resource_state(patterns: list, resource: str, context: dict) -> str:
+    """'match' | 'nomatch' | 'unknown' for a statement's Resource list with policy variables resolved."""
+    resolved, unknown = [], False
+    for p in patterns:
+        try:
+            resolved.append(_resolve(str(p), context, wildcard_safe=True))
+        except _MissingVariable:
+            continue
+        except _Unresolvable:
+            unknown = True
+    if _resource_match(resolved, resource):
+        return "match"
+    return "unknown" if unknown else "nomatch"
 
 
 def statement_ref(policy: Policy, idx: int, stmt: dict) -> str:
@@ -173,7 +222,11 @@ def evaluate(policies: list[Policy], action: str, resource: str, context: dict |
                 continue
             if not _action_match(as_list(stmt.get("Action")), action):
                 continue
-            if not _resource_match(as_list(stmt.get("Resource")), resource):
+            rstate = _resource_state(as_list(stmt.get("Resource")), resource, context)
+            if rstate == "nomatch":
+                continue
+            if rstate == "unknown":
+                d.unknown_refs.append(ref)
                 continue
             cond = _condition_state(stmt.get("Condition") or {}, context)
             if cond == "false":
@@ -348,7 +401,13 @@ def evaluate_resource_policy(doc: dict | None, label: str, principal: Principal,
             if _action_match(as_list(stmt.get("Action")) or ["*"], action) or "NotAction" in stmt:
                 d.unknown_refs.append(ref)
             continue
-        if not _action_match(as_list(stmt.get("Action")), action) or not _resource_match(as_list(stmt.get("Resource")), resource):
+        if not _action_match(as_list(stmt.get("Action")), action):
+            continue
+        rstate = _resource_state(as_list(stmt.get("Resource")), resource, context)
+        if rstate == "nomatch":
+            continue
+        if rstate == "unknown":
+            d.unknown_refs.append(ref)
             continue
         who = _principal_matches(stmt.get("Principal"), principal, account_id, stmt.get("Effect", "Allow"))
         if who == "skip":
