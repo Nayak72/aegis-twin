@@ -14,12 +14,12 @@
 | Small synthetic evaluation | 46 labelled cases: 4 containment scenarios, 8 robustness cases and 34 seeded randomized variants, plus an R06 sensitivity sweep. |
 | Missed event delivery invisible | AWS-mode monitoring health: CloudTrail `IsLogging` / delivery errors, EventBridge rule state, SQS backlog. |
 | Model checked only against itself | AWS-mode **independent oracle**: first-hop permissions on every critical path are re-evaluated by AWS's IAM policy simulator and agreement is reported. |
+| Terraform never validated | Terraform 1.17.2 installed; `terraform fmt -check` and `terraform validate` pass; provider lock file (aws 5.100.0, archive 2.8.1) committed with hashes for Windows, Linux and macOS. `terraform plan` still needs your AWS profile. |
 | Unobserved sessions | Precautionary revocation strategies; warnings now include the role's `RoleLastUsed` time from discovery. |
 | No API protection / synthetic-only latency / stale fixture state / out-of-order misattribution | Resolved earlier (CSRF header + optional token, measured processing latency, baseline-change rebuild, superseding). |
 
 ## Remaining limitations (cannot be removed in code alone)
 - **Live AWS integration has not been executed** – it needs your dedicated lab account and human-approved provisioning (Phase 9). All AWS adapters, including the oracle and monitoring health, are tested with mocked AWS responses only.
-- **Terraform not validated here** – the Terraform CLI is not installed in this environment; `terraform validate` and the provider lock file need the CLI (installing it requires your approval to download it).
 - **Organisation-level SCPs** inherited from OUs/root are only visible from the management account; AegisTwin reads SCPs attached directly to the lab account and says so when it cannot read them.
 - **Cross-account access** and **policy variables** (`${aws:username}` inside policies) are not resolved; they evaluate as no-match or UNKNOWN, never as safe allows. KMS key policies and S3 ACLs are out of scope.
 - **Attacker-controlled condition keys** (`aws:SourceIp`, MFA, request tags, VPC endpoints, …) are inherently unknowable for a hypothetical attacker request and stay UNKNOWN by design.

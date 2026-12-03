@@ -91,7 +91,7 @@ Lab-only, same-account, dummy data, restricted IAM model, heuristic severity, ma
 | Phase | Status |
 |---|---|
 | 0 Foundation (structure, config, SQLite, schemas, fixture mode) | ✅ done |
-| 1 Lab model & Terraform | ✅ written · ⚠ `terraform validate` not run (Terraform not installed in build env) · no live provisioning |
+| 1 Lab model & Terraform | ✅ `terraform fmt` + `validate` pass, lock file committed · no live provisioning yet |
 | 2 Digital twin & attack paths | ✅ tested |
 | 3 Threat intelligence | ✅ tested |
 | 4 Counterfactual simulation & scoring | ✅ tested |

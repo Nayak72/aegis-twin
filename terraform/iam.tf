@@ -79,8 +79,8 @@ data "aws_iam_policy_document" "operator" {
     resources = [aws_iam_role.analytics.arn]
   }
   statement {
-    sid     = "DiscoverLabResources"
-    actions = ["s3:GetBucketTagging", "s3:GetBucketPolicy", "s3:ListBucket"]
+    sid       = "DiscoverLabResources"
+    actions   = ["s3:GetBucketTagging", "s3:GetBucketPolicy", "s3:ListBucket"]
     resources = [aws_s3_bucket.sensitive.arn, aws_s3_bucket.reports.arn, aws_s3_bucket.trail.arn]
   }
   statement {

@@ -17,7 +17,7 @@ aws sts get-caller-identity --profile aegistwin-provisioner   # confirm the acco
 ```bash
 cd terraform
 cp example.tfvars terraform.tfvars      # set account_id, unique_suffix (git-ignored)
-terraform init                          # commit the generated .terraform.lock.hcl
+terraform init                          # uses the committed .terraform.lock.hcl (aws 5.100.0, archive 2.8.1)
 terraform fmt -check && terraform validate
 terraform plan -var-file=terraform.tfvars -out=lab.tfplan
 ```

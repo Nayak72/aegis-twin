@@ -18,7 +18,7 @@ locals {
 
   # Policy templates shared with the backend (data/baseline_permissions.json) - rendered here so the
   # Terraform baseline and the AegisTwin approved baseline are the SAME documents.
-  baseline     = jsondecode(file("${path.module}/../data/baseline_permissions.json"))
+  baseline = jsondecode(file("${path.module}/../data/baseline_permissions.json"))
 
   sample = jsondecode(file("${path.module}/../lab/sample_data.json"))
 }
@@ -32,7 +32,7 @@ locals {
         "$${account}", var.account_id), "$${region}", var.region), "$${reports_user}", local.names.reports_user),
         "$${document_user}", local.names.document_user), "$${analytics_role}", local.names.analytics_role),
         "$${lambda_role}", local.names.lambda_role), "$${sensitive_bucket}", local.names.sensitive_bucket),
-        "$${report_bucket}", local.names.report_bucket), "$${table}", local.names.table), "$${function}", local.names.function)
+      "$${report_bucket}", local.names.report_bucket), "$${table}", local.names.table), "$${function}", local.names.function)
     }
   }
   render_resource = {
