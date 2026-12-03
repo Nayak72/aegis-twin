@@ -5,6 +5,28 @@
 - Fresh start: stop backend, delete `backend/aegistwin.db` and `data/runtime/fixture_state.json`, restart.
 - Optional: `python scripts/run_evaluation.py` so the Reports page shows evaluation results.
 
+## Demo-day checklist
+
+**Choose a mode** in `.env`:
+- `AEGIS_MODE=fixture` — offline, instant, no AWS. Safest for a time-boxed demo.
+- `AEGIS_MODE=aws` — the real lab in ap-southeast-2. Detection takes ~30 s–2 min; IAM changes take up to ~90 s to
+  propagate (scenario activity waits for this automatically). Keep `AEGIS_DRY_RUN=true` until the moment you run a
+  scenario live, then set it to `false` and restart the backend; set it back to `true` afterwards.
+
+**Before the audience arrives**
+1. Start the backend and `npm --prefix frontend run dev`; open http://localhost:5173.
+2. Header shows the right mode; AWS mode: *AWS connected*, *Monitoring sqs*; Overview > Monitoring health all PASS.
+3. Overview shows 0 active incidents and "No cross-account or public entry points"; both services operational.
+4. If you ran anything during rehearsal: Remediation & Verification > **Lab reset…** so the lab is at baseline.
+
+**Fresh start** (removes demo history): stop the backend and move `backend/aegistwin.db` (fixture) or
+`backend/aegistwin_aws.db` (AWS) and `data/runtime/fixture_state.json` out of the way. A fresh AWS-mode database starts
+monitoring from its first start and ignores earlier CloudTrail history.
+
+**During the demo** run scenarios one at a time and finish each (verify → lab reset) before starting the next; each run
+becomes its own incident. Use *Demo fallback* replay only if live delivery is delayed — replays are labelled and change
+nothing in AWS.
+
 ## Five-minute demo (Scenario 3)
 | Min | Stage | Do | Point out |
 |---|---|---|---|

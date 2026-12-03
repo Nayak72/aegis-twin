@@ -236,3 +236,19 @@ def test_auto_expected_networks_learned_from_operator(client):
     assert src_evidence == []  # call from the learned operator network is expected
     rt.learned_networks.clear(); rt.learned_networks_loaded = False
     assert "1.2.3.4/32" in expected_networks(rt)  # persisted across restarts
+
+
+def test_fresh_database_skips_pre_start_history(client):
+    from datetime import timedelta
+
+    from app.core.lab_model import utcnow
+    from app.services.event_listener import _since_start
+    from app.services.runtime import get_runtime
+
+    rt = get_runtime()
+    rt.monitor_not_before = utcnow()
+    old = {"eventTime": (utcnow() - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    new = {"eventTime": (utcnow() + timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    assert _since_start(rt, [old, new]) == [new]
+    rt.monitor_not_before = None
+    assert _since_start(rt, [old, new]) == [old, new]

@@ -10,9 +10,39 @@ from .runtime import Runtime
 log = logging.getLogger("aegistwin.listener")
 
 
+def _since_start(rt: Runtime, records: list[dict]) -> list[dict]:
+    """A fresh database starts monitoring from 'now': backlog and log history from before its first start are skipped."""
+    if rt.monitor_not_before is None:
+        return records
+    from ..core.threat_intelligence import parse_time
+
+    kept = []
+    for r in records:
+        try:
+            if parse_time(r["eventTime"]) >= rt.monitor_not_before:
+                kept.append(r)
+        except (KeyError, ValueError):
+            kept.append(r)  # let normal validation handle malformed records
+    rt.monitor["skipped_pre_start_history"] = rt.monitor.get("skipped_pre_start_history", 0) + len(records) - len(kept)
+    return kept
+
+
+def _init_not_before(rt: Runtime) -> None:
+    from sqlalchemy import func, select
+
+    from ..core.lab_model import utcnow
+    from ..database import session_scope
+    from ..models import EventRow
+
+    with session_scope() as db:
+        empty = not db.scalar(select(func.count(EventRow.id)))
+    rt.monitor_not_before = utcnow() if empty else None
+
+
 def start_listener(rt: Runtime) -> bool:
     if rt.settings.is_fixture or not rt.settings.event_poll_enabled:
         return False
+    _init_not_before(rt)
     _start_log_poller(rt)
     if not rt.settings.sqs_queue_url:
         return False
@@ -21,7 +51,7 @@ def start_listener(rt: Runtime) -> bool:
     from ..adapters.aws_events import SqsConsumer
 
     def handle(records):
-        inc.ingest_records(rt, records, "live")
+        inc.ingest_records(rt, _since_start(rt, records), "live")
 
     def failure(message_id: str, reason: str):
         with session_scope() as db:
@@ -43,7 +73,7 @@ def _start_log_poller(rt: Runtime) -> None:
     from .drift import check_drift
 
     def handle(records):
-        inc.ingest_records(rt, records, "live")
+        inc.ingest_records(rt, _since_start(rt, records), "live")
 
     rt.log_poller = CloudTrailLogPoller(rt.adapter.session.client("s3"), bucket, rt.settings.allowed_account_id,
                                         rt.settings.cloudtrail_global_regions, handle, rt.monitor,

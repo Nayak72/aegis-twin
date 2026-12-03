@@ -38,3 +38,5 @@ data/runtime/
 
 .DS_Store
 Thumbs.db
+
+backups/

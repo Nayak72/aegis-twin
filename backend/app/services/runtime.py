@@ -36,6 +36,7 @@ class Runtime:
         self.guardrail_cache: dict[str, dict] = {}  # environment revision -> guardrail sweep result
         self.learned_networks: set[str] = set()  # auto mode: operator networks learned from CloudTrail
         self.learned_networks_loaded = False
+        self.monitor_not_before = None  # fresh database: ignore live history from before the first start
 
     def environment(self, fresh: bool = False) -> Environment:
         with self.lock:

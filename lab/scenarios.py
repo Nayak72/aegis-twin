@@ -12,8 +12,11 @@ import time
 from service_checks import classify_error, dynamodb_get, invoke_document_service, s3_get  # type: ignore
 
 
-def run_activity(activity: list[dict], sessions: dict, names: dict, role_arns: dict, retries: int = 3, wait: float = 5.0) -> dict:
+def run_activity(activity: list[dict], sessions: dict, names: dict, role_arns: dict, retries: int = 18, wait: float = 5.0) -> dict:
     """Execute scenario activity.
+
+    retries x wait (default ~90 s) covers IAM propagation of the policy the scenario just applied: new permissions
+    can take a minute or more to reach every AWS endpoint. Only retries while the response is AccessDenied.
 
     sessions: {"reports": boto3.Session, "document": boto3.Session}
     Returns {"results": [...], "issued_sessions": [{"role": logical, "credentials": {...}}]} - credentials are kept
