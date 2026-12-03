@@ -27,7 +27,7 @@ export default function Remediation() {
   const verification = d?.verifications?.length ? d.verifications[d.verifications.length - 1] : null
   const token = action ? sessionStorage.getItem(tokenKey(action.id)) : null
   const expired = action && new Date(action.approval_expires_at) < new Date()
-  const canApprove = d && ['SIMULATED', 'APPROVED'].includes(d.status) && chosen?.applicable && !chosen?.result.simulation_only
+  const canApprove = d && ['SIMULATED', 'APPROVED'].includes(d.status) && chosen?.applicable && !chosen?.result.simulation_only && !sim?.stale
   const canExecute = action && action.approval_status === 'APPROVED' && action.execution_status === 'PENDING' && token && !expired && d.status === 'APPROVED'
   const canVerify = action && ['SUCCEEDED', 'PARTIAL', 'FAILED'].includes(action.execution_status) && ['EXECUTED', 'VERIFIED', 'PARTIALLY_CONTAINED', 'FAILED'].includes(d.status)
   const canRollback = action && ['SUCCEEDED', 'PARTIAL'].includes(action.execution_status)
@@ -81,6 +81,9 @@ export default function Remediation() {
           <Card title="Selected incident & strategy" className="lg:col-span-2">
             <div className="flex flex-wrap gap-2 text-xs mb-3"><IncidentStatus status={d.status} /><Pill>#{d.id} {d.title}</Pill><Pill>{d.affected_identity}</Pill>
               <Pill className={live ? 'text-bad' : 'text-ok'}>{status?.execution}</Pill></div>
+            {sim?.stale && ['SIMULATED', 'APPROVED'].includes(d.status) && (
+              <p className="text-sm text-warn mb-2">The lab changed after this simulation – re-analyze and re-simulate on the Containment Simulator before approving.</p>
+            )}
             {!sim ? <p className="text-sm text-muted">Simulate this incident first (Containment Simulator).</p> : !chosen ? null : (<>
               <div className="text-sm mb-1"><b>{chosen.result.title}</b> {chosen.recommended && <span className="text-warn text-xs">★ recommended</span>}</div>
               <p className="text-xs text-muted mb-2">{chosen.result.explanation}</p>

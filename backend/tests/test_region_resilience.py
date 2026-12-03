@@ -210,3 +210,29 @@ def test_late_authorized_events_do_not_open_follow_ups_and_get_latest_label(clie
     assert not any(t.startswith("Follow-up") for t in titles), titles
     labels = {e["event_id"]: e.get("classification") for e in client.get("/api/events?limit=500").json()["items"]}
     assert labels["late-rb"] == "controlled_rollback"
+
+
+def test_auto_expected_networks_learned_from_operator(client):
+    from datetime import timedelta
+
+    from app.core.lab_model import utcnow
+    from app.services.incident_service import expected_networks, ingest_records
+    from app.services.runtime import get_runtime
+
+    rt = get_runtime()
+    rt.settings.expected_source_cidrs = ["auto"]
+    now = utcnow()
+    op = _iam_event("op-net", now - timedelta(seconds=30), "GetUserPolicy", read_only=True)
+    op["sourceIPAddress"] = "1.2.3.4"  # operator public address
+    ingest_records(rt, [op], "live")
+    assert "1.2.3.4/32" in expected_networks(rt)
+    user = {"eventID": "user-1", "eventTime": (now - timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "eventSource": "sts.amazonaws.com", "eventName": "GetCallerIdentity", "sourceIPAddress": "1.2.3.4",
+            "recipientAccountId": "111122223333",
+            "userIdentity": {"type": "IAMUser", "userName": "aegistwin-lab-reports-user", "arn": "arn:aws:iam::111122223333:user/x"}}
+    ingest_records(rt, [user], "live")
+    src_evidence = [e for i in client.get("/api/incidents").json() for e in client.get(f"/api/incidents/{i['id']}").json()["evidence"]["evidence"]
+                    if "unexpected_source" in e.get("indicators", [])]
+    assert src_evidence == []  # call from the learned operator network is expected
+    rt.learned_networks.clear(); rt.learned_networks_loaded = False
+    assert "1.2.3.4/32" in expected_networks(rt)  # persisted across restarts

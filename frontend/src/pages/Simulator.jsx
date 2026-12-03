@@ -10,6 +10,9 @@ import { Button, Card, ChangeList, EmptyState, ErrorBox, IncidentStatus, Loading
 import { useApp } from '../context/AppContext'
 import { useApi } from '../hooks/usePolling'
 
+// Mirrors the backend incident state machine: actions are only offered where they are allowed.
+const CAN_ANALYZE = ['DETECTED', 'ANALYZED', 'SIMULATED', 'APPROVED', 'PARTIALLY_CONTAINED', 'FAILED', 'ROLLED_BACK']
+const CAN_SIMULATE = ['ANALYZED', 'SIMULATED', 'APPROVED', 'PARTIALLY_CONTAINED', 'FAILED', 'ROLLED_BACK']
 const tooltipStyle = { background: '#111827', border: '1px solid #263244', borderRadius: 8, fontSize: 12, color: '#F1F5F9' }
 
 export default function Simulator() {
@@ -50,15 +53,17 @@ export default function Simulator() {
         <div className="grid lg:grid-cols-3 gap-4">
           <Card title="Current blast radius" className="lg:col-span-2"
             actions={<>
-              <Button onClick={() => run('analyze')} loading={busy === 'analyze'}>{analysis ? 'Re-analyze' : 'Analyze'}</Button>
-              <Button variant="primary" icon={FlaskConical} onClick={() => run('simulate')} loading={busy === 'simulate'} disabled={!analysis}>Simulate strategies</Button>
+              <Button onClick={() => run('analyze')} loading={busy === 'analyze'} disabled={!CAN_ANALYZE.includes(inc.data?.status)}
+                title={CAN_ANALYZE.includes(inc.data?.status) ? '' : `Not available for ${inc.data?.status} incidents`}>{analysis ? 'Re-analyze' : 'Analyze'}</Button>
+              <Button variant="primary" icon={FlaskConical} onClick={() => run('simulate')} loading={busy === 'simulate'}
+                disabled={!analysis || !CAN_SIMULATE.includes(inc.data?.status)}>Simulate strategies</Button>
             </>}>
             {inc.data && <div className="flex flex-wrap gap-2 mb-3 text-xs"><IncidentStatus status={inc.data.status} /><Pill>#{inc.data.id} {inc.data.title}</Pill></div>}
             {!analysis ? <p className="text-sm text-muted">Not analyzed yet – click Analyze to compute attack paths from the current environment.</p> : (
               <div className="grid md:grid-cols-2 gap-4 text-sm">
                 <div>
                   <h4 className="text-xs uppercase text-muted mb-1">Starting identities</h4>
-                  <ul className="text-xs space-y-1">{analysis.start_nodes.map((s) => <li key={s.id}><b>{s.id}</b> <span className={s.usable ? 'text-bad' : 'text-muted'}>({s.reason})</span></li>)}</ul>
+                  <ul className="text-xs space-y-1">{analysis.start_nodes.map((s) => <li key={s.id}><b>{s.label || s.id}</b> <span className={s.usable ? 'text-bad' : 'text-muted'}>({s.reason})</span></li>)}</ul>
                   <h4 className="text-xs uppercase text-muted mt-3 mb-1">Reachable critical assets</h4>
                   <div className="text-2xl font-semibold text-bad">{analysis.reachable_critical.length}</div>
                   <div className="text-xs">{analysis.reachable_critical.map((a) => <span key={a} className="mr-2">{a} <span className="text-muted">({analysis.critical_evidence[a]})</span></span>)}</div>
@@ -92,6 +97,14 @@ export default function Simulator() {
         </div>
 
         {strat.loading && !sim ? <Loading /> : !sim ? <Card><EmptyState icon={FlaskConical} title="No simulation yet">Analyze, then simulate strategies.</EmptyState></Card> : (<>
+          {sim.stale && ['SIMULATED', 'APPROVED'].includes(inc.data?.status) && (
+            <div className="rounded-lg border border-warn/50 bg-warn/10 p-3 text-sm text-amber-200">
+              The lab configuration changed after this simulation (revision {sim.environment_revision} → {sim.current_revision}). Approval would be rejected as stale – click <b>Re-analyze</b>, then <b>Simulate strategies</b>.
+            </div>
+          )}
+          {sim.stale && !['SIMULATED', 'APPROVED'].includes(inc.data?.status) && (
+            <p className="text-xs text-muted">Historical simulation: the lab has changed since (e.g. remediation or reset), so these results describe the configuration at simulation time.</p>
+          )}
           <Card title="Strategy comparison" subtitle={`Simulated against environment revision ${sim.environment_revision} at ${new Date(sim.created_at).toLocaleTimeString()} · click a row to review`}>
             <StrategyTable strategies={sim.strategies} selected={selectedStrategy} onSelect={setSelectedStrategy} />
             <div className={`mt-3 rounded-lg border p-3 text-sm ${sim.recommendation.kind === 'complete' ? 'border-ok/40 bg-ok/5' : 'border-warn/40 bg-warn/5'}`}>
@@ -116,7 +129,7 @@ export default function Simulator() {
             </Card>
             {chosen && (
               <Card title={`Selected: ${chosen.result.title}`} subtitle={chosen.result.explanation}
-                actions={chosen.applicable && !chosen.result.simulation_only && <Button variant="primary" icon={ArrowRight} onClick={() => nav('/remediation')}>Review for approval</Button>}>
+                actions={chosen.applicable && !chosen.result.simulation_only && ['SIMULATED', 'APPROVED'].includes(inc.data?.status) && !sim.stale && <Button variant="primary" icon={ArrowRight} onClick={() => nav('/remediation')}>Review for approval</Button>}>
                 <div className="grid grid-cols-3 gap-2 text-center mb-3">
                   <div className="rounded-lg bg-side p-2"><div className="text-xs text-muted">Risk reduction</div><div className="text-lg font-semibold">{pct(chosen.risk_reduction)}</div></div>
                   <div className="rounded-lg bg-side p-2"><div className="text-xs text-muted">Disruption</div><div className="text-lg font-semibold">{chosen.applicable ? pct(chosen.disruption) : 'n/a'}</div></div>

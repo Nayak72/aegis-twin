@@ -4,13 +4,13 @@ import { useEffect, useRef } from 'react'
 
 export const NODE_COLORS = {
   IAM_USER: '#3B82F6', IAM_ROLE: '#A855F7', ROLE_SESSION: '#A855F7', S3_BUCKET: '#22C55E',
-  DYNAMODB_TABLE: '#F97316', LAMBDA_FUNCTION: '#06B6D4', APPLICATION_SERVICE: '#64748B',
+  DYNAMODB_TABLE: '#F97316', LAMBDA_FUNCTION: '#06B6D4', APPLICATION_SERVICE: '#64748B', EXTERNAL_PRINCIPAL: '#F43F5E',
 }
 const SHAPES = {
   IAM_USER: 'ellipse', IAM_ROLE: 'round-hexagon', ROLE_SESSION: 'ellipse', S3_BUCKET: 'barrel',
-  DYNAMODB_TABLE: 'round-rectangle', LAMBDA_FUNCTION: 'diamond', APPLICATION_SERVICE: 'round-tag',
+  DYNAMODB_TABLE: 'round-rectangle', LAMBDA_FUNCTION: 'diamond', APPLICATION_SERVICE: 'round-tag', EXTERNAL_PRINCIPAL: 'star',
 }
-const COLUMN = { APPLICATION_SERVICE: 0, IAM_USER: 1, ROLE_SESSION: 1, IAM_ROLE: 2, LAMBDA_FUNCTION: 2, S3_BUCKET: 3, DYNAMODB_TABLE: 3 }
+const COLUMN = { EXTERNAL_PRINCIPAL: 0, APPLICATION_SERVICE: 0, IAM_USER: 1, ROLE_SESSION: 1, IAM_ROLE: 2, LAMBDA_FUNCTION: 2, S3_BUCKET: 3, DYNAMODB_TABLE: 3 }
 export const EDGE_COLORS = {
   CAN_READ: '#64748B', CAN_INVOKE: '#06B6D4', CAN_ASSUME: '#A855F7', EXPOSES_DATA: '#0EA5E9', RUNS_AS: '#475569', REQUIRES: '#334155',
 }
@@ -96,7 +96,7 @@ export default function CloudGraph({ graph, hiddenTypes = [], showAttackPaths = 
 
 export function GraphLegend() {
   const nodes = [['IAM user', 'IAM_USER'], ['IAM role', 'IAM_ROLE'], ['Role session', 'ROLE_SESSION'], ['S3 bucket', 'S3_BUCKET'],
-    ['DynamoDB', 'DYNAMODB_TABLE'], ['Lambda', 'LAMBDA_FUNCTION'], ['App service', 'APPLICATION_SERVICE']]
+    ['DynamoDB', 'DYNAMODB_TABLE'], ['Lambda', 'LAMBDA_FUNCTION'], ['App service', 'APPLICATION_SERVICE'], ['External / public', 'EXTERNAL_PRINCIPAL']]
   const edges = [['Can read', 'CAN_READ', 'solid'], ['Can invoke', 'CAN_INVOKE', 'solid'], ['Can assume', 'CAN_ASSUME', 'dashed'],
     ['Exposes data', 'EXPOSES_DATA', 'dotted'], ['Runs as / requires', 'RUNS_AS', 'dotted']]
   return (

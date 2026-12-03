@@ -57,6 +57,7 @@ Then in `.env`: `AEGIS_MODE=aws`, keep `AEGIS_DRY_RUN=true`, `AWS_PROFILE=aegist
 
 ## 6. Bring-up checklist (in order)
 1. Start backend; `/api/status` shows `aws_connection: connected` and a discovery timestamp; `/api/monitoring/health` shows the trail logging and rules enabled.
+   Set `AEGIS_EXPECTED_SOURCE_CIDRS=auto` (optionally plus fixed CIDRs) so your own network is learned, and run `POST /api/monitoring/guardrail-sweep` to cross-check every lab permission (and learn SCP denials) with AWS's IAM policy simulator.
 2. Cloud Twin shows the baseline graph with no critical exposure for the reports user.
 3. Run a harmless read with a test profile (`aws s3 cp s3://<report-bucket>/reports/report-2026-01.csv - --profile aegistwin-reports-test`) and wait a few minutes for the event to appear (monitoring source `sqs`).
 4. Preview a scenario in dry-run; confirm no change happened.

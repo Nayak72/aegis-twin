@@ -6,7 +6,8 @@ from datetime import datetime
 import networkx as nx
 
 from ..schemas import Environment, RoleSession
-from .permissions import ALLOW, UNKNOWN, Principal, authorize_any, principal_for, trust_allows
+from .permissions import (ALLOW, UNKNOWN, Principal, _condition_state, as_list, authorize_any, evaluate_resource_policy,
+                          principal_for, trust_allows)
 
 ATTACK_EDGES = {"CAN_ASSUME", "CAN_READ", "CAN_INVOKE", "EXPOSES_DATA"}
 RESOURCE_ACCESS = {
@@ -104,6 +105,8 @@ def build_graph(env: Environment, sessions: list[RoleSession] | None = None, now
                            status="allow" if result == ALLOW else "unknown", actions=[exposure["action"]],
                            resources=sorted(arns), statements=refs, via_role=role.id)
 
+    _external_entry_points(g, env)
+
     for svc in env.services:
         g.add_edge(svc.id, svc.identity, key="RUNS_AS", type="RUNS_AS", status="allow", actions=[], resources=[], statements=[])
         for req in svc.requirements:
@@ -130,3 +133,99 @@ def to_cytoscape(g: nx.MultiDiGraph, highlight_nodes: set[str] | None = None, hi
                  on_path=(u, v) in highlight_edges)
         edges.append({"data": d})
     return {"nodes": nodes, "edges": edges}
+
+
+# ------------------------------------------------------------------------------------------------ external exposure
+PUBLIC = "external:public"
+
+
+def _external_principals(principal_element, account_id: str) -> list[str]:
+    """External principals named by a policy Principal element: other-account ARNs/IDs, or '*' (anyone)."""
+    if principal_element == "*":
+        return ["*"]
+    if not isinstance(principal_element, dict):
+        return []
+    out = []
+    for p in as_list(principal_element.get("AWS")):
+        p = str(p)
+        if p == "*":
+            out.append("*")
+        elif p.isdigit() and p != account_id:
+            out.append(f"arn:aws:iam::{p}:root")
+        elif p.startswith("arn:") and p.split(":")[4] != account_id:
+            out.append(p)
+    return out
+
+
+def _external_node(g, ext: str) -> str:
+    if ext == "*":
+        nid, label = PUBLIC, "Anyone (public)"
+    else:
+        acct = ext.split(":")[4]
+        nid, label = f"external:{acct}", f"External account {acct}"
+    if nid not in g:
+        g.add_node(nid, label=label, type="EXTERNAL_PRINCIPAL", arn=None if ext == "*" else f"arn:aws:iam::{ext.split(':')[4]}:root",
+                   criticality=0, critical=False, protected=False, credential_active=True, status="external",
+                   principals=[])
+    if ext not in g.nodes[nid]["principals"]:
+        g.nodes[nid]["principals"].append(ext)
+    return nid
+
+
+def _external_entry_points(g: nx.MultiDiGraph, env: Environment) -> None:
+    """Cross-account and public grants become EXTERNAL_PRINCIPAL entry points.
+
+    The external side is attacker-controlled (its own policies can always allow), so only this account's trust and
+    resource policies decide - which AegisTwin can evaluate. Explicit Deny statements in the same policy still apply.
+    """
+    for role in env.identities:
+        if role.type != "IAM_ROLE" or not role.trust_policy:
+            continue
+        for idx, stmt in enumerate(as_list(role.trust_policy.get("Statement"))):
+            if stmt.get("Effect") != "Allow" or "sts:assumerole" not in [a.lower() for a in as_list(stmt.get("Action"))]:
+                continue
+            for ext in _external_principals(stmt.get("Principal"), env.account_id):
+                cond = _condition_state(stmt.get("Condition") or {}, {"account_id": env.account_id})
+                if cond == "false":
+                    continue
+                nid = _external_node(g, ext)
+                g.add_edge(nid, role.id, key="CAN_ASSUME", type="CAN_ASSUME", status="allow" if cond == "true" else "unknown",
+                           actions=["sts:AssumeRole"], resources=[role.arn], external=True,
+                           statements=[f"trust-policy:{role.id}#{stmt.get('Sid') or idx}"])
+    for res in env.resources:
+        if not res.resource_policy:
+            continue
+        edge_type, actions = RESOURCE_ACCESS[res.type]
+        externals = {ext for st in as_list(res.resource_policy.get("Statement")) if st.get("Effect") == "Allow"
+                     for ext in _external_principals(st.get("Principal"), env.account_id)}
+        for ext in sorted(externals):
+            principal = Principal(arn="*" if ext == "*" else ext, policies=[], kind="external",
+                                  context={"account_id": ext.split(":")[4] if ext != "*" else "", "secure_transport": True})
+            allowed, unknown, refs, arns = [], False, [], set()
+            for action in actions:
+                for arn in res.probe_arns():
+                    d = evaluate_resource_policy(res.resource_policy, resource_label(res), principal, env.account_id, action, arn)
+                    if d.result == ALLOW:
+                        allowed.append(action)
+                        arns.add(arn)
+                        refs += [r.replace("session::", "") for r in d.allow_refs]
+                    elif d.result == UNKNOWN:
+                        unknown = True
+                        refs += d.unknown_refs
+            if allowed or unknown:
+                nid = _external_node(g, ext)
+                g.add_edge(nid, res.id, key=edge_type, type=edge_type, status="allow" if allowed else "unknown",
+                           actions=sorted(set(allowed)), resources=sorted(arns), statements=sorted(set(refs)), external=True)
+
+
+def external_exposure(g: nx.MultiDiGraph) -> dict:
+    """Critical assets reachable from outside the account (other accounts or the public)."""
+    from .attack_analysis import analyze
+
+    starts = sorted(n for n, d in g.nodes(data=True) if d.get("type") == "EXTERNAL_PRINCIPAL")
+    if not starts:
+        return {"entry_points": [], "reachable_critical": [], "unknown_critical": [], "paths": []}
+    result = analyze(g, starts)
+    return {"entry_points": [{"id": s, "label": g.nodes[s]["label"], "principals": g.nodes[s]["principals"]} for s in starts],
+            "reachable_critical": result["reachable_critical"], "unknown_critical": result["unknown_critical"],
+            "paths": [p["labels"] for p in result["paths"]]}

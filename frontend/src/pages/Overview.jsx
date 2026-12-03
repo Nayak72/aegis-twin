@@ -132,7 +132,7 @@ export default function Overview() {
               <div key={sc.id} className="rounded-lg border border-line bg-side p-3 flex flex-col gap-2">
                 <div className="text-sm font-medium">{sc.number}. {sc.title}</div>
                 <div className="text-xs text-muted line-clamp-2">{sc.description}</div>
-                <Button icon={Play} variant="primary" className="self-start" loading={running === sc.id} onClick={() => launch(sc)}>Run scenario</Button>
+                <Button icon={Play} variant="primary" className="self-start" loading={running === sc.id} onClick={() => launch(sc)}>{status?.mode === 'fixture' ? 'Run scenario' : 'Preview & run on Threat Intelligence'}</Button>
               </div>
             ))}
           </div>
@@ -154,6 +154,20 @@ export default function Overview() {
           </div>
         </Card>
       </div>
+      {env.data && (
+        <Card title="External exposure" subtitle="Critical assets reachable from other AWS accounts or the public through trust, bucket or Lambda policies">
+          {env.data.external_exposure.entry_points.length === 0
+            ? <p className="text-sm text-ok">No cross-account or public entry points in the current configuration.</p>
+            : (<div className="text-sm space-y-1">
+                <div>Entry points: {env.data.external_exposure.entry_points.map((e) => e.label).join(', ')}</div>
+                <div className={env.data.external_exposure.reachable_critical.length ? 'text-bad' : 'text-ok'}>
+                  Critical assets reachable from outside: {env.data.external_exposure.reachable_critical.join(', ') || 'none'}
+                  {env.data.external_exposure.unknown_critical.length > 0 && <span className="text-warn"> · unknown: {env.data.external_exposure.unknown_critical.join(', ')}</span>}
+                </div>
+                {env.data.external_exposure.paths.map((p, i) => <div key={i} className="text-xs text-muted">{p.join(' → ')}</div>)}
+              </div>)}
+        </Card>
+      )}
       {env.data && (
         <Card title="Legitimate application services" subtitle="Dependency status evaluated against the current lab configuration">
           <div className="grid sm:grid-cols-2 gap-3">

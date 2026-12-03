@@ -1,6 +1,8 @@
 # Evaluation
 
 ## Methodology
+AegisTwin has exactly **four controlled scenarios**. Everything below the containment cases is a perturbation of those four recorded datasets (or the normal-activity baseline) used to test detection robustness — not additional scenarios.
+
 `scripts/run_evaluation.py` runs everything end-to-end through the HTTP API; every case uses an isolated temporary database and fixture lab state. Labels are **case-level** (one labelled case = one expected outcome); event-level labels are not mixed in.
 
 1. **Containment cases** – the four controlled scenarios: run → detection → analysis → simulation → approval of the *recommended* strategy → execution → verification → lab reset (baseline re-checked).
@@ -29,7 +31,7 @@ Generated 2026-12-01T10:51:25.333335+00:00 (fixture mode).
 | scenario_3 | TP | High (100) | T1078.004 T1530 T1098.003 | 2 | 0 | 100% | Restore approved policy (aegistwin-lab-reports-user) | 0 | 0% | 0% | Reporting Service; Document Service | PASS | PASS | 10.8 | True |
 | scenario_4 | TP | High (80) | T1078.004 T1530 | 2 | 0 | 100% | Targeted deny (aegistwin-lab-document-user) | 0 | 80% | 80% | Reporting Service | PASS | PASS | 27.9 | True |
 
-### Detection robustness cases
+### Robustness checks of the 4 scenarios (not additional scenarios)
 | case | label | outcome | open_incidents | superseded_incidents | severities | description |
 |---|---|---|---|---|---|---|
 | normal_activity | negative | TN | 0 | 0 |  | Legitimate report reads and Document Service calls |
@@ -41,7 +43,7 @@ Generated 2026-12-01T10:51:25.333335+00:00 (fixture mode).
 | benign_burst_at_limit | negative | TN | 0 | 0 |  | 5 Document Service calls in 40 s (normal limit 5 per 60 s) |
 | denied_expected_operation | negative | TN | 0 | 0 |  | Expected report read that was denied once |
 
-### Randomized variants (seed 2026)
+### Randomized variants of the 4 scenarios (seed 2026)
 Each scenario dataset is perturbed: attacker address drawn from two IOC ranges and two unseen networks, timing rescaled, sensitive object keys changed, delivery order shuffled, and normal traffic mixed in for about half of the variants. Negative variants keep normal activity inside the office network with up to three extra legitimate Document Service calls spaced within the normal rate.
 
 | Dataset | Variants | Detected | Attacker networks used | Time scale range |
@@ -94,6 +96,9 @@ One controlled run of Scenario 3 (unauthorized Lambda permission) with human app
   trail; when several recorded operations match one change, the most recent one labels it (rollback/reset were mislabelled).
 - AegisTwin's own read-only discovery calls dominated stored events (~1,000 within 20 minutes) — operator reads are now
   dropped at ingestion. After the fixes, a full log re-read produced no new incidents.
+
+Follow-up live checks (dry-run, no changes): the guardrail sweep evaluated all 6 lab permissions with AWS's IAM policy
+simulator — 100 % agreement, all allowed by the organization; external exposure: no cross-account or public entry points.
 
 One live run is a demonstration, not a statistical evaluation; the other three scenarios have not been run live.
 

@@ -8,7 +8,7 @@ import { useApp } from '../context/AppContext'
 import { useApi } from '../hooks/usePolling'
 
 const TYPES = [['IAM_USER', 'Users'], ['IAM_ROLE', 'Roles'], ['ROLE_SESSION', 'Sessions'], ['S3_BUCKET', 'S3'],
-  ['DYNAMODB_TABLE', 'DynamoDB'], ['LAMBDA_FUNCTION', 'Lambda'], ['APPLICATION_SERVICE', 'Services']]
+  ['DYNAMODB_TABLE', 'DynamoDB'], ['LAMBDA_FUNCTION', 'Lambda'], ['APPLICATION_SERVICE', 'Services'], ['EXTERNAL_PRINCIPAL', 'External']]
 
 export default function CloudTwin() {
   const { selectedIncident, tick, bump, notify } = useApp()
@@ -18,6 +18,13 @@ export default function CloudTwin() {
   const [hideDeps, setHideDeps] = useState(false)
   const [sel, setSel] = useState(null)
   const [refreshing, setRefreshing] = useState(false)
+  const [analyzing, setAnalyzing] = useState(false)
+  const analyze = async () => {
+    setAnalyzing(true)
+    try { await api.analyze(selectedIncident); setView('attack'); notify('Attack paths computed', 'success'); bump() }
+    catch (e) { notify(e.code === 'invalid_transition' ? 'This incident is closed or already contained and cannot be re-analyzed.' : e.message, 'error') }
+    finally { setAnalyzing(false) }
+  }
   const twin = useApi(() => api.twin(selectedIncident, view), [selectedIncident, view, tick])
   const env = useApi(() => api.environment(), [tick])
 
@@ -50,7 +57,12 @@ export default function CloudTwin() {
         <label className="text-xs text-muted flex items-center gap-1.5"><input type="checkbox" checked={hideDeps} onChange={(e) => setHideDeps(e.target.checked)} />Hide dependency edges</label>
       </div>
       <ErrorBox error={twin.error} />
-      {twin.data?.note && <p className="text-xs text-warn">{twin.data.note} – analyze it on the Threat Intelligence page to compute attack paths.</p>}
+      {twin.data?.note && selectedIncident && (
+        <div className="rounded-lg border border-warn/50 bg-warn/10 p-3 text-sm text-amber-200 flex flex-wrap items-center justify-between gap-3">
+          <span>This incident has not been analyzed yet, so the graph below is the normal environment without attack paths.</span>
+          <Button variant="primary" loading={analyzing} onClick={analyze}>Analyze incident</Button>
+        </div>
+      )}
       <div className="grid xl:grid-cols-4 gap-4">
         <div className="xl:col-span-3 space-y-2">
           {twin.loading && !twin.data ? <Loading /> : twin.data && (

@@ -169,6 +169,7 @@ def normalize(record: dict, lab: LabMap, received: datetime, data_source: str) -
         "data_source": data_source,
         "raw_event_reference": f"{data_source}:{record['eventID']}",
         "read_only": record.get("readOnly"),
+        "exercise": record.get("_aegis_exercise"),  # set for recorded fixture/replay runs; live events use boundaries
         "raw": _redact({k: record.get(k) for k in ("eventVersion", "eventTime", "eventSource", "eventName", "awsRegion",
                                                     "sourceIPAddress", "userAgent", "errorCode", "errorMessage",
                                                     "requestParameters", "responseElements", "userIdentity", "readOnly",
@@ -197,6 +198,9 @@ class DetectionContext:
     expected: dict = field(default_factory=lambda: knowledge("expected_behavior.json"))
     mitre: dict = field(default_factory=lambda: knowledge("mitre_mapping.json"))
     iocs: list = field(default_factory=lambda: knowledge("ioc.json")["indicators"])
+    # Exercise boundaries [(at, id)]: each controlled scenario run or lab reset starts a new exercise. Evidence from
+    # different exercises is never correlated into one incident.
+    boundaries: list = field(default_factory=list)
     source_cidrs_override: list = field(default_factory=list)  # deployment-specific networks (AEGIS_EXPECTED_SOURCE_CIDRS)
     approved_assumptions: list = field(default_factory=lambda: knowledge("baseline_permissions.json")["approved_role_assumptions"])
 
@@ -205,12 +209,23 @@ class DetectionContext:
         return self.rules["thresholds"]["denied_operations"]
 
 
+def _recorded(ev: dict) -> bool:
+    """Events from a recorded dataset (fixture run or replay) rather than the live account."""
+    return bool(ev.get("exercise")) or ev.get("data_source") in ("replay", "fixture")
+
+
 def _match_operation(ev: dict, ctx: DetectionContext) -> dict | None:
     """The most recent recorded operation that started before the event and matches it (setup, remediation,
     rollback and reset can all match the same policy change; the latest one is the one that caused it)."""
     t = parse_time(ev["event_time"])
     best = None
     for op in ctx.operations:
+        # A recorded run's events (fixture/replay) can only be explained by operations of that same run - never by
+        # live setup, remediation or verification activity that happens to overlap in time.
+        if ev.get("data_source") == "replay":
+            continue  # a replay re-plays recorded events only: no live operation can explain it
+        if ev.get("exercise") and op.get("exercise") != ev["exercise"]:
+            continue
         start, end = parse_time(op["window_start"]), parse_time(op["window_end"])
         if not (start <= t <= end):
             continue
@@ -231,6 +246,12 @@ def _expected(ev: dict, profile_id: str | None, ctx: DetectionContext) -> bool:
         if all(any(fnmatchcase(t, p) for p in exp["resources"]) for t in targets):
             return True
     return False
+
+
+LABEL_TEXT = {"controlled_setup": "recorded scenario setup", "controlled_remediation": "recorded remediation",
+              "controlled_rollback": "recorded rollback", "controlled_reset": "recorded lab reset",
+              "controlled_verification": "recorded verification probe", "authorized_operator": "authorized operator",
+              "observed": "not a recorded operation"}
 
 
 def _changed_by(ev: dict) -> str:
@@ -305,8 +326,21 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
             return sessions[ev["credential_ref"]]["issued_to"]
         return ev.get("actor_identity")
 
+    bounds = sorted(((parse_time(at), bid) for at, bid in ctx.boundaries), key=lambda b: b[0])
+
+    def exercise_of(ev: dict) -> str:
+        if ev.get("exercise"):
+            return ev["exercise"]
+        t = parse_time(ev["event_time"])
+        current = "initial"
+        for at, bid in bounds:
+            if at <= t:
+                current = bid
+        return current
+
+    ev_exercise = {ev["event_id"]: exercise_of(ev) for ev in events}
     evidence: list[dict] = []
-    per_root: dict[str, list[dict]] = {}
+    per_root: dict[tuple, list[dict]] = {}
     seen_sources: set[tuple] = set()
 
     for ev in events:
@@ -337,7 +371,7 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
                                      "root": root, "indicators": ["policy_deviation_grant"] + (["public_grant"] if public else []),
                                      "description": f"{ev['event_name']} on {bucket} deviates from the approved bucket policy"
                                                     f"{' and grants PUBLIC access' if public else ''} ({_changed_by(ev)}; "
-                                                    f"{labels[ev['event_id']]})",
+                                                    f"{LABEL_TEXT.get(labels[ev['event_id']], labels[ev['event_id']])})",
                                      "actor": ev.get("actor_name") or ev.get("actor_arn"),
                                      "authorized_actor": labels[ev["event_id"]] != "observed"})
             continue
@@ -351,7 +385,8 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
                 evidence.append({"rule": "R03", "category": "policy_deviation", "event_id": ev["event_id"], "time": t,
                                  "root": ev["target_identity"], "indicators": ["policy_deviation_grant"] if grants else [],
                                  "description": f"{ev['event_name']} '{ev.get('policy_name')}' on {ev['target_identity']} deviates "
-                                                f"from the approved baseline ({_changed_by(ev)}; {labels[ev['event_id']]})",
+                                                f"from the approved baseline ({_changed_by(ev)}; "
+                                                f"{LABEL_TEXT.get(labels[ev['event_id']], labels[ev['event_id']])})",
                                  "actor": ev.get("actor_name") or ev.get("actor_arn"),
                                  "authorized_actor": labels[ev["event_id"]] != "observed"})
             continue
@@ -366,7 +401,7 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
         root = root_of(ev)
         if root is None:
             continue
-        per_root.setdefault(root, []).append(ev)
+        per_root.setdefault((root, ev_exercise[ev["event_id"]]), []).append(ev)
         profile = ev.get("actor_identity")
         expected = _expected(ev, profile, ctx)
         ev["_expected"] = expected
@@ -376,18 +411,19 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
         # Source context: local IOC matches and departures from the identity's expected networks (once per root+source).
         ip = _ip(ev.get("source_ip"))
         ioc = _ioc_match(ev, ctx)
-        if ioc and (root, "ioc", ioc["value"]) not in seen_sources:
-            seen_sources.add((root, "ioc", ioc["value"]))
+        if ioc and (root, ev_exercise[ev["event_id"]], "ioc", ioc["value"]) not in seen_sources:
+            seen_sources.add((root, ev_exercise[ev["event_id"]], "ioc", ioc["value"]))
             evidence.append({"rule": "R01", "category": "known_bad_indicator", "event_id": ev["event_id"], "time": t,
                              "root": root, "indicators": ["ioc_match"],
                              "description": f"Source matches local indicator {ioc['value']} – {ioc['label']} "
                                             f"(confidence {ioc['confidence']}, {ioc['source']})"})
         cidrs = (ctx.expected["identities"].get(profile or "") or {}).get("expected_source_cidrs") or []
-        if cidrs and ctx.source_cidrs_override:
+        if cidrs and ctx.source_cidrs_override and not _recorded(ev):
+            # Live events use this deployment's networks; recorded datasets keep the networks they were recorded with.
             cidrs = ctx.source_cidrs_override  # the identity is network-checked; use this deployment's networks
         if ip is not None and cidrs and not any(ip in ipaddress.ip_network(c) for c in cidrs) \
-                and (root, "src", str(ip)) not in seen_sources:
-            seen_sources.add((root, "src", str(ip)))
+                and (root, ev_exercise[ev["event_id"]], "src", str(ip)) not in seen_sources:
+            seen_sources.add((root, ev_exercise[ev["event_id"]], "src", str(ip)))
             evidence.append({"rule": "R01", "category": "unexpected_identity_behavior", "event_id": ev["event_id"], "time": t,
                              "root": root, "indicators": ["unexpected_source"],
                              "description": f"{ev['actor_identity']}{via} operated from {ip}, outside its expected networks "
@@ -410,9 +446,10 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
             if ev["event_source"] == "s3.amazonaws.com" and target == "aegis-sensitive-data":
                 evidence.append({"rule": "R04", "category": "unexpected_resource_access", "event_id": ev["event_id"], "time": t,
                                  "root": root, "indicators": [], "target": target,
-                                 "description": f"{'Read' if ev['outcome'] == 'success' else 'Attempted read'} of sensitive object "
-                                                f"{ev.get('object_key')}{via} ({ev['outcome']})"})
-                if ev["outcome"] == "success":
+                                 "description": f"{'Read' if ev['outcome'] == 'success' else 'Attempted read'} of "
+                                                f"{'sensitive object ' + ev['object_key'] if ev.get('object_key') else 'the sensitive bucket (' + ev['event_name'] + ')'}"
+                                                f"{via} ({ev['outcome']})"})
+                if ev["outcome"] == "success" and ev["event_name"] == "GetObject":  # listing is not data retrieval
                     evidence.append({"rule": "R04", "category": "critical_data_access", "event_id": ev["event_id"], "time": t,
                                      "root": root, "indicators": ["sensitive_s3_success"], "target": target,
                                      "description": f"Successful retrieval of sensitive S3 data{via}"})
@@ -428,7 +465,7 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
 
     # R06 - sliding window per root identity
     window = timedelta(seconds=ctx.burst_seconds)
-    for root, evs in per_root.items():
+    for (root, _exercise), evs in per_root.items():
         prof = ctx.expected["identities"].get(root, {})
         max_rate = prof.get("max_operations_per_window")
         times = [parse_time(e["event_time"]) for e in evs]
@@ -470,12 +507,12 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
                                  "target": (crit[-1].get("target_resources") or [None])[0],
                                  "description": f"Repeated retrieval of critical data ({len(crit)} successful requests in the burst)"})
 
-    # Correlate into incidents per root identity, split by merge window.
+    # Correlate into incidents per (root identity, exercise), split by merge window.
     drafts = []
-    by_root: dict[str, list[dict]] = {}
+    by_root: dict[tuple, list[dict]] = {}
     for e in evidence:
-        by_root.setdefault(e["root"], []).append(e)
-    for root, items in by_root.items():
+        by_root.setdefault((e["root"], ev_exercise.get(e["event_id"], "initial")), []).append(e)
+    for (root, _exercise), items in by_root.items():
         items.sort(key=lambda e: e["time"])
         clusters: list[list[dict]] = [[items[0]]]
         for e in items[1:]:
@@ -507,7 +544,15 @@ def _build_draft(root: str, cluster: list[dict], events: list[dict], sessions: d
     supporting = [ev_by_id[i] for i in event_ids if i in ev_by_id]
     supporting.sort(key=lambda e: e["event_time"])
 
-    pattern = next((p for p in ctx.rules["scenario_patterns"] if set(p["requires"]) <= set(rules)), None)
+    cluster_targets = {e.get("target") for e in cluster} | {t for ev in supporting for t in (ev.get("target_resources") or [])}
+    has_session = any(ev.get("actor_type") == "AssumedRole" and ev.get("credential_ref") in sessions for ev in supporting)
+
+    def matches(p: dict) -> bool:
+        rules_ok = set(p["requires"]) <= set(rules) or (p.get("or_role_session") and has_session)
+        targets_ok = not p.get("requires_targets_any") or bool(set(p["requires_targets_any"]) & cluster_targets)
+        return bool(rules_ok and targets_ok)
+
+    pattern = next((p for p in ctx.rules["scenario_patterns"] if matches(p)), None)
     by_indicator = next((c["classification"] for c in ctx.rules.get("indicator_classifications", [])
                          if c["indicator"] in indicators), None)
     mitre = []

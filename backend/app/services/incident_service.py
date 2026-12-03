@@ -69,7 +69,9 @@ def incident_summary(row: IncidentRow) -> dict:
             "severity": row.severity, "severity_score": row.severity_score, "status": row.status, "mode": row.mode,
             "detected_at": _iso(row.detected_at), "updated_at": _iso(row.updated_at),
             "classification": ev.get("classification"), "mitre": [m["id"] for m in json.loads(row.mitre_json)],
-            "rules": ev.get("rules"), "event_count": len(ev.get("supporting_event_ids", [])), "confidence": ev.get("confidence")}
+            "rules": ev.get("rules"), "event_count": len(ev.get("supporting_event_ids", [])), "confidence": ev.get("confidence"),
+            "data_sources": sorted({t.get("data_source") for t in ev.get("timeline", []) if t.get("data_source")}),
+            "analyzed": "attack" in json.loads(row.analysis_json or "{}")}
 
 
 def event_dict(row: EventRow) -> dict:
@@ -109,6 +111,16 @@ def record_operation(db, kind: str, reference: str, details: dict, status: str =
     return row
 
 
+def exercise_boundaries(db) -> list[tuple]:
+    """(time, id) of every recorded exercise start: controlled scenario runs and lab resets."""
+    out = []
+    for row in db.scalars(select(OperationRow).where(OperationRow.kind.in_(["scenario_setup", "reset"]))):
+        b = json.loads(row.details_json).get("boundary")
+        if b:
+            out.append((b["at"], b["id"]))
+    return out
+
+
 def operation_contexts(db) -> list[dict]:
     out = []
     for row in db.scalars(select(OperationRow).where(OperationRow.kind.in_(
@@ -116,7 +128,7 @@ def operation_contexts(db) -> list[dict]:
         d = json.loads(row.details_json)
         if d.get("match"):
             out.append({"kind": row.kind.replace("scenario_", ""), "window_start": d["window_start"], "window_end": d["window_end"],
-                        "match": d["match"]})
+                        "match": d["match"], "exercise": (d.get("boundary") or {}).get("id")})
     return out
 
 
@@ -151,6 +163,8 @@ def ingest_records(rt: Runtime, records: list[dict], data_source: str, received:
             if not in_scope(ev, rt.lab):
                 out_of_scope += 1
                 continue
+            if ev.get("actor_is_operator"):
+                _learn_operator_network(rt, db, ev)
             if ev.get("actor_is_operator") and ev.get("read_only") is True:
                 operator_reads += 1  # AegisTwin's own discovery/verification reads: not security-relevant, not stored
                 continue
@@ -178,16 +192,17 @@ def ingest_records(rt: Runtime, records: list[dict], data_source: str, received:
     return result
 
 
-def run_detection(rt: Runtime, since: datetime) -> dict:
+def run_detection(rt: Runtime, since: datetime, allow_create: bool = True) -> dict:
     s = rt.settings
     lower = since - timedelta(seconds=s.incident_merge_window_seconds)
-    created, updated = [], []
+    created, updated, closed = [], [], []
     with _detection_lock, session_scope() as db:
         rows = db.scalars(select(EventRow).where(EventRow.event_time >= lower).order_by(EventRow.event_time)).all()
         events = [json.loads(r.normalized_data_json) for r in rows]
         ctx = DetectionContext(rt.lab, burst_seconds=s.correlation_window_seconds, unexpected_threshold=s.abnormal_request_threshold,
                                merge_seconds=s.incident_merge_window_seconds, operations=operation_contexts(db),
-                               source_cidrs_override=list(s.expected_source_cidrs))
+                               boundaries=exercise_boundaries(db),
+                               source_cidrs_override=expected_networks(rt))
         drafts, labels = detect(events, ctx)
         for r in rows:  # persist classification labels (setup / verification / observed)
             d = json.loads(r.normalized_data_json)
@@ -195,6 +210,19 @@ def run_detection(rt: Runtime, since: datetime) -> dict:
                 d["classification"] = labels.get(r.event_id)
                 r.normalized_data_json = json.dumps(d, default=str)
         identities = sorted({d["affected_identity"] for d in drafts})
+        if not allow_create:
+            # Re-evaluation: untouched incidents whose evidence no current rule supports any more are closed (with reason).
+            supported = {i for d in drafts for i in d["supporting_event_ids"]}
+            window_ids = {r.event_id for r in rows}
+            for stale in db.scalars(select(IncidentRow).where(IncidentRow.status == "DETECTED")).all():
+                held = set(json.loads(stale.evidence_json).get("supporting_event_ids", []))
+                if held and held <= window_ids and not (held & supported):
+                    analysis = json.loads(stale.analysis_json or "{}")
+                    analysis["closed_by_reevaluation"] = {"reason": "no longer supported by the current detection rules",
+                                                          "at": utcnow().isoformat()}
+                    stale.analysis_json = json.dumps(analysis, default=str)
+                    transition(stale, "CLOSED")
+                    closed.append(stale.id)
         existing = list(db.scalars(select(IncidentRow).where(IncidentRow.affected_identity.in_(identities))
                                    .order_by(IncidentRow.id)).all()) if identities else []
         for draft in drafts:
@@ -205,7 +233,14 @@ def run_detection(rt: Runtime, since: datetime) -> dict:
             related = [(inc, held) for inc, held in related if ids & held]
             covered = set().union(*(held for _, held in related)) if related else set()
             if related and ids <= covered:
-                continue  # nothing new: re-running detection over the same window must be idempotent
+                # Nothing new. If rules were refined since, refresh the classification of the open incident holding it.
+                owner = next((inc for inc, held in related if ids <= held and inc.status not in POST_EXECUTION), None)
+                if owner is not None and (owner.scenario_id != draft.get("scenario_id")
+                                          or json.loads(owner.evidence_json).get("classification") != draft.get("classification")):
+                    _apply_draft(owner, draft)
+                    owner.updated_at = utcnow()
+                    updated.append(owner.id)
+                continue
             open_inc = next((inc for inc, _ in related if inc.status not in POST_EXECUTION), None)
             if open_inc is not None:
                 if open_inc.title.startswith("Follow-up: "):
@@ -214,6 +249,8 @@ def run_detection(rt: Runtime, since: datetime) -> dict:
                 open_inc.updated_at = utcnow()
                 updated.append(open_inc.id)
                 continue
+            if not allow_create:
+                continue  # re-evaluation only refreshes existing incidents
             if related:
                 held_all = set().union(*(h for _, h in related))
                 new_items = [e for e in draft["evidence"] if e["event_id"] not in held_all]
@@ -242,7 +279,42 @@ def run_detection(rt: Runtime, since: datetime) -> dict:
             existing.append(inc)
             created.append(inc.id)
             log.info("incident %s created: %s (%s)", inc.id, inc.title, inc.severity)
-    return {"incidents_created": created, "incidents_updated": updated}
+    out = {"incidents_created": created, "incidents_updated": updated}
+    if not allow_create:
+        out["incidents_closed"] = closed
+    return out
+
+
+def _learn_operator_network(rt: Runtime, db, ev: dict) -> None:
+    """Auto mode: remember the public networks the authorized operator calls AWS from (persisted across restarts)."""
+    import ipaddress
+
+    if "auto" not in [c.lower() for c in rt.settings.expected_source_cidrs]:
+        return
+    try:
+        ip = ipaddress.ip_address(ev.get("source_ip") or "")
+    except ValueError:
+        return  # AWS-internal source such as lambda.amazonaws.com
+    if ip.is_private or ip.is_loopback:
+        return
+    cidr = f"{ip}/32"
+    if cidr in rt.learned_networks:
+        return
+    rt.learned_networks.add(cidr)
+    record_operation(db, "operator_network", cidr, {"first_seen": ev.get("event_time"), "source": "operator CloudTrail activity"})
+    log.info("learned operator network %s", cidr)
+
+
+def expected_networks(rt: Runtime) -> list[str]:
+    """Configured networks plus, in auto mode, every network the authorized operator was seen using."""
+    configured = [c for c in rt.settings.expected_source_cidrs if c.lower() != "auto"]
+    if "auto" in [c.lower() for c in rt.settings.expected_source_cidrs]:
+        if not rt.learned_networks_loaded:
+            with session_scope() as db:
+                rt.learned_networks |= {r.reference for r in db.scalars(select(OperationRow).where(OperationRow.kind == "operator_network"))}
+            rt.learned_networks_loaded = True
+        return sorted(set(configured) | rt.learned_networks)
+    return configured
 
 
 def _supersede_misattributed(db, draft: dict) -> None:
@@ -274,6 +346,16 @@ def _apply_draft(row: IncidentRow, draft: dict) -> None:
     row.severity_score = draft["severity_score"]
     row.evidence_json = json.dumps(draft, default=str)
     row.mitre_json = json.dumps(draft["mitre"])
+
+
+def reevaluate(rt: Runtime) -> dict:
+    """Re-apply the current rules to the whole stored history (idempotent). Only refreshes the classification of
+    existing open incidents; never creates incidents and never changes contained/closed ones."""
+    with session_scope() as db:
+        first = db.scalar(select(func.min(EventRow.event_time)))
+    if first is None:
+        return {"incidents_created": [], "incidents_updated": []}
+    return run_detection(rt, as_utc(first), allow_create=False)
 
 
 # ---------------------------------------------------------------------------------------------- queries
@@ -363,9 +445,10 @@ def analyze(rt: Runtime, incident_id: int) -> dict:
         analysis["attack_graph"] = to_cytoscape(g, nodes, edges, set(result["reachable_critical"]), compromised)
         analysis["analysis_revision"] = environment_revision(env)
         analysis["analyzed_at"] = utcnow().isoformat()
+        known_denials = set(rt.scp_denials)
         analysis["oracle"] = _oracle(rt, env, g, ctx, result)
         denied = {(r["action"], r["resource_arn"]) for r in analysis["oracle"].get("results", []) if r.get("allowed_by_org") is False}
-        if denied - rt.scp_denials:
+        if denied - known_denials:
             # AWS enforces an organization guardrail the model could not read: model it and recompute the analysis.
             rt.scp_denials |= denied
             env = rt.environment(fresh=True)
@@ -915,7 +998,8 @@ def metrics(rt: Runtime) -> dict:
             "critical_assets": len([r for r in env.resources if r.critical]) if env else None,
             "events_total": events_total,
             "incidents_total": len(incidents),
-            "active_incidents": len([i for i in incidents if i.status not in ("CLOSED",)]),
+            # Active = not yet contained. VERIFIED (contained) and CLOSED are done; ROLLED_BACK re-opened the exposure.
+            "active_incidents": len([i for i in incidents if i.status not in ("CLOSED", "VERIFIED")]),
             "open_unremediated": len([i for i in incidents if i.status in ("DETECTED", "ANALYZED", "SIMULATED", "APPROVED")]),
             "severity_distribution": [{"severity": k, "count": v} for k, v in by_sev.items()],
             "status_distribution": [{"status": k, "count": v} for k, v in sorted(by_status.items())],

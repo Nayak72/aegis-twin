@@ -6,7 +6,7 @@ AegisTwin is an engineering lab prototype for *Cloud Security* and *Threat Intel
 
 It runs completely offline in **fixture mode** (default, no AWS account or credentials). **AWS mode** uses the same analysis code against a Terraform-provisioned lab account.
 
-> Status: fixture mode complete and tested (159 automated tests). AWS adapters are tested with mocked AWS APIs and against a live lab account (one controlled scenario so far) – see [docs/EVALUATION.md](docs/EVALUATION.md) and [docs/AWS_SETUP.md](docs/AWS_SETUP.md).
+> Status: fixture mode complete and tested (174 automated tests). AWS adapters are tested with mocked AWS APIs and against a live lab account (one controlled scenario so far) – see [docs/EVALUATION.md](docs/EVALUATION.md) and [docs/AWS_SETUP.md](docs/AWS_SETUP.md).
 
 ## Key features
 - Security digital twin (NetworkX) of IAM users/roles, S3, DynamoDB, Lambda, role sessions and application dependencies
@@ -58,7 +58,7 @@ Fixture lab state lives in `data/runtime/fixture_state.json` (recreated from `da
 
 ## Testing
 ```bash
-cd backend && .venv/Scripts/python -m pytest -q        # 159 tests, no AWS credentials, no network
+cd backend && .venv/Scripts/python -m pytest -q        # 174 tests, no AWS credentials, no network
 python scripts/run_evaluation.py                       # 46 labelled cases (incl. 34 randomized) + R06 sweep
 python scripts/generate_fixtures.py                    # regenerate fixture baseline/scenarios/events (deterministic)
 ```

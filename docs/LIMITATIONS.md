@@ -19,6 +19,9 @@
 | Organisation SCPs unreadable from a member account | Organization denials reported by AWS's IAM policy simulator are modelled as an account guardrail, so attack paths and simulations respect SCPs the account cannot read. |
 | Policy variables not resolved | `${aws:username}`, `${aws:userid}`, `${aws:PrincipalTag/*}`, `${aws:ResourceTag/*}` and the literal forms `${*}` `${?}` `${$}` are resolved in resources and condition values; missing keys never match; attacker-controlled variables stay UNKNOWN. |
 | Live false positives (service role assumption, fixture networks) | Fixed after the live run: AWS service principals are labelled platform activity; expected networks are configurable per deployment. |
+| SCPs learned only for attack-path hops | Guardrail sweep: every identity-side lab permission is checked with AWS's IAM policy simulator (cached per revision, `/api/monitoring/guardrail-sweep`); live: 6/6 permissions, 100 % agreement. |
+| Cross-account access not modelled | Cross-account and public grants in trust, bucket and Lambda policies become external entry points; exposure of critical assets from outside the account is computed and shown (Overview, Cloud Twin). `sts:ExternalId`-style conditions stay UNKNOWN. |
+| Expected networks break when the operator's IP changes | `AEGIS_EXPECTED_SOURCE_CIDRS=auto` learns (and persists) the public networks the authorized operator calls AWS from. |
 | Unobserved sessions | Precautionary revocation strategies; warnings now include the role's `RoleLastUsed` time from discovery. |
 | No API protection / synthetic-only latency / stale fixture state / out-of-order misattribution | Resolved earlier (CSRF header + optional token, measured processing latency, baseline-change rebuild, superseding). |
 
@@ -29,15 +32,16 @@ S3 log files (minutes of delay), and configuration-drift detection raises R03 ev
 unknown). Detection of IAM policy changes is therefore slower than in us-east-1, but not lost.
 
 ## Remaining limitations
-- **Only Scenario 3 has been run live.** Scenarios 1, 2 and 4 are validated in fixture mode and with mocked AWS calls;
-  running them live needs your approval for each controlled change.
-- **SCPs are learned, not read.** Organization denials are only known for the permissions the simulator was asked about
-  (first hops of critical paths); other guardrails are invisible to a member account. Cross-account access is not modelled.
-- **Attacker-controlled condition keys** (`aws:SourceIp`, MFA, request tags, VPC endpoints, …) are inherently unknowable for
-  a hypothetical attacker request and stay UNKNOWN by design. KMS key policies and S3 ACLs are out of scope.
-- **IAM events in a non-us-east-1 lab** arrive through the trail's S3 logs (minutes of delay); the drift check closes the gap
-  for policy changes within about a minute but cannot name the actor.
-- **Fixture verification is model-based**; only AWS mode (probes plus the IAM-simulator oracle) is ground truth.
-- **Synthetic data** – randomized variants and one live run do not establish real-world detection accuracy.
-- **Observed-usage impact depends on history**; **expected networks** must be updated if the operator's public IP changes.
-- **Heuristic severity** (deliberately rule-based, no ML per project scope); **no production readiness / recovery guarantee.**
+Only these remain; each is either awaiting your approval or inherent to the problem, not a missing feature.
+- **Scenarios 1, 2 and 4 have not been run live** – each needs your approval for its controlled IAM change in the lab.
+- **Organization guardrails are only visible for lab permissions.** The sweep covers every permission AegisTwin models;
+  SCP effects on unrelated services cannot be observed from a member account (and do not affect the lab model).
+- **The external side of cross-account access is assumed attacker-controlled** (worst case), because the other account's
+  policies cannot be read. Cross-account *sessions* from external accounts are not tracked as starting identities.
+- **Attacker-controlled condition keys** (`aws:SourceIp`, MFA, request tags, VPC endpoints, …) cannot be known for a
+  hypothetical attacker request; they stay UNKNOWN by design so nothing is ever assumed safe. KMS key policies and S3 ACLs are out of scope.
+- **IAM events outside us-east-1** arrive via the trail's S3 logs (minutes); drift detection closes the gap within ~1 minute but cannot name the actor.
+- **Fixture mode is a simulation** – its verification is model-based by definition; AWS mode (probes + guardrail sweep) is ground truth.
+- **Evaluation size** – synthetic variants plus one live run do not establish real-world detection accuracy.
+- **Auto networks trust the operator's machine** – if that machine is compromised, its network is still treated as expected.
+- **Heuristic severity** (rule-based by project scope, no ML); **no production readiness / recovery guarantee.**

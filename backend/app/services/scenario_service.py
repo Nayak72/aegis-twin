@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import sys
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from ..config import DATA_DIR, REPO_ROOT
 from ..core.changes import describe_op, environment_revision
@@ -85,6 +85,7 @@ def render_dataset(rt: Runtime, dataset: str) -> tuple[list[dict], dict]:
         if cred and str(cred.get("expiration", "")).startswith("OFFSET+"):
             cred["expiration"] = (base + timedelta(seconds=int(cred["expiration"][7:]))).strftime("%Y-%m-%dT%H:%M:%SZ")
         rec["eventID"] = f"{rec['eventID']}-r{run}"
+        rec["_aegis_exercise"] = f"run-{run}"  # each recorded run is its own exercise (never merged with another run)
     return records, {"run_id": run, "base_time": base.isoformat(), "labels": raw.get("labels", {}), "description": raw.get("description")}
 
 
@@ -114,16 +115,21 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest) -> dict:
             raise ServiceError(403, "safety_rejected", str(exc)) from exc
 
         window_start = utcnow() - timedelta(minutes=10)
+        details = {"match": inc.ops_match_entries(ops), "window_start": window_start.isoformat(),
+                   "window_end": (utcnow() + timedelta(minutes=30)).isoformat(), "ops": [o.policy_name for o in ops]}
+        records, meta = render_dataset(rt, f"scenario_{sc['number']}") if rt.settings.is_fixture else (None, None)
+        if rt.settings.is_fixture:
+            # The run starts a new exercise just before its (rebased) first event.
+            details["boundary"] = {"id": f"run-{meta['run_id']}",
+                                   "at": (datetime.fromisoformat(meta["base_time"]) - timedelta(seconds=1)).isoformat()}
+        elif not rt.settings.dry_run:
+            details["boundary"] = {"id": f"run-{uuid.uuid4().hex[:8]}", "at": utcnow().isoformat()}
         with session_scope() as db:
-            inc.record_operation(db, "scenario_setup", scenario_id, {
-                "match": inc.ops_match_entries(ops), "window_start": window_start.isoformat(),
-                "window_end": (utcnow() + timedelta(minutes=30)).isoformat(), "ops": [o.policy_name for o in ops]},
-                approved_by=req.approved_by)
+            inc.record_operation(db, "scenario_setup", scenario_id, details, approved_by=req.approved_by)
 
         if rt.settings.is_fixture:
             results = rt.adapter.apply_changes(ops)
             rt.environment(fresh=True)
-            records, meta = render_dataset(rt, f"scenario_{sc['number']}")
             ingest = inc.ingest_records(rt, records, "fixture")
             return {"scenario_id": scenario_id, "mode": "fixture", "setup_results": results, "events": meta, **ingest,
                     "note": "Fixture scenario: simulated lab configuration changed and labelled fixture events replayed."}

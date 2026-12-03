@@ -68,15 +68,18 @@
       "classification": "Privilege escalation via unexpected role assumption",
       "requires": [
         "R02"
-      ]
+      ],
+      "or_role_session": true
     },
     {
       "scenario_id": "unauthorized_lambda_permission",
       "title": "Unauthorized policy modification and Lambda access",
       "classification": "Unauthorized IAM policy change enabling indirect data access",
       "requires": [
-        "R03",
         "R05"
+      ],
+      "requires_targets_any": [
+        "aegis-document-service"
       ]
     },
     {
@@ -85,6 +88,9 @@
       "classification": "Suspected compromised cloud credential accessing sensitive storage",
       "requires": [
         "R04"
+      ],
+      "requires_targets_any": [
+        "aegis-sensitive-data"
       ]
     },
     {
@@ -105,5 +111,6 @@
       "indicator": "unexpected_source",
       "classification": "Valid credential used from an unexpected network"
     }
-  ]
+  ],
+  "scenario_patterns_note": "Evaluated in order. A pattern matches when all 'requires' rules fired (or, with or_role_session, when the evidence includes use of a role session issued to the identity) and, if given, the evidence touches one of 'requires_targets_any'."
 }

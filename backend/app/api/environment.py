@@ -22,7 +22,10 @@ def status():
 
 
 def _env_payload(env):
+    from ..core.twin import external_exposure
+
     return {"environment": env.model_dump(mode="json"), "revision": environment_revision(env),
+            "external_exposure": external_exposure(build_graph(env)),
             "services": evaluate_services(env),
             "summary": {"identities": len(env.identities), "resources": len(env.resources),
                         "critical_assets": [r.id for r in env.resources if r.critical],

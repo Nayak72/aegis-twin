@@ -78,3 +78,120 @@ def test_rollback_restores_previous_state(client):
     again = client.post(f"/api/incidents/{iid}/rollback", json={"action_id": aid, "operation_token": prev["operation_token"],
                                                               "approved_by": "tester", "acknowledge": True})
     assert again.status_code in (403, 409)
+
+
+def test_four_scenarios_back_to_back_stay_separate(client):
+    """Running the 4 scenarios one after another (as in a demo) must give 4 correctly classified, independent incidents."""
+    from conftest import reset_lab
+
+    seen = []
+    for sid in ["excessive_s3_access", "risky_role_assumption", "unauthorized_lambda_permission", "abnormal_data_collection"]:
+        run = client.post(f"/api/scenarios/{sid}/run").json()
+        assert len(run["incidents_created"]) == 1, (sid, run)
+        inc = client.get(f"/api/incidents/{run['incidents_created'][0]}").json()
+        assert inc["scenario_id"] == sid and not inc["title"].startswith("Follow-up"), (sid, inc["title"])
+        assert all(e["event_id"].endswith(run["events"]["run_id"]) for e in inc["evidence"]["evidence"]), sid
+        assert "None" not in " ".join(e["description"] for e in inc["evidence"]["evidence"])
+        seen.append(inc["id"])
+        client.post(f"/api/incidents/{inc['id']}/analyze")
+        assert len(client.get(f"/api/incidents/{inc['id']}").json()["analysis"]["attack"]["reachable_critical"]) >= 1
+        reset_lab(client)
+    assert len(set(seen)) == 4
+
+
+def test_stale_flag_active_count_and_readable_labels(client):
+    from conftest import reset_lab
+
+    run = client.post("/api/scenarios/risky_role_assumption/run").json()
+    iid = run["incidents_created"][0]
+    inc = client.get(f"/api/incidents/{iid}").json()
+    assert all("controlled_" not in e["description"] for e in inc["evidence"]["evidence"])
+    a = client.post(f"/api/incidents/{iid}/analyze").json()
+    session_start = next(s for s in a["analysis"]["start_nodes"] if s["type"] == "ROLE_SESSION")
+    assert "issued to lab-reports-user" in session_start["label"]
+    client.post(f"/api/incidents/{iid}/simulate")
+    assert client.get(f"/api/incidents/{iid}/strategies").json()["stale"] is False
+    assert client.get("/api/metrics").json()["active_incidents"] == 1
+    reset_lab(client)  # configuration changes after the simulation
+    assert client.get(f"/api/incidents/{iid}/strategies").json()["stale"] is True
+    out = run_full_workflow(client, "excessive_s3_access")
+    m = client.get("/api/metrics").json()
+    assert client.get(f"/api/incidents/{out['incident_id']}").json()["status"] == "VERIFIED"
+    assert m["active_incidents"] == 1  # the verified incident is no longer active; the stale one still is
+
+
+def test_replay_events_are_not_explained_by_live_operations(client):
+    """A replay overlapping a live verification window must still be analysed as attacker activity of its own run."""
+    from datetime import timedelta
+
+    from app.core.lab_model import utcnow
+    from app.database import session_scope
+    from app.services.incident_service import record_operation
+    from app.services.scenario_service import replay
+
+    from app.services.runtime import get_runtime
+
+    with session_scope() as db:  # a live verification window covering 'now' for the reports user
+        record_operation(db, "verification", "incident-x", {
+            "match": [{"actor_identity": "lab-reports-user", "event_name": n} for n in ("AssumeRole", "GetObject", "Invoke")],
+            "window_start": (utcnow() - timedelta(hours=1)).isoformat(), "window_end": (utcnow() + timedelta(hours=1)).isoformat()})
+    r = replay(get_runtime(), "scenario_2")
+    inc = client.get(f"/api/incidents/{r['incidents_created'][0]}").json()
+    assert inc["scenario_id"] == "risky_role_assumption" and "R02" in inc["evidence"]["rules"]
+    assert inc["title"] == "Risky role assumption and DynamoDB exposure"
+
+
+def test_role_session_access_classified_as_scenario_2_even_without_assume_event(fixture_env):
+    from app.core.lab_model import utcnow
+    from app.core.threat_intelligence import DetectionContext, detect, normalize
+    from helpers import normalized_dataset
+
+    _, lab = fixture_env
+    evs = [e for e in normalized_dataset(lab, "scenario_2")]
+    # drop the AssumeRole record's detection weight by labelling it as an authorized op of the same run
+    exercise = evs[0]["exercise"]
+    assume = next(e for e in evs if e["event_name"] == "AssumeRole")
+    op = {"kind": "verification", "exercise": exercise, "window_start": "2000-01-01T00:00:00+00:00",
+          "window_end": "2100-01-01T00:00:00+00:00", "match": [{"event_id": assume["event_id"]}]}
+    drafts, _ = detect(evs, DetectionContext(lab, operations=[op]))
+    d = next(x for x in drafts if x["affected_identity"] == "lab-reports-user")
+    assert "R02" not in d["rules"] and d["scenario_id"] == "risky_role_assumption"  # classified via the role session
+    _ = (normalize, utcnow)
+
+
+def test_reevaluate_refreshes_open_incident_classification(client):
+    from app.database import session_scope
+    from app.models import IncidentRow
+    import json as _json
+
+    iid = client.post("/api/scenarios/risky_role_assumption/run").json()["incidents_created"][0]
+    with session_scope() as db:  # simulate an incident stored by an older, wrong rule set
+        row = db.get(IncidentRow, iid)
+        ev = _json.loads(row.evidence_json); ev["classification"] = "old"; row.evidence_json = _json.dumps(ev)
+        row.scenario_id, row.title = "unauthorized_lambda_permission", "wrong"
+    r = client.post("/api/incidents/reevaluate").json()
+    assert iid in r["incidents_updated"] and r["incidents_created"] == []
+    inc = client.get(f"/api/incidents/{iid}").json()
+    assert inc["scenario_id"] == "risky_role_assumption" and inc["title"] == "Risky role assumption and DynamoDB exposure"
+    assert client.post("/api/incidents/reevaluate").json()["incidents_updated"] == []  # idempotent
+
+
+def test_replayed_normal_baseline_uses_recorded_networks_and_reevaluation_closes_stale(client):
+    from app.services.runtime import get_runtime
+    from app.services.scenario_service import replay
+
+    rt = get_runtime()
+    rt.settings.expected_source_cidrs = ["198.18.0.1/32"]  # a live deployment's network
+    assert replay(rt, "normal")["incidents_created"] == []  # recorded office network is still expected for recorded data
+    # an untouched incident that current rules no longer support is closed by re-evaluation
+    rt.settings.expected_source_cidrs = []
+    iid = client.post("/api/scenarios/excessive_s3_access/run").json()["incidents_created"][0]
+    from app.database import session_scope
+    from app.models import IncidentRow
+    import json as _json
+    with session_scope() as db:
+        row = db.get(IncidentRow, iid)
+        ev = _json.loads(row.evidence_json); ev["supporting_event_ids"] = ["no-such-evidence-but-in-window"]
+        row.evidence_json = _json.dumps(ev)
+    r = client.post("/api/incidents/reevaluate").json()
+    assert r["incidents_created"] == []

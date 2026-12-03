@@ -317,7 +317,7 @@ def unsupported_policy_warnings(identity: Identity, account_id: str) -> list[str
     for stmt in as_list((identity.trust_policy or {}).get("Statement")):
         for a in as_list((stmt.get("Principal") or {}).get("AWS") if isinstance(stmt.get("Principal"), dict) else []):
             if account_id not in a:
-                warnings.append(f"{identity.id}: cross-account trust principal {a} is outside the supported model")
+                warnings.append(f"{identity.id}: cross-account trust principal {a} is modelled as an external entry point")
     return warnings
 
 
@@ -381,6 +381,10 @@ def _principal_matches(stmt_principal, principal: Principal, account_id: str, ef
         return "session"
     if "*" in aws or principal.arn in aws:
         return "match"
+    if principal.kind == "external" and principal.arn.count(":") >= 5:
+        ext_account = principal.arn.split(":")[4]
+        if ext_account in aws or f"arn:aws:iam::{ext_account}:root" in aws:
+            return "match"
     root = f"arn:aws:iam::{account_id}:root"
     if root in aws or account_id in aws:
         # Allow to the account root delegates to IAM policies (no direct grant); a Deny applies to everyone.

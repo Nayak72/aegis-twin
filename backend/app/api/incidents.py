@@ -12,6 +12,12 @@ def incidents(severity: str | None = None, status: str | None = None):
     return inc.list_incidents(severity, status)
 
 
+@router.post("/reevaluate")
+def reevaluate():
+    """Re-apply the current detection rules to stored events (after rule refinement)."""
+    return inc.reevaluate(get_runtime())
+
+
 @router.get("/{incident_id}")
 def incident(incident_id: int):
     return inc.get_incident(incident_id)

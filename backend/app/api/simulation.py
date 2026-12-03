@@ -18,4 +18,11 @@ def simulate(incident_id: int):
 
 @router.get("/{incident_id}/strategies")
 def strategies(incident_id: int):
-    return inc.get_strategies(incident_id)
+    out = inc.get_strategies(incident_id)
+    try:
+        current = get_runtime().revision(fresh=get_runtime().settings.is_fixture)  # AWS: cached discovery, no extra calls
+    except Exception:  # noqa: BLE001
+        current = None
+    out["current_revision"] = current
+    out["stale"] = current is not None and current != out["environment_revision"]
+    return out

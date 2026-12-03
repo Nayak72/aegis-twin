@@ -31,6 +31,12 @@ def attack_subgraph(g: nx.MultiDiGraph) -> nx.DiGraph:
     return sub
 
 
+def _start_label(node: dict) -> str:
+    if node.get("type") == "ROLE_SESSION":
+        return f"{node['label']} (issued to {node.get('issued_to')})"
+    return node.get("label", "")
+
+
 def analyze(g: nx.MultiDiGraph, start_nodes: list[str], observed_resources: set[str] | None = None,
             now: datetime | None = None) -> dict:
     observed_resources = observed_resources or set()
@@ -45,9 +51,10 @@ def analyze(g: nx.MultiDiGraph, start_nodes: list[str], observed_resources: set[
         node = g.nodes[s]
         if not node.get("credential_active", True):
             reason = "credential inactive" if node["type"] != "ROLE_SESSION" else "session expired"
-            starts_info.append({"id": s, "type": node["type"], "usable": False, "reason": reason})
+            starts_info.append({"id": s, "type": node["type"], "label": _start_label(node), "usable": False, "reason": reason})
             continue
-        starts_info.append({"id": s, "type": node["type"], "usable": True, "reason": "active credential/session"})
+        starts_info.append({"id": s, "type": node["type"], "label": _start_label(node), "usable": True,
+                            "reason": "active credential/session"})
         active_starts.append(s)
 
     # BFS with visited tracking; status degrades to unknown when an unknown edge is crossed.

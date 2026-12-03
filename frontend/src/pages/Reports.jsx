@@ -83,7 +83,7 @@ export default function Reports() {
         ) : <EmptyState title="No remediation actions yet" />}
       </Card>
       <Card title="Scenario evaluation summary" subtitle={ev ? `Generated ${fmtTime(ev.generated_at)} by scripts/run_evaluation.py · ${ev.mode} mode` : 'Run: python scripts/run_evaluation.py'}>
-        {!ev ? <EmptyState title="No evaluation results yet">The evaluation script runs all four scenarios and the normal case end-to-end and writes CSV/JSON results.</EmptyState> : (<>
+        {!ev ? <EmptyState title="No evaluation results yet">The evaluation script runs the four scenarios and the normal-activity baseline end-to-end and writes CSV/JSON results.</EmptyState> : (<>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-sm mb-3">
             {Object.entries(ev.detection).map(([k, v]) => <div key={k} className="rounded-lg bg-side p-2"><div className="text-[11px] text-muted">{k.replaceAll('_', ' ')}</div><div className="font-semibold">{v ?? 'n/a'}</div></div>)}
           </div>
@@ -92,14 +92,14 @@ export default function Reports() {
               <tbody>{ev.cases.map((c, i) => <tr key={i} className="border-t border-line/60">{Object.keys(ev.cases[0]).map((k) => <td key={k} className="py-1 pr-2">{String(c[k] ?? '')}</td>)}</tr>)}</tbody></table>
           </div>
           {ev.detection_cases && (<>
-            <h4 className="text-xs uppercase text-muted mt-4 mb-1">Detection robustness cases</h4>
+            <h4 className="text-xs uppercase text-muted mt-4 mb-1">Robustness checks of the 4 scenarios (not additional scenarios)</h4>
             <div className="overflow-auto">
               <table className="w-full text-xs"><thead className="text-muted text-left"><tr><th className="py-1 pr-2 font-medium">Case</th><th className="pr-2 font-medium">Label</th><th className="pr-2 font-medium">Outcome</th><th className="pr-2 font-medium">Open incidents</th><th className="pr-2 font-medium">Superseded</th><th className="font-medium">Description</th></tr></thead>
                 <tbody>{ev.detection_cases.map((c) => <tr key={c.case} className="border-t border-line/60"><td className="py-1 pr-2">{c.case}</td><td className="pr-2">{c.label}</td><td className={`pr-2 font-medium ${['TP', 'TN'].includes(c.outcome) ? 'text-ok' : 'text-bad'}`}>{c.outcome}</td><td className="pr-2">{c.open_incidents} {c.severities}</td><td className="pr-2">{c.superseded_incidents}</td><td className="text-muted">{c.description}</td></tr>)}</tbody></table>
             </div>
           </>)}
           {ev.randomized_cases && (
-            <p className="text-xs mt-3"><b>Randomized variants:</b> {ev.randomized_cases.length} seeded cases (timing, object keys, attacker networks, shuffled delivery, noise) – {ev.randomized_cases.filter((r) => ['TP', 'TN'].includes(r.outcome)).length} correct, misses / false alarms: {ev.randomized_cases.filter((r) => ['FN', 'FP'].includes(r.outcome)).map((r) => r.case).join(', ') || 'none'}.</p>
+            <p className="text-xs mt-3"><b>Randomized variants of the 4 scenarios:</b> {ev.randomized_cases.length} seeded perturbations (timing, object keys, attacker networks, shuffled delivery, noise) – {ev.randomized_cases.filter((r) => ['TP', 'TN'].includes(r.outcome)).length} correct, misses / false alarms: {ev.randomized_cases.filter((r) => ['FN', 'FP'].includes(r.outcome)).map((r) => r.case).join(', ') || 'none'}.</p>
           )}
           {ev.r06_sensitivity && (<>
             <h4 className="text-xs uppercase text-muted mt-4 mb-1">R06 sensitivity – Document Service calls within 45 s (normal limit 5 / 60 s)</h4>

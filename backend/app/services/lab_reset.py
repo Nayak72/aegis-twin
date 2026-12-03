@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import timedelta
 
 from ..core.changes import describe_op, environment_revision, restore_policy_ops, restore_resource_policy_ops
@@ -71,9 +72,12 @@ def execute(rt: Runtime, req: ResetRequest) -> dict:
         dry = rt.settings.dry_run and not rt.settings.is_fixture
         results = rt.adapter.apply_changes(ops, dry_run=dry) if ops else []
         with session_scope() as db:
-            inc.record_operation(db, "reset", "lab", {
-                "results": results, "match": inc.ops_match_entries(ops), "window_start": (utcnow() - timedelta(minutes=1)).isoformat(),
-                "window_end": (utcnow() + timedelta(minutes=30)).isoformat()}, approved_by=req.approved_by)
+            details = {"results": results, "match": inc.ops_match_entries(ops),
+                       "window_start": (utcnow() - timedelta(minutes=1)).isoformat(),
+                       "window_end": (utcnow() + timedelta(minutes=30)).isoformat()}
+            if not dry:
+                details["boundary"] = {"id": f"reset-{uuid.uuid4().hex[:8]}", "at": utcnow().isoformat()}  # new exercise
+            inc.record_operation(db, "reset", "lab", details, approved_by=req.approved_by)
         after = rt.environment(fresh=True)
         remaining = reset_ops(after, rt.lab, reactivate)
         baseline_ok = not remaining

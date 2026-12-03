@@ -34,6 +34,8 @@ class Runtime:
         # account cannot read its SCPs directly, so the model still respects the guardrails AWS actually enforces.
         self.scp_denials: set[tuple[str, str]] = set()
         self.guardrail_cache: dict[str, dict] = {}  # environment revision -> guardrail sweep result
+        self.learned_networks: set[str] = set()  # auto mode: operator networks learned from CloudTrail
+        self.learned_networks_loaded = False
 
     def environment(self, fresh: bool = False) -> Environment:
         with self.lock:

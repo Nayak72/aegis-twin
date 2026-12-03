@@ -3,6 +3,7 @@ import { useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
 import EventTable from '../components/EventTable'
+import { incidentLabel } from '../components/IncidentPicker'
 import SeverityBadge from '../components/SeverityBadge'
 import { Button, Card, ChangeList, ConfirmDialog, EmptyState, ErrorBox, IncidentStatus, Loading, PageHeader, Pill, SourceBadge, fmtTime } from '../components/ui'
 import { useApp } from '../context/AppContext'
@@ -21,6 +22,7 @@ export default function ThreatIntelligence() {
   const scenarios = useApi(() => api.scenarios(), [])
   const [preview, setPreview] = useState(null)
   const [busy, setBusy] = useState(null)
+  const [showClosed, setShowClosed] = useState(false)
 
   const setF = (k) => (e) => setFilters((f) => ({ ...f, [k]: e.target.value }))
   const fixture = status?.mode === 'fixture'
@@ -54,7 +56,16 @@ export default function ThreatIntelligence() {
   return (
     <div className="space-y-4">
       <PageHeader title="Threat Intelligence" description="Collection → processing → analysis → dissemination. CloudTrail-format events are normalized, deduplicated and evaluated by six deterministic rules, correlated per identity, scored and mapped to MITRE ATT&CK.">
-        <Button icon={RotateCcw} loading={busy === 'normal'} onClick={() => replay('normal')}>Replay normal activity</Button>
+        <details className="relative">
+          <summary className="cursor-pointer list-none rounded-lg border border-line bg-side px-3 py-1.5 text-sm text-muted hover:text-fg">Demo fallback ▾</summary>
+          <div className="absolute right-0 z-30 mt-1 w-80 rounded-lg border border-line bg-card p-3 text-xs space-y-2 shadow-xl">
+            <p className="text-muted">Replay recorded events only (no configuration change), labelled <b>{fixture ? 'fixture' : 'replay'}</b>. {fixture ? '' : 'Use only if live CloudTrail delivery is delayed during a demo – it does not change AWS.'}</p>
+            <div className="flex flex-wrap gap-1.5">
+              {[['normal', 'Normal baseline'], ...(scenarios.data || []).map((s) => [`scenario_${s.number}`, `Scenario ${s.number}`])].map(([k, l]) => (
+                <Button key={k} className="!px-2 !py-1 !text-xs" icon={RotateCcw} loading={busy === k} onClick={() => replay(k)}>{l}</Button>))}
+            </div>
+          </div>
+        </details>
       </PageHeader>
 
       <Card title="Controlled incident scenarios" subtitle={fixture ? 'Fixture mode – changes only the simulated lab state; events are labelled FIXTURE.' : 'AWS mode – preview shows the exact lab-only changes; execution requires approval and is blocked while dry-run is enabled.'}>
@@ -67,7 +78,6 @@ export default function ThreatIntelligence() {
               <p className="text-[11px] text-muted">Critical targets: {sc.critical_targets.join(', ')}</p>
               <div className="flex gap-2">
                 <Button icon={Eye} loading={busy === sc.id} onClick={() => doPreview(sc)}>Preview & run</Button>
-                <Button variant="ghost" loading={busy === `scenario_${sc.number}`} onClick={() => replay(`scenario_${sc.number}`)} title="Replay events only (no configuration change)">Replay events</Button>
               </div>
             </div>
           ))}
@@ -99,14 +109,14 @@ export default function ThreatIntelligence() {
         </Card>
       ) : (
         <div className="grid xl:grid-cols-5 gap-4">
-          <Card title="Incidents" className="xl:col-span-2">
+          <Card title="Incidents" className="xl:col-span-2" actions={<label className="text-xs text-muted flex items-center gap-1"><input type="checkbox" checked={showClosed} onChange={(e) => setShowClosed(e.target.checked)} />show closed</label>}>
             {incidents.loading && !incidents.data ? <Loading /> : incidents.data?.length ? (
               <ul className="divide-y divide-line">
-                {incidents.data.map((i) => (
+                {incidents.data.filter((i) => showClosed || i.status !== 'CLOSED').map((i) => (
                   <li key={i.id}>
                     <button onClick={() => setSelectedIncident(i.id)} className={`w-full text-left py-2.5 px-2 rounded-md ${selectedIncident === i.id ? 'bg-accent/10' : 'hover:bg-side'}`}>
                       <div className="flex items-center gap-2"><SeverityBadge severity={i.severity} score={i.severity_score} /><IncidentStatus status={i.status} /><span className="text-[11px] text-muted ml-auto">{fmtTime(i.detected_at)}</span></div>
-                      <div className="text-sm font-medium mt-1">#{i.id} {i.title}</div>
+                      <div className="text-sm font-medium mt-1">{incidentLabel(i).split(' · ').filter((p, n, a) => n !== a.length - 1 && !['High', 'Medium', 'Low'].includes(p)).join(' · ')}</div>
                       <div className="text-xs text-muted">{i.affected_identity} · {i.rules?.join(', ')} · {i.mitre.join(', ') || 'no technique'}</div>
                     </button>
                   </li>
@@ -220,6 +230,7 @@ function AnalystFeedback({ incident }) {
   const [analyst, setAnalyst] = useState('')
   const [notes, setNotes] = useState('')
   const [busy, setBusy] = useState(null)
+  const [showClosed, setShowClosed] = useState(false)
   const history = incident.analysis.analyst_feedback || []
   const latest = history[history.length - 1]
   const send = async (disposition) => {

@@ -66,6 +66,10 @@ sequenceDiagram
 - **Out-of-order delivery**: if role-session events arrive before their `AssumeRole`, they are first attributed to the role; when the link arrives, the untouched role incident is closed as superseded.
 - **Context enrichment**: per-identity expected networks and the local IOC list (`data/ioc.json`) add evidence and indicators.
 - **Feedback**: analyst dispositions are stored on incidents and turned into reviewable suggestions for `data/expected_behavior.json`.
+- **Exercises**: every controlled scenario run (and lab reset) starts a new exercise; evidence from different runs is never
+  correlated into one incident, and a recorded run's or replay's events are only explained by operations of that run.
+- **Re-evaluation**: `POST /api/incidents/reevaluate` re-applies the current rules to stored events — it refreshes the
+  classification of open incidents and closes untouched incidents the rules no longer support; it never creates incidents.
 - **Measured latency**: processing latency (received → incident) and per-source delivery delay are reported separately from event-time-based detection latency.
 
 ## Model checks and data-driven inputs

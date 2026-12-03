@@ -85,7 +85,7 @@ def test_setup_and_operator_activity_not_attacker_behaviour(fixture_env):
     _, lab = fixture_env
     evs = normalized_dataset(lab, "scenario_3")
     setup = [e for e in evs if e["event_name"] == "PutUserPolicy"]
-    op = {"kind": "setup", "window_start": (utcnow() - timedelta(hours=1)).isoformat(),
+    op = {"kind": "setup", "exercise": setup[0]["exercise"], "window_start": (utcnow() - timedelta(hours=1)).isoformat(),
           "window_end": (utcnow() + timedelta(hours=1)).isoformat(),
           "match": [{"event_name": "PutUserPolicy", "target_identity": "lab-reports-user"}]}
     drafts, labels = detect(setup, ctx(lab, operations=[op]))
