@@ -23,14 +23,15 @@ export function useApi(fn, scope = [], interval = 0, { enabled = true } = {}) {
     const controller = new AbortController()
     ctl.current = controller
     const myKey = keyRef.current
-    if (!silent) setState((s) => ({ ...s, key: myKey, loading: true }))
+    setState((s) => ({ ...s, key: myKey, loading: !silent || s.key !== myKey, refreshing: silent }))
     try {
       const d = await fnRef.current(controller.signal)
-      if (!controller.signal.aborted && keyRef.current === myKey) setState({ key: myKey, data: d, error: null, loading: false })
+      if (!controller.signal.aborted && keyRef.current === myKey) setState({ key: myKey, data: d, error: null, loading: false, stale: false })
       return d
     } catch (e) {
       if (e?.name === 'AbortError' || controller.signal.aborted) return null
-      if (keyRef.current === myKey) setState({ key: myKey, data: null, error: e, loading: false })
+      // Background refresh failures keep the valid same-scope data and flag it stale; a first load failure has no data.
+      if (keyRef.current === myKey) setState((st) => ({ key: myKey, data: st.key === myKey ? st.data : null, error: e, loading: false, stale: st.key === myKey && st.data != null }))
       return null
     }
   }, [enabled])
@@ -46,6 +47,7 @@ export function useApi(fn, scope = [], interval = 0, { enabled = true } = {}) {
   const current = state.key === key
   return {
     data: current ? state.data : null, error: current ? state.error : null, loading: current ? state.loading : true,
+    stale: current ? !!state.stale : false, refreshing: current ? !!state.refreshing && !state.loading : false,
     reload: load, setData: (d) => setState((s) => ({ ...s, key, data: typeof d === 'function' ? d(s.data) : d })),
   }
 }

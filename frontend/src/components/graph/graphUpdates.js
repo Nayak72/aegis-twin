@@ -5,6 +5,9 @@ import { layeredPositions } from './graphLayout'
 
 const STRUCTURAL = new Set(['id', 'source', 'target'])
 
+export const isChanged = (d) => !!d.tombstone || (d.diff && d.diff !== 'unchanged') || (d.change_type && d.change_type !== 'UNCHANGED')
+export const hasDiff = (graph) => !!graph?.edges?.some((e) => e.data.diff !== undefined)
+
 export function filterGraph(graph, { hiddenTypes = [], hideServiceEdges = false, view = 'full', showDependencies = true, showBlocked = true, keep = [] } = {}) {
   if (!graph) return { nodes: [], edges: [] }
   const keepSet = new Set(keep)
@@ -14,12 +17,14 @@ export function filterGraph(graph, { hiddenTypes = [], hideServiceEdges = false,
     if (hideServiceEdges && d.type === 'REQUIRES') return false
     if (!showBlocked && d.tombstone) return false
     if (view === 'attack') return d.on_path || keepSet.has(d.id) || (showBlocked && d.tombstone && d.attack_edge)
+    if (view === 'changed') return isChanged(d) || keepSet.has(d.id)
     return true
   })
   let nodes = graph.nodes.filter((n) => !hiddenTypes.includes(n.data.type) && (showBlocked || !n.data.tombstone))
-  if (view === 'attack') {
+  if (view === 'attack' || view === 'changed') {
     const used = new Set(edges.flatMap((e) => [e.data.source, e.data.target]))
-    nodes = nodes.filter((n) => used.has(n.data.id) || n.data.compromised || n.data.exposed || n.data.on_path || keepSet.has(n.data.id))
+    nodes = nodes.filter((n) => used.has(n.data.id) || keepSet.has(n.data.id) || (view === 'attack'
+      ? n.data.compromised || n.data.exposed || n.data.on_path : n.data.diff === 'changed' || n.data.diff === 'added' || n.data.diff === 'removed'))
   }
   const ids = new Set(nodes.map((n) => n.data.id))
   edges = edges.filter((e) => ids.has(e.data.source) && ids.has(e.data.target))

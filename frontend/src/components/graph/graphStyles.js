@@ -68,7 +68,7 @@ export function buildStyles() {
       'background-color': t['--surface-secondary'], 'border-width': 1, 'border-color': t['--border-strong'],
       'background-image': (n) => iconUri(n.data('type'), t['--text-secondary']), 'background-width': 16, 'background-height': 16,
       'background-position-x': 12, 'background-position-y': '50%', 'background-clip': 'none', 'background-image-containment': 'over',
-      label: (n) => nodeLabel(n.data()), color: t['--text-primary'], 'font-size': 10.5, 'font-family': 'Inter, Segoe UI, system-ui, sans-serif',
+      label: (n) => nodeLabel(n.data()), color: t['--text-primary'], 'font-size': 10.5, 'font-family': '"Inter Variable", Inter, "Segoe UI", system-ui, sans-serif',
       'text-valign': 'center', 'text-halign': 'center', 'text-justification': 'left', 'text-wrap': 'wrap', 'text-max-width': 140,
       'text-margin-x': 12, 'line-height': 1.35, 'min-zoomed-font-size': 6,
     } },

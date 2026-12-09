@@ -1,5 +1,5 @@
 import { ArrowRight, FlaskConical, Star } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api } from '../api/client'
 import GraphChangeSummary from '../components/graph/GraphChangeSummary'
@@ -8,9 +8,8 @@ import GraphInspector from '../components/graph/GraphInspector'
 import GraphLegend from '../components/graph/GraphLegend'
 import { displayName } from '../components/graph/graphStyles'
 import { scenarioNumber, shortTitle } from '../components/scenarios/meta'
-import { NeedsRun, useScenario } from '../components/scenarios/workspace'
+import { WorkspaceGate, useScenario, useScopedAction } from '../components/scenarios/workspace'
 import { Bar, Button, EmptyState, ErrorState, LifecycleStatus, Notice, SectionTitle, SkeletonRows, StatusDot, cx, pct } from '../components/ui'
-import { useApp } from '../context/AppContext'
 import { useApi } from '../hooks/usePolling'
 
 const SIMULATABLE = new Set(['ANALYZED', 'SIMULATED', 'APPROVED', 'PARTIALLY_CONTAINED', 'FAILED', 'ROLLED_BACK'])
@@ -52,21 +51,22 @@ export function StrategyTable({ results, selected, onSelect }) {
 }
 
 export default function Simulator() {
-  const { scenario, scenarioId, workspace, runId, simulationId, selectedStrategyId, setSelectedStrategyId } = useScenario()
-  const { notify, bump } = useApp()
+  const { scenario, scenarioId, workspace, runId, simulationId, selectedStrategyId, setSelectedStrategyId, mutationsAllowed, validity } = useScenario()
   const nav = useNavigate()
-  const [busy, setBusy] = useState(false)
+  const action = useScopedAction()
   const [selection, setSelection] = useState(null)
   const st = useApi((s) => api.strategies(scenarioId, runId, s), [scenarioId, runId, simulationId], 0, { enabled: !!simulationId })
   const data = st.data && st.data.simulation_id === simulationId ? st.data : null
   const chosenId = selectedStrategyId || data?.recommendation?.strategy_id
   const chosen = data?.strategy_results.find((r) => r.strategy_id === chosenId)
   useEffect(() => setSelection(null), [chosenId, simulationId])
-  const canSim = workspace?.run && SIMULATABLE.has(workspace.status)
-  const run = async () => {
-    setBusy(true)
-    try { await api.simulate(scenarioId, runId); notify('Simulation complete', 'success'); bump() } catch (e) { notify(e.message, 'error') } finally { setBusy(false) }
-  }
+  const canSim = mutationsAllowed && SIMULATABLE.has(workspace?.status)
+  const run = () => action.run('simulate', () => api.simulate(scenarioId, runId), () => ({ kind: 'success', message: 'Simulation complete' }))
+  // One canonical layout for the whole simulation: before graph + every strategy's predicted graph.
+  const layoutGraphs = useMemo(() => (data ? [data.before_graph, ...data.strategy_results.map((r) => r.predicted_graph).filter(Boolean)] : []), [data])
+  const v = validity || data?.validity
+  const STALE_TEXT = { environment_changed: 'environment changed', evidence_changed: 'evidence changed', session_context_changed: 'role-session context changed',
+    identity_changed: 'affected identity changed', dependencies_changed: 'service dependencies changed', run_not_active: 'scenario no longer active' }
   const after = chosen?.diff_overlay || chosen?.predicted_graph
   const inspectGraph = selection?.side === 'before' ? data?.before_graph : after
   const before = data?.strategy_results.find((r) => r.critical_before)?.critical_before || []
@@ -78,9 +78,10 @@ export default function Simulator() {
           <h1 className="t-title">Containment Simulator</h1>
           <p className="text-fg2 mt-1">Security gained versus legitimate service disrupted, computed on an immutable copy of the environment.</p>
         </div>
-        <Button variant={simulationId ? 'secondary' : 'primary'} icon={FlaskConical} loading={busy} disabled={!canSim} onClick={run}>{simulationId ? 'Re-simulate' : 'Run simulation'}</Button>
+        <Button variant={simulationId ? 'secondary' : 'primary'} icon={FlaskConical} loading={action.busy === 'simulate'} disabled={!canSim} onClick={run}
+          title={mutationsAllowed ? undefined : 'Historical run: read-only'}>{simulationId ? 'Re-simulate' : 'Run simulation'}</Button>
       </div>
-      <NeedsRun workspace={workspace} scenario={scenario} what="the simulator">
+      <WorkspaceGate what="the simulator">
         {!simulationId ? (
           <EmptyState title={workspace?.analysis ? 'No simulation for this run' : 'Analysis is required before simulation'}>
             {workspace?.analysis ? 'Run the simulation to compare containment strategies.' : 'Analyze the scenario on the Attack Analysis page first.'}
@@ -98,7 +99,8 @@ export default function Simulator() {
                   <span>evaluated <span className="mono text-fg2">{data.evaluation_timestamp}</span></span>
                   <span className="mono">S = 0.7(1 − R) + 0.3D</span>
                 </div>
-                {data.stale && <Notice tone="warn" title="Stale simulation." className="mb-4">The environment changed since this simulation; approval is refused until you re-simulate.</Notice>}
+                {v?.stale && <Notice tone="warn" title="Stale simulation." className="mb-4">
+                  {v.stale_reasons.map((r) => STALE_TEXT[r] || r).join(', ')} since this simulation. Approval is refused — {v.next_action}.</Notice>}
                 <div className="grid 2xl:grid-cols-[minmax(0,1fr)_380px] gap-4 mb-6">
                   <StrategyTable results={data.strategy_results} selected={chosenId} onSelect={setSelectedStrategyId} />
                   <section aria-labelledby="rec-title" className="text-xs">
@@ -112,6 +114,7 @@ export default function Simulator() {
                       <SectionTitle meta={chosen.title}><span id="cmp-title">Before vs predicted after</span></SectionTitle>
                       {chosen.predicted_graph ? (
                         <GraphComparison key={`${scenarioId}|${runId}|${simulationId}`} diff={chosen.graph_diff} onSelect={setSelection} selection={selection}
+                          layoutGraphs={layoutGraphs} layoutKey={`${scenarioId}|${runId}|${simulationId}`}
                           panels={[{ graph: data.before_graph, label: 'Before containment', side: 'before', kind: 'simulation source' },
                             { graph: after, label: 'Predicted after containment', side: 'after', kind: 'prediction — not verified' }]} />
                       ) : <Notice tone="info" title="No predicted graph.">{chosen.applicability.reason || 'This strategy is not applicable.'}</Notice>}
@@ -139,7 +142,7 @@ export default function Simulator() {
                       </section>
                     </div>
                     {selection && <section aria-label="Inspector" className="mb-6 rounded-lg border border-line bg-panel p-4 max-w-xl">
-                      <GraphInspector graph={inspectGraph} selection={selection} snapshotLabel={selection.side === 'before' ? 'before' : 'predicted'} onClose={() => setSelection(null)} onSelect={(s) => setSelection(s && { ...s, side: selection.side })} />
+                      <GraphInspector graph={inspectGraph} selection={selection} diff={selection.side === 'before' ? null : chosen.graph_diff} snapshotLabel={selection.side === 'before' ? 'before' : 'predicted'} onClose={() => setSelection(null)} onSelect={(s) => setSelection(s && { ...s, side: selection.side })} />
                     </section>}
                     <div className="sticky bottom-0 z-30 -mx-3 sm:-mx-5 md:-mx-6 lg:-mx-7 px-3 sm:px-5 md:px-6 lg:px-7 py-3 bg-bg/95 border-t border-line flex flex-wrap items-center gap-x-6 gap-y-2 text-xs">
                       <span className="font-medium text-[13px] text-fg">{chosen.title}</span>
@@ -148,7 +151,7 @@ export default function Simulator() {
                       <span>S <span className="num text-fg2">{chosen.score == null ? '—' : chosen.score.toFixed(2)}</span></span>
                       {!chosen.execution_eligibility.eligible && <span className="text-muted">{chosen.execution_eligibility.reason}</span>}
                       <div className="flex-1" />
-                      <Button variant="primary" icon={ArrowRight} disabled={!chosen.execution_eligibility.eligible || data.stale} onClick={() => { setSelectedStrategyId(chosen.strategy_id); nav('/remediation') }}>Review remediation</Button>
+                      <Button variant="primary" icon={ArrowRight} disabled={!chosen.execution_eligibility.eligible || !!v?.stale || !mutationsAllowed} onClick={() => { setSelectedStrategyId(chosen.strategy_id); nav('/remediation') }}>Review remediation</Button>
                     </div>
                   </>
                 )}
@@ -156,7 +159,7 @@ export default function Simulator() {
             )}
           </>
         )}
-      </NeedsRun>
+      </WorkspaceGate>
     </div>
   )
 }

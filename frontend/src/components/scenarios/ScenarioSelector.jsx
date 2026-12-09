@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { api } from '../../api/client'
 import { useApp } from '../../context/AppContext'
 import { Button, ChangeList, ConfirmDialog, LifecycleStatus, Notice, cx } from '../ui'
+import { runFeedback } from '../../lib/outcomes'
 import { scenarioNumber, scenarioServices, shortTitle } from './meta'
 
 // Run / activate is a separate, explicit action: preview -> (approval in AWS mode) -> run.
@@ -20,11 +21,12 @@ export function useRunScenario() {
     try {
       const body = fixture ? {} : { operation_token: preview.operation_token, approved_by: name, acknowledge: true }
       const r = await api.runScenario(preview.id, body)
-      selectScenario(preview.id)
-      notify(`Scenario started · run ${r.run_id}`, 'success')
+      if (r.run_id) selectScenario(preview.id)
+      const f = runFeedback(r)
+      notify(f.message, f.kind)
       setPreview(null)
       bump()
-    } catch (e) { notify(e.message, 'error') } finally { setBusy(false) }
+    } catch (e) { notify(e.message, 'error'); setPreview(null); bump() } finally { setBusy(false) }
   }
   const dialog = (
     <ConfirmDialog open={!!preview} title={`Run scenario ${preview?.scenario ? scenarioNumber(preview.scenario) : ''} · ${preview?.scenario?.title || ''}`}
@@ -35,9 +37,12 @@ export function useRunScenario() {
           {fixture ? 'Changes the simulated lab state only.' : preview.dry_run ? 'Dry run: no AWS configuration will change.' : 'This changes real lab configuration in the allowlisted AWS account.'}
         </Notice>
         <p>{preview.isolation}</p>
+        {preview.known_sessions?.length > 0 && <Notice tone="warn" title="Known controlled sessions.">{preview.known_sessions.length} role session(s) from earlier runs are still valid; restoration keeps them contained until they expire.</Notice>}
+        {preview.notes?.map((n, i) => <p key={i} className="text-xs text-muted">{n}</p>)}
         <div><div className="t-label mb-1.5">Baseline restoration</div><ChangeList changes={preview.baseline_restoration} /></div>
         <div><div className="t-label mb-1.5">Scenario setup</div><ChangeList changes={preview.planned_changes} /></div>
-        <p className="text-xs text-muted">{preview.warning}</p>
+        {preview.service_impact && <p className="text-xs text-muted">Legitimate services now: {preview.service_impact.map((x) => `${x.name} ${x.status}`).join(' · ')}.</p>}
+        <p className="text-xs text-muted">{preview.warning} {preview.op_digest && <>Plan digest <span className="mono">{preview.op_digest}</span>.</>}</p>
       </>}
     </ConfirmDialog>
   )

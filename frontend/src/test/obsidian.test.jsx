@@ -38,11 +38,18 @@ describe('graph filters', () => {
 
 describe('change summary', () => {
   it('explains an unchanged topology instead of inventing differences', () => {
-    const before = { nodes: [n('u', { status: 'active' })], edges: [] }
-    const after = { nodes: [n('u', { status: 'credential_inactive' })], edges: [] }
-    render(<GraphChangeSummary before={before} after={after} diff={{ removed_edges: [], added_edges: [], changed_nodes: ['u'] }} />)
+    const before = { nodes: [n('s', { type: 'APPLICATION_SERVICE', status: 'operational' })], edges: [] }
+    const after = { nodes: [n('s', { type: 'APPLICATION_SERVICE', status: 'unavailable' })], edges: [] }
+    render(<GraphChangeSummary before={before} after={after} diff={{ relationship_changes: [], service_changes: [{ id: 's', status_before: 'operational', status_after: 'unavailable' }] }} />)
     expect(screen.getByText(/authorization topology is unchanged/)).toBeInTheDocument()
-    expect(screen.getByText(/credential inactive/)).toBeInTheDocument()
+    expect(screen.getByText(/operational → unavailable/)).toBeInTheDocument()
+  })
+  it('shows the backend change type and reason', () => {
+    const g = { nodes: [n('u'), n('b')], edges: [] }
+    render(<GraphChangeSummary before={g} after={g} diff={{ service_changes: [], relationship_changes: [{ edge_id: 'u|CAN_READ|b', source: 'u', target: 'b',
+      relationship_type: 'CAN_READ', change_type: 'BLOCKED', change_reason: 'explicit deny (containment policy)', attack_edge: true, traversable_before: true, traversable_after: false, evidence_quality: 'predicted' }] }} />)
+    expect(screen.getByText('BLOCKED')).toBeInTheDocument()
+    expect(screen.getByText(/explicit deny/)).toBeInTheDocument()
   })
 })
 

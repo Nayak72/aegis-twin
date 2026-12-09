@@ -6,9 +6,9 @@ import GraphComparison from '../components/graph/GraphComparison'
 import GraphLegend from '../components/graph/GraphLegend'
 import { useResetLab } from '../components/layout/useResetLab'
 import { scenarioNumber, shortTitle } from '../components/scenarios/meta'
-import { NeedsRun, useScenario } from '../components/scenarios/workspace'
+import { WorkspaceGate, useScenario, useScopedAction } from '../components/scenarios/workspace'
+import { remediationFeedback, resolveRemediationStrategy, rollbackFeedback, verificationFeedback } from '../lib/outcomes'
 import { Button, ChangeList, ConfirmDialog, EmptyState, JsonBlock, LifecycleStatus, Notice, ResultBadge, SectionTitle, SkeletonRows, StatusDot, cx, fmtTime, pct } from '../components/ui'
-import { useApp } from '../context/AppContext'
 import { useApi } from '../hooks/usePolling'
 import { useScenarioGraph } from '../hooks/useScenarioGraph'
 
@@ -39,44 +39,45 @@ function Timeline({ steps }) {
 }
 
 export default function Remediation() {
-  const { scenario, scenarioId, workspace, runId, simulationId, selectedStrategyId, status } = useScenario()
-  const { notify, bump } = useApp()
+  const { scenario, scenarioId, workspace, runId, simulationId, selectedStrategyId, status, mutationsAllowed, validity } = useScenario()
   const reset = useResetLab()
+  const action = useScopedAction()
+  const busy = action.busy
   const [dialog, setDialog] = useState(null)
-  const [busy, setBusy] = useState(null)
   const [grant, setGrant] = useState(null) // one-time token: memory only, cleared on any scope change
   const [rbPreview, setRbPreview] = useState(null)
-  useEffect(() => { setGrant(null); setRbPreview(null); setDialog(null) }, [scenarioId, runId, simulationId])
   const st = useApi((s) => api.strategies(scenarioId, runId, s), [scenarioId, runId, simulationId], 0, { enabled: !!simulationId })
   const data = st.data?.simulation_id === simulationId ? st.data : null
   const approval = workspace?.approval
-  const strategyId = approval?.valid ? approval.strategy_id : selectedStrategyId || data?.recommendation?.strategy_id
+  // The Simulator's selection is the strategy under review; an approval for another strategy never stands in for it.
+  const { strategyId, mismatch, approvalApplies } = resolveRemediationStrategy({ selectedStrategyId, recommendedId: data?.recommendation?.strategy_id, approval })
+  useEffect(() => { setGrant(null); setRbPreview(null); setDialog(null) }, [scenarioId, runId, simulationId, strategyId])
   const chosen = data?.strategy_results.find((r) => r.strategy_id === strategyId)
   const before = useScenarioGraph(scenarioId, runId, 'attack', { enabled: !!workspace?.run })
   const predicted = useScenarioGraph(scenarioId, runId, 'predicted', { simulationId, strategyId, enabled: !!simulationId && !!strategyId })
   const actual = useScenarioGraph(scenarioId, runId, 'actual', { enabled: !!workspace?.run, interval: 8000 })
-  const tokenValid = grant && approval?.valid && grant.action_id === approval.action_id && grant.binding.simulation_id === simulationId
-  const execution = workspace?.execution
-  const v = workspace?.verification
+  const tokenValid = grant && approvalApplies && grant.action_id === approval.action_id && grant.binding.simulation_id === simulationId && grant.binding.strategy_id === strategyId
+  // Execution and verification belong to the exact action that produced them.
+  const executedStrategy = workspace?.execution?.strategy_id
+  const execution = workspace?.execution && (!executedStrategy || executedStrategy === strategyId) ? workspace.execution : null
+  const otherExecution = workspace?.execution && executedStrategy && executedStrategy !== strategyId ? workspace.execution : null
+  const v = execution ? workspace?.verification : null
   const times = workspace?.run?.stage_times || {}
   const fixture = status?.mode === 'fixture'
   const live = status?.mode === 'aws' && !status?.dry_run
+  const stale = !!validity?.stale
 
-  const act = async (name, fn, msg) => {
-    setBusy(name)
-    try { const r = await fn(); if (msg) notify(typeof msg === 'function' ? msg(r) : msg, 'success'); bump(); return r } catch (e) { notify(e.message, 'error'); return null } finally { setBusy(null) }
-  }
   const approve = async (approver) => {
-    const r = await act('approve', () => api.approve(scenarioId, { run_id: runId, simulation_id: simulationId, strategy_id: strategyId, approved_by: approver, acknowledge: true }), 'Approval recorded')
+    const r = await action.run('approve', () => api.approve(scenarioId, { run_id: runId, simulation_id: simulationId, strategy_id: strategyId, approved_by: approver, acknowledge: true }),
+      () => ({ kind: 'success', message: 'Approval recorded for this exact strategy, simulation and revision.' }))
     if (r) setGrant({ action_id: r.id, approval_token: r.approval_token, binding: r.binding, safety_checks: r.safety_checks })
     setDialog(null)
   }
-  const execute = () => act('execute', () => api.remediate(scenarioId, { action_id: grant.action_id, approval_token: grant.approval_token, binding: grant.binding }),
-    (r) => (r.status === 'DRY_RUN' ? 'Dry run complete — nothing changed; run remains Approved' : `Execution ${r.status.toLowerCase()}`))
-  const verify = () => act('verify', () => api.verify(scenarioId, runId), (r) => `Verification: security ${r.security_status}, availability ${r.availability_status}`)
-  const openRollback = async () => { const r = await act('rbp', () => api.rollbackPreview(scenarioId, runId)); if (r) { setRbPreview(r); setDialog('rollback') } }
+  const execute = () => action.run('execute', () => api.remediate(scenarioId, { action_id: grant.action_id, approval_token: grant.approval_token, binding: grant.binding }), remediationFeedback)
+  const verify = () => action.run('verify', () => api.verify(scenarioId, runId), verificationFeedback)
+  const openRollback = async () => { const r = await action.run('rbp', () => api.rollbackPreview(scenarioId, runId)); if (r) { setRbPreview(r); setDialog('rollback') } }
   const rollback = async (approver) => {
-    await act('rollback', () => api.rollback(scenarioId, { run_id: runId, operation_token: rbPreview.operation_token, approved_by: approver, acknowledge: true }), 'Rolled back to the pre-remediation configuration')
+    await action.run('rollback', () => api.rollback(scenarioId, { run_id: runId, operation_token: rbPreview.operation_token, approved_by: approver, acknowledge: true }), rollbackFeedback)
     setDialog(null)
   }
 
@@ -85,11 +86,11 @@ export default function Remediation() {
   const execState = !execution ? 'pending' : execution.status === 'SUCCEEDED' ? 'done' : execution.status === 'DRY_RUN' ? 'skipped' : 'failed'
   const steps = [
     { label: 'Configuration reviewed', state: times.SIMULATED ? 'done' : 'pending', at: times.SIMULATED },
-    { label: 'Approval recorded', state: approval ? 'done' : 'pending', at: approval?.approved_at, note: approval ? `by ${approval.approved_by}` : null },
+    { label: 'Approval recorded', state: approvalApplies || execution ? 'done' : 'pending', at: approvalApplies ? approval?.approved_at : null, note: approvalApplies ? `by ${approval.approved_by}` : null },
     { label: 'Snapshot captured', state: execution?.snapshot_reference ? 'done' : execution ? 'failed' : 'pending', note: execution?.snapshot_reference },
-    { label: 'Remediation executed', state: execState, at: times.REMEDIATED, note: execution ? execution.status.toLowerCase() : null },
+    { label: 'Remediation executed', state: execState, at: execution ? times.REMEDIATED : null, note: execution ? execution.status.toLowerCase() : null },
     { label: 'Environment refreshed', state: execution?.status === 'SUCCEEDED' ? 'done' : 'pending' },
-    { label: 'Verification completed', state: v ? (v.security_status === 'PASS' ? 'done' : 'failed') : 'pending', at: v?.created_at, note: v ? `security ${v.security_status}` : null },
+    { label: 'Verification completed', state: v ? (v.security_status === 'PASS' ? 'done' : 'failed') : 'pending', at: v?.created_at, note: v ? `security ${v.security_status} · availability ${v.availability_status}` : null },
   ]
   const res = v?.result
   return (
@@ -105,16 +106,21 @@ export default function Remediation() {
       <Notice tone={fixture ? 'info' : live ? 'bad' : 'warn'} title={fixture ? 'Fixture execution.' : live ? 'Live AWS execution.' : 'AWS dry run.'} className="mb-4">
         {fixture ? 'Changes apply to the simulated lab state only.' : live ? 'Approved changes are applied to real IAM resources in the allowlisted lab account.' : 'No AWS configuration is changed; verification is not applicable to a dry run.'}
       </Notice>
-      <NeedsRun workspace={workspace} scenario={scenario} what="remediation">
+      <WorkspaceGate what="remediation">
         {!simulationId && !EXECUTED.has(workspace?.status) ? (
           <EmptyState title="No remediation to review">Approval requires a current simulation of this run. Simulate on the Containment Simulator page.</EmptyState>
         ) : !data && simulationId ? <SkeletonRows rows={6} /> : (
           <>
+            {mismatch && <Notice tone="warn" title="Approval mismatch." className="mb-4">The existing approval is for <span className="mono">{approval.strategy_id}</span>, not the strategy under review.
+              It cannot authorize this strategy; execution is disabled until this strategy is approved.</Notice>}
+            {stale && <Notice tone="warn" title="Stale simulation." className="mb-4">{validity.stale_reasons.join(', ').replaceAll('_', ' ')} — {validity.next_action}. Approval and execution are disabled.</Notice>}
+            {approval?.expired && <Notice tone="warn" title="Approval expired." className="mb-4">Approve again to execute.</Notice>}
+            {otherExecution && <Notice tone="info" title="Earlier execution." className="mb-4">This run already executed <span className="mono">{otherExecution.strategy_id}</span> ({otherExecution.status.toLowerCase()}); its results are not shown as this strategy's outcome.</Notice>}
             <Facts items={[
               ['Strategy', chosen?.title || '—'],
               ['Run', <span key="r"><span className="mono">{runId}</span> · {workspace.run.active ? 'active' : 'historical'}</span>],
               ['Simulation', <span key="s" className="mono">{simulationId || '—'}</span>],
-              ['Approval', approval ? (approval.valid ? <StatusDot key="a" tone="ok">Valid until {new Date(approval.expiry).toLocaleTimeString()}</StatusDot> : approval.consumed ? <StatusDot key="a" tone="neutral">Consumed by execution</StatusDot> : <StatusDot key="a" tone="warn">{approval.invalidated_reason}</StatusDot>) : <StatusDot key="a" tone="off">Not approved</StatusDot>],
+              ['Approval', mismatch ? <StatusDot key="a" tone="warn">For another strategy</StatusDot> : approval ? (approval.valid ? <StatusDot key="a" tone="ok">Valid until {new Date(approval.expiry).toLocaleTimeString()}</StatusDot> : approval.consumed ? <StatusDot key="a" tone="neutral">Consumed by execution</StatusDot> : <StatusDot key="a" tone="warn">{approval.invalidated_reason}</StatusDot>) : <StatusDot key="a" tone="off">Not approved</StatusDot>],
               ['Risk reduction', <span key="rr" className="num">{pct(chosen?.risk_reduction)}</span>],
               ['Predicted disruption', <span key="d" className="num">{pct(chosen?.disruption)}</span>],
             ]} />
@@ -135,13 +141,13 @@ export default function Remediation() {
                 <section aria-labelledby="ap-title">
                   <SectionTitle><span id="ap-title">Approval & execution</span></SectionTitle>
                   <div className="flex flex-wrap gap-2">
-                    <Button variant="primary" icon={CheckCircle2} disabled={!chosen?.execution_eligibility.eligible || !APPROVABLE.has(workspace.status) || data?.stale} onClick={() => setDialog('approve')}>
-                      {approval?.valid ? 'Re-approve' : 'Approve change'}</Button>
-                    <Button variant={live ? 'danger' : 'secondary'} icon={Zap} loading={busy === 'execute'} disabled={!tokenValid || workspace.status !== 'APPROVED'} onClick={execute}>
+                    <Button variant="primary" icon={CheckCircle2} loading={busy === 'approve'} disabled={!mutationsAllowed || !!busy || !chosen?.execution_eligibility.eligible || !APPROVABLE.has(workspace.status) || stale} onClick={() => setDialog('approve')}>
+                      {approvalApplies ? 'Re-approve' : 'Approve this strategy'}</Button>
+                    <Button variant={live ? 'danger' : 'secondary'} icon={Zap} loading={busy === 'execute'} disabled={!mutationsAllowed || !!busy || !tokenValid || stale || workspace.status !== 'APPROVED'} onClick={execute}>
                       {fixture ? 'Execute in fixture lab' : live ? 'Execute in AWS' : 'Execute dry run'}</Button>
-                    <Button icon={ShieldCheck} loading={busy === 'verify'} disabled={!EXECUTED.has(workspace.status)} onClick={verify}>Verify</Button>
+                    <Button icon={ShieldCheck} loading={busy === 'verify'} disabled={!mutationsAllowed || !!busy || !EXECUTED.has(workspace.status) || !execution} onClick={verify}>Verify</Button>
                   </div>
-                  {approval?.valid && !tokenValid && workspace.status === 'APPROVED' && <p className="t-meta mt-2">The one-time approval token lives only in this page. Approve again to execute after a reload.</p>}
+                  {approvalApplies && !tokenValid && workspace.status === 'APPROVED' && <p className="t-meta mt-2">The one-time approval token lives only in this page. Approve again to execute after a reload.</p>}
                   {approval && <details className="mt-3"><summary className="text-xs text-muted cursor-pointer hover:text-fg2">Approval binding</summary>
                     <div className="mt-2"><JsonBlock value={Object.fromEntries(['scenario_id', 'run_id', 'simulation_id', 'strategy_id', 'environment_revision', 'evidence_revision', 'expiry', 'op_digest'].map((k) => [k, approval[k]]))} maxHeight={200} /></div></details>}
                 </section>
@@ -174,12 +180,12 @@ export default function Remediation() {
             </section>
           </>
         )}
-      </NeedsRun>
+      </WorkspaceGate>
 
       {workspace?.run && (
         <section aria-labelledby="bpa-title" className="mb-8">
           <SectionTitle><span id="bpa-title">Before · predicted · actual</span></SectionTitle>
-          <GraphComparison height={380} key={`${scenarioId}|${runId}`} diff={actual.data?.diff || predicted.data?.diff} panels={[
+          <GraphComparison height={380} key={`${scenarioId}|${runId}`} layoutKey={`${scenarioId}|${runId}|${simulationId}`} diff={actual.data?.diff || predicted.data?.diff} panels={[
             { graph: before.data?.graph, label: 'Before', side: 'before', kind: 'attack snapshot', note: before.data?.reason },
             { graph: predicted.data?.overlay || predicted.data?.graph, label: 'Predicted', side: 'predicted', kind: 'simulation', note: predicted.data?.reason || 'No simulation for this run.' },
             { graph: actual.data?.overlay || actual.data?.graph, label: 'Actual', side: 'actual', kind: 'after verification', note: actual.data?.reason },
@@ -192,11 +198,11 @@ export default function Remediation() {
         <SectionTitle><span id="sec-title">Recovery actions</span></SectionTitle>
         <div className="grid md:grid-cols-2 gap-6 text-xs">
           <div>
-            <Button icon={Undo2} loading={busy === 'rbp'} disabled={!EXECUTED.has(workspace?.status)} onClick={openRollback}>Roll back remediation…</Button>
+            <Button icon={Undo2} loading={busy === 'rbp'} disabled={!mutationsAllowed || !!busy || !EXECUTED.has(workspace?.status)} onClick={openRollback}>Roll back remediation…</Button>
             <p className="t-meta mt-1.5">Restores the pre-remediation snapshot of this run (may re-introduce the scenario's vulnerable configuration). Invalidates its simulation and approvals.</p>
           </div>
           <div>
-            <Button icon={RotateCcw} loading={reset.busy} onClick={reset.open}>Reset active lab…</Button>
+            <Button icon={RotateCcw} loading={reset.busy} disabled={!!busy} onClick={reset.open}>Reset active lab…</Button>
             <p className="t-meta mt-1.5">Restores the allowlisted baseline, verifies it and archives the active run. Evidence and reports are preserved.</p>
           </div>
         </div>

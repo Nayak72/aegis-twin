@@ -42,10 +42,10 @@
 
   --focus-ring: #a5a2f5;
 
-  --radius-sm: 4px;
-  --radius-md: 6px;
-  --radius-lg: 8px;
-  --radius-xl: 10px;
+  --shape-sm: 4px;
+  --shape-md: 6px;
+  --shape-lg: 8px;
+  --shape-xl: 10px;
 
   --duration-fast: 100ms;
   --duration-normal: 160ms;
@@ -54,6 +54,7 @@
   --ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-exit: cubic-bezier(0.4, 0, 1, 1);
 
-  --font-sans: "Inter", "Inter Variable", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
-  --font-mono: "Geist Mono", "GeistMono", "JetBrains Mono", "Cascadia Mono", "SF Mono", Consolas, ui-monospace, monospace;
+  /* Bundled (OFL-1.1, @fontsource): works offline. System fallbacks only if the bundle fails to load. */
+  --type-sans: "Inter Variable", "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --type-mono: "Geist Mono", "Cascadia Mono", "SF Mono", Consolas, ui-monospace, monospace;
 }

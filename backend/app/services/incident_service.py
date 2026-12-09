@@ -208,6 +208,9 @@ def ingest_records(rt: Runtime, records: list[dict], data_source: str, received:
               "incidents_created": [], "incidents_updated": []}
     if new_times:
         result.update(run_detection(rt, min(new_times)))
+        from . import scenario_workspace  # attribution is an ingestion responsibility (lazy import: no cycle)
+
+        result["attribution"] = scenario_workspace.on_ingest(rt)
     return result
 
 
@@ -432,12 +435,30 @@ def observed_usage(db, rt: Runtime, days: int = 30) -> list[dict]:
     return usage_from_events([json.loads(r.normalized_data_json) for r in rows], rt.lab, excluded)
 
 
+def run_threat_evidence(row: IncidentRow) -> list[dict]:
+    """Evidence drafts of every incident of the same scenario run and affected identity (follow-ups included)."""
+    evs = [json.loads(row.evidence_json or "{}")]
+    if row.run_id:
+        with session_scope() as db:
+            for other in db.scalars(select(IncidentRow).where(IncidentRow.run_id == row.run_id, IncidentRow.id != row.id,
+                                                              IncidentRow.affected_identity == row.affected_identity)
+                                    .order_by(IncidentRow.id)).all():
+                evs.append(json.loads(other.evidence_json or "{}"))
+    return evs
+
+
 def _context(row: IncidentRow, now: datetime | None = None) -> IncidentContext:
-    ev = json.loads(row.evidence_json)
-    observed = set(ev.get("observed_critical_access") or [])
+    """Effective threat context: the run's aggregated evidence for this identity (sessions, observed access)."""
+    observed, sessions, seen = set(), [], set()
+    for ev in run_threat_evidence(row):
+        observed |= set(ev.get("observed_critical_access") or [])
+        for sess in sessions_from_incident(ev):
+            if sess.id not in seen:
+                seen.add(sess.id)
+                sessions.append(sess)
     if "aegis-document-service" in observed:
         observed |= {"aegis-sensitive-data", "aegis-customers"}
-    return IncidentContext(row.id, row.affected_identity, sessions_from_incident(ev), observed, now or utcnow())
+    return IncidentContext(row.id, row.affected_identity, sessions, observed, now or utcnow())
 
 
 def incident_context(incident_id: int) -> IncidentContext:
@@ -528,7 +549,8 @@ def guardrail_sweep(rt: Runtime, env, g=None) -> dict:
 
 
 def _supersede_pending(db, incident_id: int) -> None:
-    db.execute(update(ActionRow).where(ActionRow.incident_id == incident_id, ActionRow.execution_status == "PENDING")
+    db.execute(update(ActionRow).where(ActionRow.incident_id == incident_id, ActionRow.execution_status == "PENDING",
+                                       ActionRow.approval_status == "APPROVED")
                .values(approval_status="SUPERSEDED", execution_status="CANCELLED"))
 
 

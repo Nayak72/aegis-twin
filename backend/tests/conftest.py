@@ -17,6 +17,8 @@ def _isolate_from_real_aws(monkeypatch, tmp_path):
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no-aws-config"))
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-aws-credentials"))
     monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    # Legacy suites drive the internal incident engine directly with replayed (scenario-less) incidents.
+    monkeypatch.setenv("AEGIS_LEGACY_INCIDENT_WORKFLOW", "true")
 
 
 @pytest.fixture

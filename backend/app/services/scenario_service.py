@@ -94,13 +94,13 @@ def replay(rt: Runtime, dataset: str) -> dict:
     return {"dataset": dataset, "data_source": source, **meta, **result}
 
 
-def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest, run_id: str | None = None) -> dict:
+def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest, run_id: str | None = None, preconsumed: bool = False) -> dict:
     sc = _get(rt, scenario_id)
     ops = _ops(rt, sc)
     tag = (rt.settings.tag_key, rt.settings.tag_value)
     with rt.lock:
         env = rt.environment(fresh=True)
-        if not rt.settings.is_fixture:
+        if not rt.settings.is_fixture and not preconsumed:
             if not (req.operation_token and req.approved_by and req.acknowledge):
                 raise bad_request("approval_required", "AWS mode requires a previewed operation token, approved_by and acknowledge")
             with session_scope() as db:

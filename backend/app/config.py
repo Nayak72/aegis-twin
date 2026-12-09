@@ -61,6 +61,10 @@ class Settings:
     backend_port: int = 8000
     database_url: str = "sqlite:///./aegistwin.db"
     frontend_url: str = "http://localhost:5173"
+    # Direct incident-route workflow for incidents NOT owned by a scenario run (replayed/diagnostic data only).
+    # Off by default: the scenario workspace is the only user-facing workflow. The test-suite enables it to keep
+    # exercising the internal incident engine's safety controls directly.
+    legacy_incident_workflow: bool = field(default_factory=lambda: os.environ.get("AEGIS_LEGACY_INCIDENT_WORKFLOW", "").lower() in ("1", "true", "yes"))
     api_token: str = ""  # optional; when set every /api call except /api/health needs "Authorization: Bearer <token>"
     event_poll_enabled: bool = True
     correlation_window_seconds: int = 60

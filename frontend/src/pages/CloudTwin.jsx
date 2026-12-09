@@ -6,7 +6,7 @@ import GraphLegend from '../components/graph/GraphLegend'
 import { LAYER_NAMES, layerOf } from '../components/graph/graphLayout'
 import { TYPE_LABEL, displayName } from '../components/graph/graphStyles'
 import { scenarioNumber, shortTitle } from '../components/scenarios/meta'
-import { STAGE_KIND, STAGE_LABELS, useScenario } from '../components/scenarios/workspace'
+import { STAGE_KIND, STAGE_LABELS, WorkspaceBanner, useScenario } from '../components/scenarios/workspace'
 import { EmptyState, ErrorState, IconButton, Notice, SegmentedControl, Skeleton, StatusDot, Tabs, cx, fmtTime } from '../components/ui'
 import { useMediaQuery } from '../hooks/useMediaQuery'
 import { useScenarioGraph } from '../hooks/useScenarioGraph'
@@ -80,17 +80,20 @@ export default function CloudTwin() {
   const right = rightPref ?? wide
   useEffect(() => { setStage(null); setSelection(null); setPathIdx(null) }, [scenarioId, runId])
   const shown = stage || defaultStage(workspace)
-  useEffect(() => { setSelection(null); setPathIdx(null) }, [shown])
+  useEffect(() => { setSelection(null); setPathIdx(null); setFocusNode(null) }, [shown, scenarioId, runId])
   const g = useScenarioGraph(scenarioId, runId, shown, { simulationId, strategyId: shown === 'predicted' ? selectedStrategyId : undefined, interval: 8000 })
   const data = g.data
   const display = data?.available ? data.overlay || data.graph : null
-  const paths = shown === 'attack' ? workspace?.analysis?.attack?.paths || [] : []
+  // Paths, exposure and inspector data all come from the displayed snapshot (never from current analysis).
+  const paths = data?.analysis?.paths || []
+  const effective = data?.available ? data.graph : null
   const highlight = useMemo(() => (pathIdx != null && paths[pathIdx] ? pathElementIds(paths[pathIdx]) : null), [pathIdx, paths])
   const available = workspace?.available_stages || ['baseline', 'attack']
   const services = (display?.nodes || []).filter((n) => n.data.type === 'APPLICATION_SERVICE').map((n) => n.data)
-  const exposed = (display?.nodes || []).filter((n) => n.data.exposed).length
-  const onPathEdges = (display?.edges || []).filter((e) => e.data.on_path).length
-  const select = (s) => setSelection(s)
+  const exposed = (effective?.nodes || []).filter((n) => n.data.exposed).length
+  const onPathEdges = (effective?.edges || []).filter((e) => e.data.on_path).length
+  const [focusNode, setFocusNode] = useState(null)
+  const select = (s) => { setSelection(s); if (!s) setFocusNode(null) }
   const pinned = right && wide
   const overlay = !wide && !!selection
   const onContext = (action, id) => {
@@ -109,7 +112,8 @@ export default function CloudTwin() {
         <SegmentedControl label="Graph stage" value={shown} onChange={setStage}
           options={STAGES.filter((s) => s !== 'rolled_back' && s !== 'reset' || available.includes(s)).map((s) => ({ value: s, label: STAGE_LABELS[s], dim: !available.includes(s), hint: available.includes(s) ? STAGE_KIND[s] : 'Not captured for this run' }))} />
       </div>
-      <ErrorState error={g.error} title="Graph snapshot request failed" />
+      <WorkspaceBanner />
+      <ErrorState error={g.error} title="Graph snapshot request failed" stale={g.stale} />
       {data?.preview && <Notice tone="info" title="Preview — not executed." className="mb-3">Predicted attack surface if this scenario were run.</Notice>}
       {shown === 'predicted' && data?.available && <Notice tone="info" title="Prediction." className="mb-3">Simulated outcome of the selected strategy — not verified containment.</Notice>}
       <div className="relative grid gap-3" style={{ gridTemplateColumns: `${left && wide ? 'minmax(0,236px) ' : ''}minmax(0,1fr)${pinned ? ' minmax(0,320px)' : ''}` }}>
@@ -125,7 +129,7 @@ export default function CloudTwin() {
               <EmptyState title={`${STAGE_LABELS[shown]} snapshot unavailable`}>{data?.reason || 'No snapshot.'} No other stage is substituted.</EmptyState>
             </div>
           ) : (
-            <CloudGraph key={`${scenarioId}|${runId}`} graph={display} onSelect={select} selectedId={selection?.id} highlight={highlight} focusKey={pathIdx == null ? null : `p${pathIdx}`}
+            <CloudGraph key={`${scenarioId}|${runId}`} graph={display} onSelect={select} selectedId={selection?.id} highlight={focusNode ? [focusNode] : highlight} focusKey={focusNode ? `n${focusNode}` : pathIdx == null ? null : `p${pathIdx}`} layoutKey={`${scenarioId}|${runId}`}
               height={graphHeight} label={`${STAGE_LABELS[shown]} graph of scenario ${scenarioNumber(scenario)}`} onContextAction={onContext}
               toolbarExtra={<>
                 <IconButton icon={left ? PanelLeftClose : PanelLeftOpen} label={left ? 'Hide resources and paths' : 'Show resources and paths'} onClick={() => setLeft(!left)} />
@@ -136,7 +140,8 @@ export default function CloudTwin() {
         {(pinned || overlay) && (
           <aside aria-label="Inspector" className={cx('rounded-lg border border-line bg-panel p-4 overflow-y-auto',
             overlay ? 'fixed right-3 bottom-3 top-28 w-[min(340px,calc(100vw-24px))] z-40 shadow-2xl slide-in' : '')} style={pinned ? { height: graphHeight } : undefined}>
-            <GraphInspector graph={display} selection={selection} snapshotLabel={STAGE_LABELS[shown]} paths={paths} onSelect={select}
+            <GraphInspector graph={display} selection={selection} snapshotLabel={STAGE_LABELS[shown]} paths={paths} onSelect={select} diff={data?.diff}
+              onFocus={(id) => { setPathIdx(null); setFocusNode(id) }}
               onClose={() => setSelection(null)} snapshotMeta={data?.available ? { revision: data.environment_revision, captured: data.captured_at ? fmtTime(data.captured_at) : data.derived ? 'derived' : null } : null} />
           </aside>
         )}
@@ -147,7 +152,7 @@ export default function CloudTwin() {
           <span><span className="num text-fg2">{onPathEdges}</span> attack relationships</span>
           {data.diff && <span>vs attack <span className="num text-fg2">{data.diff.counts.edges_before} → {data.diff.counts.edges_after}</span> edges</span>}
           {services.map((s) => <StatusDot key={s.id} tone={{ operational: 'ok', unavailable: 'bad', degraded: 'warn', stopped: 'off' }[s.status] || 'warn'}>{s.label} {s.status}</StatusDot>)}
-          <span className="ml-auto">{data.preview ? 'preview (not executed)' : STAGE_KIND[shown]} · {data.counts.nodes} nodes · {data.counts.edges} edges{data.run_id ? <> · run <span className="mono">{data.run_id}</span></> : ''}{data.environment_revision ? <> · <span className="mono">{data.environment_revision}</span></> : ''}{data.captured_at ? ` · ${fmtTime(data.captured_at)}` : ''}</span>
+          <span className="ml-auto">{data.preview ? 'preview (not executed)' : STAGE_KIND[shown]} · {data.counts.nodes} nodes · {data.counts.edges} edges{data.run_id ? <> · run <span className="mono">{data.run_id}</span></> : ''}{data.environment_revision ? <> · <span className="mono">{data.environment_revision}</span></> : ''}{data.snapshot_id ? ` · snapshot #${data.snapshot_id}` : ''}{data.captured_at ? ` · ${fmtTime(data.captured_at)}` : ''}</span>
         </div>
       )}
       <div className="mt-3"><GraphLegend diff={!!data?.overlay} /></div>

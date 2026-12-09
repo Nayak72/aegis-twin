@@ -2,6 +2,7 @@ import { RotateCcw } from 'lucide-react'
 import { useState } from 'react'
 import { api } from '../../api/client'
 import { useApp } from '../../context/AppContext'
+import { resetFeedback } from '../../lib/outcomes'
 import { ChangeList, ConfirmDialog, Notice } from '../ui'
 
 // Reset (restore allowlisted baseline + archive active run) — distinct from Rollback.
@@ -17,7 +18,8 @@ export function useResetLab() {
     setBusy(true)
     try {
       const r = await api.reset({ operation_token: preview.operation_token, approved_by: name, acknowledge: true, reactivate_keys: true })
-      notify(`Lab reset ${r.status.toLowerCase()}${r.archived_run ? ` · run ${r.archived_run.archived_run} archived` : ''}`, r.baseline_verified ? 'success' : 'warn')
+      const f = resetFeedback(r)
+      notify(f.message, f.kind)
       setPreview(null)
       bump()
     } catch (e) { notify(e.message, 'error') } finally { setBusy(false) }
@@ -30,6 +32,8 @@ export function useResetLab() {
           Restores baseline policies, removes scenario and containment policies, re-enables designated keys, verifies the baseline and archives the active run. {preview.never_runs}
         </Notice>
         {preview.active_run && <p>Run <span className="mono">{preview.active_run.run_id}</span> ({preview.active_run.scenario_id}) will be archived; its approvals and simulations become invalid.</p>}
+        {preview.known_sessions?.length > 0 && <Notice tone="warn" title="Known controlled sessions.">
+          {preview.known_sessions.map((k) => `${k.role} session issued to ${k.issued_to} (expires ${k.expires_at || 'unknown'})`).join('; ')}. Deleting local references does not revoke AWS credentials; containment is retained/applied and verified.</Notice>}
         {preview.already_baseline ? <p className="text-ok">Configuration already matches the baseline.</p> : <ChangeList changes={preview.operations} />}
         <p className="text-xs text-muted">{preview.preserves}</p>
         {preview.terraform_hint && <p className="text-xs text-muted">{preview.terraform_hint}</p>}

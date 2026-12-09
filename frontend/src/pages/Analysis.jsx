@@ -5,9 +5,8 @@ import { api } from '../api/client'
 import CloudGraph from '../components/graph/CloudGraph'
 import { TYPE_LABEL, displayName } from '../components/graph/graphStyles'
 import { scenarioNumber, shortTitle } from '../components/scenarios/meta'
-import { NeedsRun, useScenario } from '../components/scenarios/workspace'
+import { WorkspaceGate, useScenario, useScopedAction } from '../components/scenarios/workspace'
 import { Button, EmptyState, ErrorState, Mono, MetricStrip, SectionTitle, Skeleton, StatusDot, Tag, cx, fmtTime } from '../components/ui'
-import { useApp } from '../context/AppContext'
 import { useScenarioGraph } from '../hooks/useScenarioGraph'
 import { pathElementIds } from './CloudTwin'
 
@@ -33,22 +32,22 @@ function Reasoning({ path, graph }) {
 }
 
 export default function Analysis() {
-  const { scenario, scenarioId, workspace, runId } = useScenario()
-  const { notify, bump } = useApp()
+  const { scenario, scenarioId, workspace, runId, mutationsAllowed } = useScenario()
+  const action = useScopedAction()
   const nav = useNavigate()
-  const [busy, setBusy] = useState(false)
   const [pathIdx, setPathIdx] = useState(0)
   useEffect(() => setPathIdx(0), [scenarioId, runId])
   const g = useScenarioGraph(scenarioId, runId, 'attack', { enabled: !!workspace?.run })
-  const a = workspace?.analysis?.attack
+  // Paths and metrics from the displayed attack snapshot (same source as the graph).
+  const a = g.data?.analysis || null
   const paths = a?.paths || []
   const path = paths[pathIdx]
   const highlight = useMemo(() => (path ? pathElementIds(path) : null), [path])
   const graph = g.data?.available ? g.data.graph : null
-  const canAnalyze = workspace?.run && ANALYZABLE.has(workspace.status)
+  const canAnalyze = mutationsAllowed && ANALYZABLE.has(workspace?.status)
   const run = async () => {
-    setBusy(true)
-    try { await api.analyze(scenarioId, runId); notify('Attack-path analysis complete', 'success'); bump(); g.reload(true) } catch (e) { notify(e.message, 'error') } finally { setBusy(false) }
+    const r = await action.run('analyze', () => api.analyze(scenarioId, runId), () => ({ kind: 'success', message: 'Attack-path analysis complete' }))
+    if (r) g.reload(true)
   }
   const oracle = workspace?.analysis?.oracle
   const exposure = useMemo(() => {
@@ -69,12 +68,12 @@ export default function Analysis() {
           <p className="text-fg2 mt-1">How the affected identity and its sessions can reach sensitive resources.</p>
         </div>
         <div className="flex gap-2">
-          <Button icon={Crosshair} loading={busy} disabled={!canAnalyze} onClick={run} variant={a ? 'secondary' : 'primary'}>{a ? 'Re-analyze' : 'Run analysis'}</Button>
+          <Button icon={Crosshair} loading={action.busy === 'analyze'} disabled={!canAnalyze} title={mutationsAllowed ? undefined : 'Historical run: read-only'} onClick={run} variant={a ? 'secondary' : 'primary'}>{a ? 'Re-analyze' : 'Run analysis'}</Button>
           <Button variant={a ? 'primary' : 'secondary'} icon={ArrowRight} disabled={!a} onClick={() => nav('/simulator')}>Compare containment strategies</Button>
         </div>
       </div>
-      <NeedsRun workspace={workspace} scenario={scenario} what="the analysis">
-        {!a ? (
+      <WorkspaceGate what="the analysis">
+        {!a && workspace?.analysis ? <Skeleton className="h-40" /> : !a ? (
           <EmptyState title="Analysis has not been run">{workspace?.incident ? 'Compute attack paths from the affected identity and any known role sessions.' : 'Waiting for detection evidence for this run.'}</EmptyState>
         ) : (
           <>
@@ -140,11 +139,11 @@ export default function Analysis() {
                       <td className="pr-4">{r.agree === false ? <StatusDot tone="bad">Disagrees</StatusDot> : r.agree ? <StatusDot tone="ok">Agrees</StatusDot> : '—'}</td></tr>))}</tbody>
                 </table></div>
               )}
-              <p className="t-meta mt-2">Analyzed {fmtTime(workspace.analysis.analyzed_at)} · revision <span className="mono">{workspace.analysis.environment_revision}</span></p>
+              <p className="t-meta mt-2">Analyzed {fmtTime(workspace.analysis?.analyzed_at)} · attack snapshot #{g.data?.snapshot_id} · revision <span className="mono">{g.data?.environment_revision}</span></p>
             </section>
           </>
         )}
-      </NeedsRun>
+      </WorkspaceGate>
       <ErrorState error={g.error} title="Graph request failed" />
     </div>
   )

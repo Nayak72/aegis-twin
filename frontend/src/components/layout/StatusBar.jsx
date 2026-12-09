@@ -15,10 +15,11 @@ export default function StatusBar() {
     <div className="h-9 shrink-0 border-b border-line-subtle bg-bg flex items-center gap-4 px-3 md:px-5 text-xs text-muted overflow-x-auto whitespace-nowrap" aria-label="Workspace status">
       <span className="mono">{sc.id}</span>
       <LifecycleStatus status={workspace?.status || sc.status} />
-      {run ? <span>run <span className="mono text-fg2">{run.run_id}</span> · {run.active ? 'active' : 'historical'}</span> : <span>not run</span>}
+      {run ? <span>run <span className="mono text-fg2">{run.run_id}</span> · {run.active ? 'active' : <span className="text-info">historical · read-only</span>}</span> : <span>never executed</span>}
       {rev && <span>revision <span className="mono text-fg2">{rev}</span></span>}
       {updated && <span>updated <span className="num text-fg2">{fmtClock(updated)}</span></span>}
-      <span>source <span className="text-fg2">{status?.mode === 'fixture' ? 'fixture replay' : 'AWS'}</span></span>
+      {workspace?.data_sources?.length > 0 && <span>evidence <span className="text-fg2">{workspace.data_sources.join(' · ')}</span></span>}
+      <span>lab <span className="text-fg2">{status?.mode === 'fixture' ? 'fixture' : status?.dry_run ? 'AWS dry run' : 'AWS live'}</span></span>
       {otherActive && <span className="text-warn">Lab is running {scenarioNumber(otherActive)} · {shortTitle(otherActive)}</span>}
     </div>
   )

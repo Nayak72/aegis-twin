@@ -31,4 +31,10 @@ def feedback(incident_id: int, req: FeedbackRequest):
 
 @router.post("/{incident_id}/close")
 def close(incident_id: int):
-    return inc.close(get_runtime(), incident_id)
+    from ..errors import conflict
+    from ..services import scenario_workspace as ws
+
+    rt = get_runtime()
+    if ws.legacy_scope(rt, incident_id):
+        raise conflict("use_scenario_workspace", "scenario-owned detections are closed by resetting or re-running the scenario")
+    return inc.close(rt, incident_id)

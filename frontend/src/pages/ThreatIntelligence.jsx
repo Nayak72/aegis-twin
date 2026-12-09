@@ -3,7 +3,7 @@ import { useMemo, useState } from 'react'
 import { api } from '../api/client'
 import EvidenceTimeline from '../components/intelligence/EvidenceTimeline'
 import { scenarioNumber, scenarioServices, shortTitle } from '../components/scenarios/meta'
-import { NeedsRun, useScenario } from '../components/scenarios/workspace'
+import { WorkspaceGate, useScenario } from '../components/scenarios/workspace'
 import { DataSource, EmptyState, ErrorState, LifecycleStatus, Mono, SkeletonRows, StatusDot, Tabs, Tag, cx, fmtTime } from '../components/ui'
 import { useApi } from '../hooks/usePolling'
 
@@ -41,7 +41,7 @@ export default function ThreatIntelligence() {
         <LifecycleStatus status={workspace?.status} />
       </div>
       <ErrorState error={ev.error} title="Evidence request failed" stale={!!ev.data} />
-      <NeedsRun workspace={workspace} scenario={scenario} what="detection evidence">
+      <WorkspaceGate what="detection evidence">
         {ev.loading && !ev.data ? <SkeletonRows rows={5} /> : !inc ? (
           <EmptyState title="No threat evidence has been received">
             Nothing is attributed to run <span className="mono">{runId}</span> yet. {status?.mode === 'aws' ? 'Live events arrive through CloudTrail → EventBridge → SQS, usually within minutes.' : 'Fixture runs replay their recorded events immediately.'}
@@ -67,7 +67,10 @@ export default function ThreatIntelligence() {
                 <li>Identity <span className="mono">{inc.affected_identity}</span>; observed actors {draft.observed_actors?.map((a) => <span key={a} className="mono">{a} </span>)}</li>
                 <li>Services involved: {scenarioServices(scenario, environment).join(', ')}; related resources {draft.target_resources?.length ? draft.target_resources.map((r) => <span key={r} className="mono">{r} </span>) : '—'}</li>
                 {draft.observed_critical_access?.length > 0 && <li>Critical assets accessed in evidence: {draft.observed_critical_access.map((r) => <span key={r} className="mono text-bad">{r} </span>)}</li>}
-                <li>Evidence is {status?.mode === 'fixture' ? 'replayed from recorded CloudTrail-format fixtures' : 'observed from CloudTrail'}; reachability beyond it is modelled on the Analysis page, not proven.</li>
+                <li>Evidence sources (from event metadata): {[...new Set(ev.data.events.map((e) => e.data_source))].map((src) => <span key={src} className="mr-2 inline-flex"><DataSource source={src} /></span>)}
+                  — reachability beyond the evidence is modelled on the Analysis page, not proven.</li>
+                {inc.aggregated_incidents > 1 && <li>The threat context aggregates {inc.aggregated_incidents} detections of this identity in the run (follow-up evidence included).</li>}
+                {ev.data.late_evidence?.length > 0 && <li>{ev.data.late_evidence.length} late evidence batch(es) arrived after archival; recorded as supplements.</li>}
                 {ev.data.related_incidents.length > 0 && <li>{ev.data.related_incidents.length} follow-up detection(s) are attached to this run as evidence only.</li>}
               </ul>
               {draft.note && <p className="t-meta mt-2">{draft.note}</p>}
@@ -128,7 +131,7 @@ export default function ThreatIntelligence() {
             </div>
           </>
         )}
-      </NeedsRun>
+      </WorkspaceGate>
 
       <div className="grid lg:grid-cols-2 gap-8 mt-8">
         <section aria-labelledby="mon-title">
@@ -150,7 +153,15 @@ export default function ThreatIntelligence() {
             <ChevronRight size={14} className={showUnclassified ? 'rotate-90' : ''} aria-hidden /><span id="unc-title">Unclassified activity</span>
             <span className="t-meta num">{ev.data?.unclassified_events?.length ?? 0}</span>
           </button>
-          <p className="t-meta mb-2">Events outside any scenario run and not part of a detection. Kept for audit; they never create a workspace.</p>
+          <p className="t-meta mb-2">Events not reliably attributable to a scenario run (ambiguous or outside any run). Kept for audit; they never create a workspace.</p>
+          {ev.data?.unattributed_detections?.length > 0 && (
+            <div className="mb-3 text-xs">
+              <div className="t-label mb-1">Detections without a scenario run</div>
+              <ul className="divide-y divide-line-subtle border-y border-line-subtle">{ev.data.unattributed_detections.map((d) => (
+                <li key={d.id} className="py-1.5 flex flex-wrap gap-x-3"><StatusDot tone={SEV_TONE[d.severity] || 'neutral'}>{d.severity}</StatusDot><span className="text-fg2">{d.title}</span>
+                  <span className="mono text-muted">{d.affected_identity}</span><span className="t-meta">{d.event_count} events · {d.data_sources?.join(', ')}</span></li>))}</ul>
+            </div>
+          )}
           {showUnclassified && <EvidenceTimeline events={ev.data?.unclassified_events || []} empty="No unclassified events." pageSize={25} />}
         </section>
       </div>

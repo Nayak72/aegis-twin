@@ -30,3 +30,11 @@ export function layeredPositions(nodes) {
   }
   return pos
 }
+
+// One canonical position map for every compared canvas: computed from the union of all compared snapshots, so a shared
+// node sits in the same place in Before, Predicted and Actual even when membership differs between them.
+export function canonicalPositions(graphs) {
+  const seen = new Map()
+  for (const g of graphs) for (const n of g?.nodes || []) if (!seen.has(n.data.id)) seen.set(n.data.id, n)
+  return layeredPositions([...seen.values()])
+}

@@ -1,4 +1,4 @@
-import { MousePointerClick, X } from 'lucide-react'
+import { Crosshair, MousePointerClick, X } from 'lucide-react'
 import { EmptyState, IconButton, JsonBlock, Mono, StatusDot, Tag, cx } from '../ui'
 import { EDGE_LABEL, TYPE_LABEL, displayName } from './graphStyles'
 
@@ -15,7 +15,7 @@ function Row({ label, children }) {
 
 const nodeName = (graph, id) => displayName(graph?.nodes.find((n) => n.data.id === id)?.data.label || id)
 
-export default function GraphInspector({ graph, selection, snapshotLabel, snapshotMeta, paths = [], onClose, onSelect, className }) {
+export default function GraphInspector({ graph, selection, snapshotLabel, snapshotMeta, paths = [], onClose, onSelect, className, diff, onFocus }) {
   const d = findElement(graph, selection)
   if (!d) {
     return (
@@ -36,7 +36,10 @@ export default function GraphInspector({ graph, selection, snapshotLabel, snapsh
           <div className="t-meta mb-0.5">{isEdge ? 'Relationship' : TYPE_LABEL[d.type] || d.type}</div>
           <div className="text-[14px] font-semibold truncate">{isEdge ? EDGE_LABEL[d.type] || d.type : displayName(d.label)}</div>
         </div>
-        {onClose && <IconButton icon={X} label="Close inspector" onClick={onClose} />}
+        <div className="flex">
+          {onFocus && !isEdge && <IconButton icon={Crosshair} label="Focus resource" onClick={() => onFocus(d.id)} />}
+          {onClose && <IconButton icon={X} label="Close inspector" onClick={onClose} />}
+        </div>
       </div>
       <dl>
         {isEdge ? <>
@@ -46,7 +49,11 @@ export default function GraphInspector({ graph, selection, snapshotLabel, snapsh
           <Row label="Authorization">{d.tombstone ? <StatusDot tone="ok">Blocked in this snapshot</StatusDot> : d.status === 'unknown' ? <StatusDot tone="warn">Unknown</StatusDot> : <StatusDot tone="neutral">Allowed</StatusDot>}</Row>
           {d.actions?.length > 0 && <Row label="Actions"><div className="flex flex-wrap gap-1">{d.actions.map((a) => <Tag key={a} mono>{a}</Tag>)}</div></Row>}
           <Row label="Attack path">{d.on_path ? <StatusDot tone="bad">Participates</StatusDot> : d.attack_edge ? 'Traversable, not on a computed path' : 'Not attacker-traversable (dependency)'}</Row>
-          {d.diff && d.diff !== 'unchanged' && <Row label="Change">{d.diff === 'removed' ? 'Present before; no longer authorized in this configuration.' : d.diff === 'added' ? 'New relationship in this configuration.' : 'Status or actions changed.'}</Row>}
+          {(d.change_type || (d.diff && d.diff !== 'unchanged')) && <Row label="Change">
+            {d.change_type ? <><span className="mono text-fg">{d.change_type}</span>{d.change_reason && <div className="text-muted">{d.change_reason}</div>}</> : d.diff}
+            {d.supporting_operation && <div className="t-meta mt-0.5">by <span className="mono">{d.supporting_operation.op} {d.supporting_operation.target}{d.supporting_operation.policy_name ? ` · ${d.supporting_operation.policy_name}` : ''}</span></div>}
+            {d.tombstone && <div className="t-meta">Shown as a tombstone; not attacker-traversable.</div>}
+          </Row>}
           {d.via_role && <Row label="Via role"><Mono>{d.via_role}</Mono></Row>}
           {d.statements?.length > 0 && <Row label="Policy">{d.statements.map((s) => <div key={s}><Mono copy>{s}</Mono></div>)}</Row>}
           {d.resources?.length > 0 && <Row label="Resources">{d.resources.map((r) => <div key={r}><Mono copy>{r}</Mono></div>)}</Row>}
@@ -62,6 +69,7 @@ export default function GraphInspector({ graph, selection, snapshotLabel, snapsh
           {d.issued_to && <Row label="Session">issued to {d.issued_to}<div className="t-meta mono">{d.issued_at}</div></Row>}
           {d.access_keys?.length > 0 && <Row label="Access keys">{d.access_keys.map((k) => <div key={k.id} className="flex gap-2"><Mono>{k.id}</Mono><span className={k.status === 'Active' ? 'text-fg2' : 'text-muted'}>{k.status}</span></div>)}</Row>}
           {d.policies?.length > 0 && <Row label="Policies"><div className="flex flex-wrap gap-1">{d.policies.map((p) => <Tag key={p} mono>{p}</Tag>)}</div></Row>}
+          {(() => { const nc = diff?.node_changes?.find((x) => x.id === d.id); return nc?.exposure ? <Row label="Exposure change">{nc.exposure.replaceAll('_', ' ')}</Row> : null })()}
           {d.diff && d.diff !== 'unchanged' && <Row label="Change">{d.diff}</Row>}
           {related.length > 0 && <Row label="Relationships">
             <ul className="space-y-0.5">{related.map((e) => (

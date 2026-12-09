@@ -3,6 +3,9 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
+  },
   "scripts": {
     "dev": "vite",
     "build": "vite build",
@@ -10,6 +13,8 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@fontsource-variable/inter": "5.3.1",
+    "@fontsource/geist-mono": "5.3.1",
     "cytoscape": "3.35.0",
     "lucide-react": "1.84.0",
     "react": "19.3.1",
@@ -19,12 +24,12 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "4.3.5",
-    "@testing-library/jest-dom": "^8.0.0",
-    "@testing-library/react": "^16.3.3",
+    "@testing-library/jest-dom": "8.0.0",
+    "@testing-library/react": "16.3.3",
     "@vitejs/plugin-react": "6.3.0",
-    "jsdom": "^31.0.1",
+    "jsdom": "31.0.1",
     "tailwindcss": "4.3.5",
     "vite": "8.4.0",
-    "vitest": "^5.1.2"
+    "vitest": "5.1.2"
   }
 }

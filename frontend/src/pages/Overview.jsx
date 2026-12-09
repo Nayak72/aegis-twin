@@ -28,13 +28,17 @@ function ScenarioRow({ s, environment, selected, onOpen }) {
         {sum?.critical_before ? <span className="num">{sum.critical_before.length} critical exposed{sum.critical_after ? <> → <span className={sum.critical_after.length ? 'text-bad' : 'text-ok'}>{sum.critical_after.length}</span> verified</> : ''}</span>
           : <span className="text-muted">Targets {s.critical_targets.length}</span>}
       </div>
-      <div className="hidden md:flex items-center gap-2"><LifecycleStatus status={s.status === 'READY' && s.last_run ? s.last_run.status : s.status} />
-        {s.active && <span className="text-[10px] font-medium text-accent border border-accent-border rounded-sm px-1">LAB</span>}</div>
+      <div className="hidden md:block">
+        <div className="flex items-center gap-2"><LifecycleStatus status={s.active ? s.status : s.last_completed_status || 'READY'} />
+          {s.active && <span className="text-[10px] font-medium text-accent border border-accent-border rounded-sm px-1">LAB</span>}</div>
+        <div className="t-meta">{s.workspace_state === 'active' ? 'active run' : s.workspace_state === 'historical' ? 'archived · read-only' : 'never executed'}</div>
+      </div>
       <div className="flex items-center gap-1.5 justify-self-end">
-        <span className="hidden sm:inline opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity"><RunScenarioButton scenario={s} variant="ghost" /></span>
+        <RunScenarioButton scenario={s} variant="ghost" />
         <button type="button" onClick={onOpen} aria-label={`Open ${shortTitle(s)} workspace`} className="w-7 h-7 inline-flex items-center justify-center rounded-md text-muted hover:text-fg hover:bg-hover"><ArrowRight size={15} /></button>
       </div>
-      <div className="col-start-2 col-span-2 md:hidden"><LifecycleStatus status={s.status} /></div>
+      <div className="col-start-2 col-span-2 md:hidden flex items-center gap-2"><LifecycleStatus status={s.active ? s.status : s.last_completed_status || 'READY'} />
+        <span className="t-meta">{s.workspace_state === 'historical' ? 'archived' : s.workspace_state === 'active' ? 'active' : ''}</span></div>
     </li>
   )
 }

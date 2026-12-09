@@ -69,7 +69,7 @@ def test_unacknowledged_approval_rejected(client):
 def test_execution_before_approval_impossible(client):
     iid = client.post("/api/scenarios/excessive_s3_access/run").json()["incidents_created"][0]
     r = client.post(f"/api/incidents/{iid}/remediate", json={"action_id": 1, "approval_token": "x"})
-    assert r.status_code == 404
+    assert r.status_code in (404, 409)  # scenario-owned: rejected by the workspace (no approval) before any lookup
 
 
 def test_expired_approval_rejected(client):

@@ -39,7 +39,8 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 React 19 (JavaScript) · Vite · React Router · Tailwind CSS · Lucide · Cytoscape.js · Recharts · Python 3.11+ · FastAPI · Pydantic · SQLAlchemy (sync) · SQLite · NetworkX · Boto3 · Terraform (AWS + archive providers) · Pytest + Botocore Stubber.
 
 ## Prerequisites
-- Python 3.11+ (developed on 3.14), Node.js 20+ and npm
+- Python 3.11+ (developed on 3.14)
+- Node.js `^22.22.2 || ^24.15.0 || >=26.0.0` (the intersection required by Vite 8, Vitest 5 and jsdom 31; declared in `frontend/package.json` `engines`) and npm
 - Terraform ≥ 1.6 and AWS CLI v2 **only** for AWS mode
 
 ## Local installation (fixture mode)
@@ -58,7 +59,8 @@ Fixture lab state lives in `data/runtime/fixture_state.json` (recreated from `da
 
 ## Testing
 ```bash
-cd backend && .venv/Scripts/python -m pytest -q        # 174 tests, no AWS credentials, no network
+cd backend && .venv/Scripts/python -m pytest -q        # 227 tests, no AWS credentials, no network
+cd frontend && npm ci && npm test && npm run build     # 27 Vitest/RTL tests + production build (fonts are bundled: works offline)
 python scripts/run_evaluation.py                       # 46 labelled cases (incl. 34 randomized) + R06 sweep
 python scripts/generate_fixtures.py                    # regenerate fixture baseline/scenarios/events (deterministic)
 ```
@@ -100,3 +102,22 @@ Lab-only, same-account, dummy data, restricted IAM model, heuristic severity, ma
 | 7 AWS adapters | ✅ implemented · tested with Botocore Stubber only |
 | 8 Evaluation & documentation | ✅ fixture evaluation generated |
 | 9 Live AWS integration | ✅ lab provisioned (ap-southeast-2); Scenario 3 run live end to end (detect → remediate → verify → rollback → reset) · other scenarios not yet run live |
+
+
+## Scenario workspaces: lifecycle guarantees (fixture-verified)
+
+- Exactly four permanent scenarios. Reads resolve explicit run → active run → latest archived run, so an archived
+  scenario stays readable (historical, read-only); mutations require the active run.
+- Legacy `/api/incidents/{id}/…` workflow routes delegate to the scenario workspace for scenario-owned incidents (same
+  ownership, revision and binding checks) and reject scenario-less incidents unless `AEGIS_LEGACY_INCIDENT_WORKFLOW=true`.
+- Every simulation stores its environment, evidence, threat-context and dependency revisions plus known-session context;
+  approval and execution re-validate them. Invalidations are committed even when the request returns a conflict.
+- Evidence is attributed at ingestion (exercise tag, or run window + related identity); late evidence for an archived run
+  is recorded as a supplement and never rewrites its frozen report.
+- Reset and scenario switching keep known, still-valid controlled role sessions contained (revoke-older-sessions deny)
+  and only report a verified baseline when configuration, sessions and legitimate services all pass.
+- AWS activation is one approved, digest-bound operation (restore → verify → archive → set up); a dry run changes nothing
+  and does not archive the active run. Interrupted operations are reconciled at startup as FAILED + recovery required.
+- **Live AWS behaviour remains unverified** until the authorised, human-supervised tests are performed.
+
+Local preview without touching AWS: use the `backend-fixture` launch configuration (fixture mode, separate SQLite file).

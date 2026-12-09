@@ -1,11 +1,17 @@
 import { Link2, Unlink } from 'lucide-react'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
+import { canonicalPositions } from './graphLayout'
 import { SegmentedControl, Tag, cx } from '../ui'
 import CloudGraph, { DEFAULT_VIEW } from './CloudGraph'
 
 // Two or three canvases built from separate snapshot payloads, with optional synchronised viewport, selection and filters.
 // Below the md breakpoint a segmented control shows one canvas at a time instead of tiny side-by-side graphs.
-export default function GraphComparison({ panels, diff, onSelect, selection, height = 440, highlight, actions }) {
+export default function GraphComparison({ panels, diff, onSelect, selection, height = 440, highlight, actions, layoutGraphs, layoutKey }) {
+  // One canonical layout for every canvas (union of all compared snapshots), stable across strategy switches.
+  const lk = layoutKey ?? panels.map((p) => p.side).join('|')
+  const positions = useMemo(() => canonicalPositions(layoutGraphs || panels.map((p) => p.graph)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [lk, (layoutGraphs || []).length, panels.map((p) => (p.graph ? 1 : 0)).join('')])
   const [viewport, setViewport] = useState(null)
   const [sync, setSync] = useState(true)
   const [viewState, setViewState] = useState(DEFAULT_VIEW)
@@ -32,7 +38,7 @@ export default function GraphComparison({ panels, diff, onSelect, selection, hei
           <div key={side} className={cx('min-w-0', mobileSide !== side && 'hidden md:block')}>
             <div className="flex items-center gap-2 mb-1.5 text-xs"><span className="font-medium text-fg">{label}</span>{kind && <span className="t-meta">{kind}</span>}</div>
             {graph ? (
-              <CloudGraph graph={graph} height={height} label={`${label} graph`} highlight={highlight}
+              <CloudGraph graph={graph} height={height} label={`${label} graph`} highlight={highlight} positions={positions} layoutKey={lk}
                 viewport={sync ? viewport : undefined} onViewport={sync ? setViewport : undefined}
                 viewState={sync ? viewState : undefined} onViewStateChange={sync ? setViewState : undefined}
                 selectedId={selection?.id} onSelect={(s) => onSelect?.(s ? { ...s, side } : null)} />

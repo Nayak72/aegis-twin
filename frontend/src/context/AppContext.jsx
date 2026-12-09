@@ -65,6 +65,12 @@ export function AppProvider({ children }) {
   const workspace = ws.data && ws.data.scenario?.id === scenarioId ? ws.data : null
   const runId = workspace?.run?.run_id || null
   const simulationId = workspace?.simulation?.simulation_id || null
+  const historical = !!workspace?.historical
+  const mutationsAllowed = !!workspace?.execution_eligibility?.mutations_allowed
+  const validity = workspace?.simulation?.validity || null
+  // Identity of the workspace scope: async mutation results are applied only if it is unchanged when they resolve.
+  const scopeRef = useRef(null)
+  scopeRef.current = `${scenarioId}|${runId}|${simulationId}`
   const scope = strategyScope(scenarioId, runId, simulationId)
   const selectedStrategyId = scope ? strategies[scope] || null : null
   const setSelectedStrategyId = useCallback((id) => {
@@ -95,8 +101,9 @@ export function AppProvider({ children }) {
     status, statusError, refreshStatus, notify, toasts, tick, bump,
     scenarios, registryError: registry.error, activeRun, scenarioId, selectScenario, environment: env.data, environmentError: env.error,
     workspace, workspaceError: ws.error, workspaceLoading: ws.loading && !workspace, reloadWorkspace: ws.reload,
-    runId, simulationId, selectedStrategyId, setSelectedStrategyId,
-  }), [status, statusError, refreshStatus, notify, toasts, tick, bump, scenarios, registry.error, activeRun, scenarioId, env.data, env.error,
+    runId, simulationId, selectedStrategyId, setSelectedStrategyId, historical, mutationsAllowed, validity, scopeRef,
+    workspaceStale: ws.stale,
+  }), [historical, mutationsAllowed, validity, ws.stale, status, statusError, refreshStatus, notify, toasts, tick, bump, scenarios, registry.error, activeRun, scenarioId, env.data, env.error,
     selectScenario, workspace, ws.error, ws.loading, ws.reload, runId, simulationId, selectedStrategyId, setSelectedStrategyId])
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>
 }
