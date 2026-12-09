@@ -1,0 +1,59 @@
+/* Obsidian design tokens. Every colour, radius and motion value in the UI comes from here. */
+:root {
+  color-scheme: dark;
+  --background: #0c0d0f;
+  --surface-sidebar: #121316;
+  --surface-primary: #15161a;
+  --surface-secondary: #191a1f;
+  --surface-raised: #202127;
+  --surface-hover: #23242a;
+  --surface-selected: #272831;
+
+  --border-subtle: #1f2025;
+  --border-default: #292b32;
+  --border-strong: #3b3d46;
+
+  --text-primary: #f2f2f3;
+  --text-secondary: #b3b5bf;
+  --text-tertiary: #9395a1; /* 6.07:1 on --surface-primary (AA) */
+  --text-disabled: #62646e;
+
+  --accent: #8582e8;
+  --accent-hover: #9a97f1;
+  --accent-strong: #6360cc; /* primary button fill: white text measured >= 4.5:1 (AA) */
+  --accent-muted: rgba(133, 130, 232, 0.12);
+  --accent-border: rgba(133, 130, 232, 0.32);
+
+  --success: #68b99a;
+  --warning: #d6a85f;
+  --danger: #e06c75;
+  --information: #7c9ac9;
+  --success-muted: rgba(104, 185, 154, 0.10);
+  --warning-muted: rgba(214, 168, 95, 0.10);
+  --danger-muted: rgba(224, 108, 117, 0.10);
+  --information-muted: rgba(124, 154, 201, 0.10);
+
+  --graph-background: #101114;
+  --graph-grid: #292b32;
+  --graph-edge: #555965;
+  --graph-attack: #e06c75;
+  --graph-blocked: #68b99a;
+  --graph-unknown: #d6a85f;
+
+  --focus-ring: #a5a2f5;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 10px;
+
+  --duration-fast: 100ms;
+  --duration-normal: 160ms;
+  --duration-smooth: 220ms;
+  --duration-panel: 260ms;
+  --ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+
+  --font-sans: "Inter", "Inter Variable", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Geist Mono", "GeistMono", "JetBrains Mono", "Cascadia Mono", "SF Mono", Consolas, ui-monospace, monospace;
+}

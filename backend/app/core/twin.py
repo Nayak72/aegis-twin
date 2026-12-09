@@ -69,9 +69,13 @@ def build_graph(env: Environment, sessions: list[RoleSession] | None = None, now
     for res in env.resources:
         g.add_node(res.id, label=res.name, type=res.type, arn=res.arn, criticality=res.criticality, critical=res.critical,
                    protected=res.protected, monitoring=res.monitoring, status="active", object_count=len(res.objects))
+    from .dependencies import evaluate_services
+
+    svc_eval = {s["id"]: s for s in evaluate_services(env)}
     for svc in env.services:
+        ev = svc_eval.get(svc.id, {})
         g.add_node(svc.id, label=svc.name, type="APPLICATION_SERVICE", arn=None, criticality=svc.criticality, critical=False,
-                   protected=False, status="running" if env.services_running else "stopped")
+                   protected=False, status=ev.get("operational_status", "unknown"), status_reason=ev.get("reason"))
 
     for ident in env.identities:
         _principal_edges(g, env, ident.id, principal_for(ident, env=env))
@@ -115,7 +119,11 @@ def build_graph(env: Environment, sessions: list[RoleSession] | None = None, now
     return g
 
 
-def to_cytoscape(g: nx.MultiDiGraph, highlight_nodes: set[str] | None = None, highlight_edges: set[tuple] | None = None,
+def edge_id(u: str, key: str, v: str) -> str:
+    return f"{u}|{key}|{v}"
+
+
+def to_cytoscape(g: nx.MultiDiGraph, highlight_nodes: set[str] | None = None, highlight_edges: set[str] | None = None,
                  exposed: set[str] | None = None, compromised: set[str] | None = None) -> dict:
     highlight_nodes = highlight_nodes or set()
     highlight_edges = highlight_edges or set()
@@ -129,8 +137,9 @@ def to_cytoscape(g: nx.MultiDiGraph, highlight_nodes: set[str] | None = None, hi
     edges = []
     for u, v, k, data in sorted(g.edges(keys=True, data=True), key=lambda e: (e[0], e[1], e[2])):
         d = dict(data)
-        d.update(id=f"{u}|{k}|{v}", source=u, target=v, attack_edge=d.get("type") in ATTACK_EDGES,
-                 on_path=(u, v) in highlight_edges)
+        eid = edge_id(u, k, v)
+        attack = d.get("type") in ATTACK_EDGES
+        d.update(id=eid, source=u, target=v, attack_edge=attack, on_path=attack and eid in highlight_edges)
         edges.append({"data": d})
     return {"nodes": nodes, "edges": edges}
 

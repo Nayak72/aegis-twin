@@ -19,6 +19,7 @@ class Runtime:
         self.adapter = adapter
         self.lab = adapter.lab
         self._env: Environment | None = None
+        self._env_gen = 0  # bumped whenever the cached environment is replaced
         self.last_discovery_error: str | None = None
         self.lock = threading.RLock()  # serialises mutating workflows
         self.monitor = {
@@ -38,11 +39,29 @@ class Runtime:
         self.learned_networks_loaded = False
         self.monitor_not_before = None  # fresh database: ignore live history from before the first start
 
+    def environment_unlocked(self) -> Environment:
+        """Fresh discovery for background checks (drift) WITHOUT holding the workflow lock.
+
+        Discovery makes dozens of AWS calls; holding the lock for it made approvals, executions and lab resets wait
+        behind the 60-second drift tick (minutes when a connection stalled). The result is cached only if no workflow
+        refreshed the environment in the meantime, so a background read never overwrites newer state.
+        """
+        gen = self._env_gen
+        env = self.adapter.discover()
+        self._apply_observed_scps(env)
+        with self.lock:
+            if self._env_gen == gen:
+                self._env = env
+                self._env_gen += 1
+                self.last_discovery_error = None
+        return env
+
     def environment(self, fresh: bool = False) -> Environment:
         with self.lock:
             if fresh or self._env is None:
                 try:
                     self._env = self.adapter.discover()
+                    self._env_gen += 1
                     self._apply_observed_scps(self._env)
                     self.last_discovery_error = None
                 except Exception as exc:  # noqa: BLE001

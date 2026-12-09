@@ -55,7 +55,7 @@ def drift_records(env, lab) -> list[dict]:
 
 
 def check_drift(rt: Runtime) -> dict:
-    env = rt.environment(fresh=True)
+    env = rt.environment_unlocked()  # never block approvals/remediation/reset behind a background discovery
     records = drift_records(env, rt.lab)
     result = inc.ingest_records(rt, records, "drift") if records else {"stored": 0, "incidents_created": [], "incidents_updated": []}
     rt.monitor["last_drift_check"] = utcnow().isoformat()

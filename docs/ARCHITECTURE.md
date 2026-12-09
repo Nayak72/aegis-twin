@@ -102,3 +102,13 @@ stateDiagram-v2
   EXECUTED --> ROLLED_BACK: approved rollback
   VERIFIED --> ROLLED_BACK
 ```
+
+## Frontend — Obsidian design system
+
+- Tokens: `frontend/src/design-system/tokens.css` (colours, radii, motion, fonts) mapped to Tailwind utilities in `src/index.css` (`bg-panel`, `text-muted`, `border-line`, `text-bad` …). Components never hard-code colours; Cytoscape reads the same CSS variables at runtime (`components/graph/graphStyles.js`).
+- Primitives: `components/ui.jsx` (Button, IconButton, Tooltip, Panel, Tabs, SegmentedControl, StatusDot, LifecycleStatus, MetricStrip, Dialog/ConfirmDialog with focus trap, Skeleton, EmptyState, ErrorState, JsonBlock, CopyButton).
+- Shell: `App.jsx` + `components/layout/` (collapsible Sidebar with lab environment and Reset, Header with breadcrumb and the global ScenarioSelector, workspace StatusBar, Ctrl/⌘ K CommandPalette — navigation and read-only scenario selection only).
+- Graph: `components/graph/` — one Cytoscape instance per mount, incremental batched updates, deterministic layered layout shared by before/after canvases, toolbar (zoom, fit, reset layout, attack-only, dependencies, blocked, fullscreen), exact-ID path focus, snapshot-bound inspector, synchronised comparison, change summary from the backend graph diff.
+- Containment: `components/containment/PolicyDiffViewer.jsx` renders backend `planned_changes` before/after documents as unified or side-by-side diffs.
+- Backend addition for the redesign: `GET /api/scenarios` entries carry `summary` (latest run's severity, critical exposure before/after, disruption, verification) so Overview and Reports show evidence-backed figures only.
+- Local preview without touching AWS: launch config `backend-fixture` forces fixture mode and a separate SQLite file.

@@ -62,3 +62,43 @@ def test_credential_rejection_counts_as_prevention(fixture_env):
     baseline, _, ctx, before, predicted = _setup(fixture_env)
     a = ScriptedProbeAdapter({"invoke": "INVALID_CREDENTIAL", "reporting-service": "ALLOWED", "document-service": "ALLOWED"})
     assert verify(a, baseline, ctx, before, predicted, 0, 0, "aws")["security_objective"] == "PASS"
+
+
+class FlappingProbeAdapter:
+    """Per-key outcome sequences, as seen while an IAM change propagates (endpoints briefly disagree)."""
+
+    def __init__(self, sequences):
+        self.sequences = {k: list(v) for k, v in sequences.items()}
+
+    def probe(self, spec):
+        from app.adapters.fixture import ProbeResult
+
+        seq = self.sequences[spec.get("service") or spec["kind"]]
+        outcome = seq.pop(0) if len(seq) > 1 else seq[0]
+        return ProbeResult(outcome, "scripted", source="test")
+
+
+def test_stale_allowed_during_propagation_does_not_hide_predicted_outage(fixture_env):
+    """Live Scenario 4: the Document Service probe saw DENIED -> ALLOWED (stale endpoint) -> DENIED. The single stale
+    'allowed' used to end the retries and report the service as working, hiding the real, predicted outage."""
+    baseline, _, ctx, before, predicted = _setup(fixture_env)
+    doc_name = next(s.name for s in baseline.services if s.id == "document-service")
+    predicted = {**predicted, "disruption": 0.8, "services_affected": [doc_name]}
+    a = FlappingProbeAdapter({"invoke": ["ALLOWED", "ACCESS_DENIED", "ACCESS_DENIED"],
+                              "reporting-service": ["ALLOWED"],
+                              "document-service": ["ACCESS_DENIED", "ALLOWED", "ACCESS_DENIED", "ACCESS_DENIED"]})
+    r = verify(a, baseline, ctx, before, predicted, 6, 0, "aws")
+    assert r["document_service"] == "FAIL" and r["actual_disruption"] == 0.8
+    assert r["prediction_matched"] == "PASS"
+    assert r["security_objective"] == "PASS"
+
+
+def test_wrong_prediction_is_still_reported_after_retries(fixture_env):
+    """Settling only waits for propagation: if the service really keeps working, that is what gets reported."""
+    baseline, _, ctx, before, predicted = _setup(fixture_env)
+    doc_name = next(s.name for s in baseline.services if s.id == "document-service")
+    predicted = {**predicted, "disruption": 0.8, "services_affected": [doc_name]}
+    a = FlappingProbeAdapter({"invoke": ["ACCESS_DENIED"], "reporting-service": ["ALLOWED"], "document-service": ["ALLOWED"]})
+    r = verify(a, baseline, ctx, before, predicted, 3, 0, "aws")
+    assert r["document_service"] == "PASS" and r["prediction_matched"] == "FAIL"
+    assert r["service_checks"][1]["attempts"] == 4  # waited for the predicted outage, then reported what it saw

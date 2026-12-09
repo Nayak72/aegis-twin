@@ -30,7 +30,7 @@ class FakeSession:
         self.clients = clients
         self.region_name = "us-east-1"
 
-    def client(self, name):
+    def client(self, name, **kwargs):  # accepts botocore config like boto3.Session
         return self.clients[name]
 
 

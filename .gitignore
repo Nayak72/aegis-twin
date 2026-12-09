@@ -40,3 +40,6 @@ data/runtime/
 Thumbs.db
 
 backups/
+
+# SQLite schema-migration backups
+*.db.bak-*

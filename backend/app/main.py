@@ -38,6 +38,11 @@ def create_app(settings: Settings | None = None, adapter=None) -> FastAPI:
         init_engine(settings.database_url)
         rt = Runtime(settings, adapter or build_adapter(settings))
         set_runtime(rt)
+        from .core.scenario_registry import get_registry
+        from .services.scenario_workspace import migrate_legacy
+
+        get_registry(settings.fixture_dir)  # validates the 4 canonical scenarios at startup (fails fast)
+        migrate_legacy(rt)
         try:
             rt.environment(fresh=True)
         except ServiceError:

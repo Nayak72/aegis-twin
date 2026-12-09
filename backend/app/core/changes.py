@@ -18,16 +18,31 @@ class ChangeError(ValueError):
     pass
 
 
+REVISION_EXCLUDE_IDENTITY = {"last_used"}  # discovery/usage timestamps are not authorization state
+
+
+def revision_payload(env: Environment) -> dict:
+    """Every authorization-relevant fact of the environment (and nothing time-of-discovery dependent).
+
+    Identity, trust and resource policies, credentials/keys, permissions boundaries, SCPs/guardrails, tags (ABAC) and
+    exposure, Lambda execution roles and data exposure, service dependencies/criticality and the clients-running flag.
+    """
+    identities = [i.model_dump(mode="json", exclude=REVISION_EXCLUDE_IDENTITY) for i in sorted(env.identities, key=lambda i: i.id)]
+    for ident in identities:
+        ident["policies"] = sorted(ident["policies"], key=lambda p: (p.get("kind") or "", p["name"]))
+        ident["access_keys"] = sorted(({k: v for k, v in key.items() if k not in ("last_used", "created")}
+                                       for key in ident.get("access_keys") or []), key=lambda k: k.get("access_key_id") or "")
+    resources = [r.model_dump(mode="json") for r in sorted(env.resources, key=lambda r: r.id)]
+    services = [s.model_dump(mode="json") for s in sorted(env.services, key=lambda s: s.id)]
+    return {"account_id": env.account_id, "identities": identities, "resources": resources, "services": services,
+            "services_running": env.services_running,
+            "scps": sorted((p.model_dump(mode="json") for p in env.scps), key=lambda p: p["name"])}
+
+
 def environment_revision(env: Environment) -> str:
-    """Content hash of the security-relevant configuration (ignores timestamps)."""
-    payload = {
-        "identities": [i.model_dump(mode="json", exclude={"tags", "last_used"}) for i in sorted(env.identities, key=lambda i: i.id)],
-        "resources": [r.model_dump(mode="json", include={"id", "arn", "resource_policy", "execution_role"}) for r in sorted(env.resources, key=lambda r: r.id)],
-        "services_running": env.services_running,
-    }
-    for ident in payload["identities"]:
-        ident["policies"] = sorted(ident["policies"], key=lambda p: p["name"])
-    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
+    """Content hash of all authorization-relevant configuration (ignores discovery timestamps)."""
+    payload = revision_payload(env)
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
 def apply_ops(env: Environment, ops: list[ChangeOp]) -> Environment:

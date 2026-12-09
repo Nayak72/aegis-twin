@@ -27,6 +27,15 @@
         "dev"
       ],
       "port": 5173
+    },
+    {
+      "name": "backend-fixture",
+      "runtimeExecutable": "backend/.venv/Scripts/python.exe",
+      "runtimeArgs": [
+        "-c",
+        "import os;os.environ.update(AEGIS_MODE='fixture',DATABASE_URL='sqlite:///./aegistwin_fixture_preview.db');import uvicorn;uvicorn.run('app.main:app',app_dir='backend',host='127.0.0.1',port=8000)"
+      ],
+      "port": 8000
     }
   ]
 }

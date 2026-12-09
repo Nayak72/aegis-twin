@@ -111,6 +111,25 @@ def record_operation(db, kind: str, reference: str, details: dict, status: str =
     return row
 
 
+VERIFICATION_WINDOW_GRACE = timedelta(seconds=30)  # clock skew between this host and AWS event timestamps
+
+
+def _close_operation_window(op_id: int) -> None:
+    """End a verification window when its probes have finished.
+
+    Events are matched to operations by their own CloudTrail event time, so delivery delay does not matter: probes
+    happen only while verification runs. Leaving the window open (it used to be 30 minutes) made the next controlled
+    scenario's activity by the same lab identities look like AegisTwin's own probes, and it was never detected.
+    """
+    with session_scope() as db:
+        row = db.get(OperationRow, op_id)
+        if row is None:
+            return
+        details = json.loads(row.details_json)
+        details["window_end"] = (utcnow() + VERIFICATION_WINDOW_GRACE).isoformat()
+        row.details_json = json.dumps(details, default=str)
+
+
 def exercise_boundaries(db) -> list[tuple]:
     """(time, id) of every recorded exercise start: controlled scenario runs and lab resets."""
     out = []
@@ -521,7 +540,8 @@ def simulate(rt: Runtime, incident_id: int) -> dict:
         if row.status not in ("ANALYZED", "SIMULATED", "APPROVED", "PARTIALLY_CONTAINED", "FAILED", "ROLLED_BACK"):
             raise conflict("not_analyzed", f"incident must be analyzed before simulation (status {row.status})")
         env = rt.environment(fresh=True)
-        ctx = _context(row)
+        ctx = _context(row)  # one fixed evaluation timestamp for every strategy of this simulation
+        evaluation_timestamp = ctx.now
         ctx.observed_usage = observed_usage(db, rt)
         result = run_simulation(env, ctx, rt.lab)
         ids = []
@@ -538,8 +558,9 @@ def simulate(rt: Runtime, incident_id: int) -> dict:
         analysis = json.loads(row.analysis_json or "{}")
         analysis["simulation"] = {"row_ids": ids, "environment_revision": result["environment_revision"],
                                   "recommendation": result["recommendation"], "created_at": created.isoformat(),
-                                  "services_before": result["services_before"]}
-        ctx = _context(row)
+                                  "services_before": result["services_before"],
+                                  "evaluation_timestamp": evaluation_timestamp.isoformat()}
+        ctx = _context(row, now=evaluation_timestamp)
         before, g = analyze_environment(env, ctx)  # same environment the strategies were computed on
         nodes, edges = path_elements(before)
         analysis["attack"] = before
@@ -563,6 +584,7 @@ def get_strategies(incident_id: int) -> dict:
         rows = [db.get(SimulationRow, i) for i in sim["row_ids"]]
         return {"incident_id": incident_id, "status": row.status, "environment_revision": sim["environment_revision"],
                 "recommendation": sim["recommendation"], "created_at": sim["created_at"], "services_before": sim.get("services_before"),
+                "evaluation_timestamp": sim.get("evaluation_timestamp"), "simulation_id": f"sim-{min(sim['row_ids'])}" if sim["row_ids"] else None,
                 "strategies": [sim_dict(r) for r in rows if r is not None]}
 
 
@@ -755,15 +777,19 @@ def verify(rt: Runtime, incident_id: int, req: VerifyRequest) -> dict:
             predicted = json.loads(db.get(SimulationRow, action.simulation_id).result_json)
             ctx = _context(row)
             action_id = action.id
-            record_operation(db, "verification", f"incident-{incident_id}", {
+            # Provisional window (probe runtime is unknown up front); closed below as soon as the probes finish.
+            verification_op_id = record_operation(db, "verification", f"incident-{incident_id}", {
                 "match": [{"actor_identity": p, "event_name": n} for p in ("lab-reports-user", "lab-document-user")
                           for n in ("GetObject", "Invoke", "AssumeRole", "GetItem")]
                          + [{"actor_identity": s.role_id, "event_name": "GetItem"} for s in ctx.sessions],
-                "window_start": utcnow().isoformat(), "window_end": (utcnow() + timedelta(minutes=30)).isoformat()})
-        env_after = rt.environment(fresh=True)
-        retries = 0 if rt.settings.is_fixture else rt.settings.verification_retries
-        backoff = 0 if rt.settings.is_fixture else rt.settings.verification_backoff_seconds
-        result = run_verification(rt.adapter, env_after, ctx, before, predicted, retries, backoff, rt.settings.mode)
+                "window_start": utcnow().isoformat(), "window_end": (utcnow() + timedelta(minutes=30)).isoformat()}).id
+        try:
+            env_after = rt.environment(fresh=True)
+            retries = 0 if rt.settings.is_fixture else rt.settings.verification_retries
+            backoff = 0 if rt.settings.is_fixture else rt.settings.verification_backoff_seconds
+            result = run_verification(rt.adapter, env_after, ctx, before, predicted, retries, backoff, rt.settings.mode)
+        finally:
+            _close_operation_window(verification_op_id)
         result["strategy"] = predicted["title"]
         result["complete_containment_predicted"] = predicted.get("complete_containment")
         with session_scope() as db:

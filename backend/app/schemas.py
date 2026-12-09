@@ -168,6 +168,31 @@ class ScenarioRunRequest(BaseModel):
     acknowledge: bool = False
 
 
+class ScenarioApproveRequest(BaseModel):
+    run_id: str
+    simulation_id: str
+    strategy_id: str
+    approved_by: str = Field(min_length=1, max_length=80)
+    acknowledge: bool = False
+
+
+class ScenarioRemediateRequest(BaseModel):
+    action_id: int
+    approval_token: str
+    binding: dict[str, Any]
+
+
+class ScenarioRunScope(BaseModel):
+    run_id: str | None = None
+
+
+class ScenarioRollbackRequest(BaseModel):
+    run_id: str | None = None
+    operation_token: str | None = None
+    approved_by: str | None = Field(default=None, max_length=80)
+    acknowledge: bool = False
+
+
 class ResetRequest(BaseModel):
     operation_token: str
     approved_by: str = Field(min_length=1, max_length=80)

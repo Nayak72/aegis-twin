@@ -16,6 +16,8 @@ def utcnow() -> datetime:
 class EventRow(Base):
     __tablename__ = "events"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    scenario_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    run_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     event_id: Mapped[str] = mapped_column(String(128), unique=True, index=True)
     event_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
@@ -35,6 +37,7 @@ class IncidentRow(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     title: Mapped[str] = mapped_column(String(200))
     scenario_id: Mapped[str | None] = mapped_column(String(64))
+    run_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     affected_identity: Mapped[str] = mapped_column(String(128), index=True)
     severity: Mapped[str] = mapped_column(String(16))
     severity_score: Mapped[int] = mapped_column(Integer)
@@ -50,6 +53,8 @@ class IncidentRow(Base):
 class SimulationRow(Base):
     __tablename__ = "simulations"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    scenario_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    run_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     incident_id: Mapped[int] = mapped_column(ForeignKey("incidents.id"), index=True)
     environment_revision: Mapped[str] = mapped_column(String(64))
     strategy_type: Mapped[str] = mapped_column(String(48))
@@ -66,6 +71,8 @@ class SimulationRow(Base):
 class ActionRow(Base):
     __tablename__ = "actions"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    scenario_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    run_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     incident_id: Mapped[int] = mapped_column(ForeignKey("incidents.id"), index=True)
     simulation_id: Mapped[int] = mapped_column(ForeignKey("simulations.id"))
     approval_status: Mapped[str] = mapped_column(String(24))
@@ -83,6 +90,8 @@ class ActionRow(Base):
 class VerificationRow(Base):
     __tablename__ = "verifications"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    scenario_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    run_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     incident_id: Mapped[int] = mapped_column(ForeignKey("incidents.id"), index=True)
     action_id: Mapped[int | None] = mapped_column(ForeignKey("actions.id"), nullable=True)
     security_status: Mapped[str] = mapped_column(String(16))
@@ -97,9 +106,44 @@ class OperationRow(Base):
     """Recorded operator context: scenario setup, rollback, reset (used to label authorised activity)."""
     __tablename__ = "operations"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    scenario_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    run_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     kind: Mapped[str] = mapped_column(String(32))
     reference: Mapped[str] = mapped_column(String(128))
     status: Mapped[str] = mapped_column(String(24))
     approved_by: Mapped[str | None] = mapped_column(String(80), nullable=True)
     details_json: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class ScenarioRunRow(Base):
+    """One execution of one canonical scenario (the user-facing workspace). Exactly one may be active."""
+    __tablename__ = "scenario_runs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    scenario_id: Mapped[str] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(32), index=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    archived: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    mode: Mapped[str] = mapped_column(String(16))
+    incident_id: Mapped[int | None] = mapped_column(ForeignKey("incidents.id"), nullable=True)
+    simulation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    baseline_revision: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    details_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ScenarioSnapshotRow(Base):
+    """Immutable graph snapshot of one run at one lifecycle stage (baseline/attack/predicted/actual/rolled_back/reset)."""
+    __tablename__ = "scenario_snapshots"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(32), index=True)
+    scenario_id: Mapped[str] = mapped_column(String(64), index=True)
+    stage: Mapped[str] = mapped_column(String(24), index=True)
+    environment_revision: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    simulation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    strategy_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    graph_json: Mapped[str] = mapped_column(Text)
+    details_json: Mapped[str] = mapped_column(Text, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)

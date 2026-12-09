@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from ..schemas import Environment
-from .permissions import ALLOW, UNKNOWN, authorize_all, principal_for
+from .permissions import ALLOW, UNKNOWN, authorize_all, authorize_any, principal_for
+
+SERVICE_STATUSES = ("operational", "degraded", "unavailable", "stopped", "unknown")
 
 
 def evaluate_requirement(env: Environment, req) -> dict:
@@ -18,7 +20,23 @@ def evaluate_requirement(env: Environment, req) -> dict:
         return {"id": req.id, "status": "PASS", "reason": f"{req.action} allowed on {resource.name}"}
     if result == UNKNOWN:
         return {"id": req.id, "status": "UNKNOWN", "reason": "authorization outcome outside supported model"}
+    some, _, _ = authorize_any(principal_for(principal, env=env), req.action, resource.probe_arns(req.object_prefix),
+                               resource.resource_policy, f"resource-policy:{resource.id}", env.account_id, resource.tags)
+    if some == ALLOW:  # allowed on part of the required objects only
+        return {"id": req.id, "status": "FAIL", "partial": True, "reason": f"{req.action} allowed on only part of {resource.name}"}
     return {"id": req.id, "status": "FAIL", "reason": f"{req.action} denied on {resource.name}"}
+
+
+def operational_status(env: Environment, reqs: list[dict]) -> str:
+    """operational | degraded | unavailable | stopped | unknown, derived only from the dependency model."""
+    if not env.services_running:
+        return "stopped"
+    failed = [r for r in reqs if r["status"] == "FAIL"]
+    if failed:
+        return "degraded" if all(r.get("partial") for r in failed) else "unavailable"
+    if any(r["status"] == "UNKNOWN" for r in reqs):
+        return "unknown"
+    return "operational"
 
 
 def evaluate_services(env: Environment) -> list[dict]:
@@ -34,5 +52,6 @@ def evaluate_services(env: Environment) -> list[dict]:
         else:
             status, reason = "PASS", "all requirements satisfied"
         out.append({"id": svc.id, "name": svc.name, "criticality": svc.criticality, "status": status,
-                    "operational": status == "PASS", "reason": reason, "requirements": reqs})
+                    "operational": status == "PASS", "operational_status": operational_status(env, reqs), "reason": reason,
+                    "requirements": reqs})
     return out

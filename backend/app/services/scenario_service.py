@@ -21,11 +21,9 @@ DATASETS = {"normal": "normal_events.json", **{f"scenario_{i}": f"scenario_{i}_e
 
 
 def _scenario_files(rt: Runtime) -> dict[str, dict]:
-    out = {}
-    for i in range(1, 5):
-        data = json.loads((rt.settings.fixture_dir / f"scenario_{i}.json").read_text(encoding="utf-8"))
-        out[data["id"]] = data
-    return out
+    from ..core.scenario_registry import get_registry
+
+    return {s["id"]: s for s in get_registry(rt.settings.fixture_dir).all()}
 
 
 def list_scenarios(rt: Runtime) -> list[dict]:
@@ -67,11 +65,11 @@ def preview(rt: Runtime, scenario_id: str) -> dict:
                        "No configuration change; runs controlled activity only."}
 
 
-def render_dataset(rt: Runtime, dataset: str) -> tuple[list[dict], dict]:
+def render_dataset(rt: Runtime, dataset: str, run_id: str | None = None) -> tuple[list[dict], dict]:
     if dataset not in DATASETS:
         raise not_found(f"dataset {dataset}")
     raw = json.loads((DATA_DIR / "events" / DATASETS[dataset]).read_text(encoding="utf-8"))
-    run = uuid.uuid4().hex[:8]
+    run = run_id or uuid.uuid4().hex[:8]
     now = utcnow()
     max_off = max(r["_offset_seconds"] for r in raw["records"])
     base = now - timedelta(seconds=max_off + 5)
@@ -96,7 +94,7 @@ def replay(rt: Runtime, dataset: str) -> dict:
     return {"dataset": dataset, "data_source": source, **meta, **result}
 
 
-def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest) -> dict:
+def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest, run_id: str | None = None) -> dict:
     sc = _get(rt, scenario_id)
     ops = _ops(rt, sc)
     tag = (rt.settings.tag_key, rt.settings.tag_value)
@@ -117,15 +115,16 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest) -> dict:
         window_start = utcnow() - timedelta(minutes=10)
         details = {"match": inc.ops_match_entries(ops), "window_start": window_start.isoformat(),
                    "window_end": (utcnow() + timedelta(minutes=30)).isoformat(), "ops": [o.policy_name for o in ops]}
-        records, meta = render_dataset(rt, f"scenario_{sc['number']}") if rt.settings.is_fixture else (None, None)
+        records, meta = render_dataset(rt, f"scenario_{sc['number']}", run_id) if rt.settings.is_fixture else (None, None)
         if rt.settings.is_fixture:
             # The run starts a new exercise just before its (rebased) first event.
             details["boundary"] = {"id": f"run-{meta['run_id']}",
                                    "at": (datetime.fromisoformat(meta["base_time"]) - timedelta(seconds=1)).isoformat()}
         elif not rt.settings.dry_run:
-            details["boundary"] = {"id": f"run-{uuid.uuid4().hex[:8]}", "at": utcnow().isoformat()}
+            details["boundary"] = {"id": f"run-{run_id or uuid.uuid4().hex[:8]}", "at": utcnow().isoformat()}
         with session_scope() as db:
-            inc.record_operation(db, "scenario_setup", scenario_id, details, approved_by=req.approved_by)
+            op = inc.record_operation(db, "scenario_setup", scenario_id, details, approved_by=req.approved_by)
+            op.scenario_id, op.run_id = scenario_id, run_id
 
         if rt.settings.is_fixture:
             results = rt.adapter.apply_changes(ops)

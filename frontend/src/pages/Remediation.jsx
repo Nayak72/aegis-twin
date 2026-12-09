@@ -1,188 +1,220 @@
-import { Ban, CheckCheck, FileCog, GitCompare, KeyRound, Network, Play, RotateCcw, ShieldCheck, Target, Undo2 } from 'lucide-react'
-import { useState } from 'react'
+import { CheckCircle2, RotateCcw, ShieldCheck, Undo2, Zap } from 'lucide-react'
+import { useEffect, useState } from 'react'
 import { api } from '../api/client'
-import IncidentPicker from '../components/IncidentPicker'
-import VerificationCard from '../components/VerificationCard'
-import { Button, Card, ChangeList, ConfirmDialog, EmptyState, ErrorBox, IncidentStatus, Loading, PageHeader, Pill, StatusBadge, fmtTime, pct } from '../components/ui'
+import PolicyDiffViewer from '../components/containment/PolicyDiffViewer'
+import GraphComparison from '../components/graph/GraphComparison'
+import GraphLegend from '../components/graph/GraphLegend'
+import { useResetLab } from '../components/layout/useResetLab'
+import { scenarioNumber, shortTitle } from '../components/scenarios/meta'
+import { NeedsRun, useScenario } from '../components/scenarios/workspace'
+import { Button, ChangeList, ConfirmDialog, EmptyState, JsonBlock, LifecycleStatus, Notice, ResultBadge, SectionTitle, SkeletonRows, StatusDot, cx, fmtTime, pct } from '../components/ui'
 import { useApp } from '../context/AppContext'
 import { useApi } from '../hooks/usePolling'
+import { useScenarioGraph } from '../hooks/useScenarioGraph'
 
-const tokenKey = (id) => `aegis.approval.${id}`
+const APPROVABLE = new Set(['SIMULATED', 'APPROVED'])
+const EXECUTED = new Set(['REMEDIATED', 'VERIFIED', 'PARTIALLY_CONTAINED', 'FAILED'])
+const EXPECTED_CHECKS = ['Account validation', 'Resource allowlist and tags', 'Protected resource validation', 'Approval validity', 'Configuration snapshot', 'Environment revision']
+
+function Facts({ items }) {
+  return (
+    <dl className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-x-6 gap-y-3 border-y border-line py-3 mb-6 text-xs">
+      {items.map(([k, v]) => <div key={k} className="min-w-0"><dt className="t-meta">{k}</dt><dd className="mt-0.5 text-fg2 truncate">{v}</dd></div>)}
+    </dl>
+  )
+}
+
+function Timeline({ steps }) {
+  return (
+    <ol className="text-xs" aria-label="Execution timeline">
+      {steps.map((s) => (
+        <li key={s.label} className="grid grid-cols-[18px_1fr_auto] gap-2 py-1.5 items-baseline">
+          <span className={cx('w-2 h-2 rounded-full mt-1', s.state === 'done' ? 'bg-ok' : s.state === 'failed' ? 'bg-bad' : s.state === 'skipped' ? 'bg-warn' : 'border border-line-strong')} aria-hidden />
+          <span className={s.state === 'pending' ? 'text-muted' : 'text-fg'}>{s.label}{s.note && <span className="text-muted"> · {s.note}</span>}<span className="sr-only"> ({s.state})</span></span>
+          <span className="mono text-muted">{s.at ? fmtTime(s.at) : ''}</span>
+        </li>
+      ))}
+    </ol>
+  )
+}
 
 export default function Remediation() {
-  const { status, selectedIncident, selectedStrategy, tick, bump, notify } = useApp()
-  const inc = useApi(() => (selectedIncident ? api.incident(selectedIncident) : Promise.resolve(null)), [selectedIncident, tick])
-  const strat = useApi(() => (selectedIncident ? api.strategies(selectedIncident).catch((e) => (e.status === 404 ? null : Promise.reject(e))) : Promise.resolve(null)), [selectedIncident, tick])
-  const [dialog, setDialog] = useState(null) // approve | execute | rollback | reset
+  const { scenario, scenarioId, workspace, runId, simulationId, selectedStrategyId, status } = useScenario()
+  const { notify, bump } = useApp()
+  const reset = useResetLab()
+  const [dialog, setDialog] = useState(null)
   const [busy, setBusy] = useState(null)
-  const [rollbackPreview, setRollbackPreview] = useState(null)
-  const [resetPreview, setResetPreview] = useState(null)
-  const [lastError, setLastError] = useState(null)
-  const [lastExec, setLastExec] = useState(null)
-
-  const d = inc.data
-  const sim = strat.data
-  const chosen = sim?.strategies.find((s) => s.result.strategy_id === selectedStrategy) || sim?.strategies.find((s) => s.recommended)
-  const action = d?.actions?.length ? d.actions[d.actions.length - 1] : null
-  const verification = d?.verifications?.length ? d.verifications[d.verifications.length - 1] : null
-  const token = action ? sessionStorage.getItem(tokenKey(action.id)) : null
-  const expired = action && new Date(action.approval_expires_at) < new Date()
-  const canApprove = d && ['SIMULATED', 'APPROVED'].includes(d.status) && chosen?.applicable && !chosen?.result.simulation_only && !sim?.stale
-  const canExecute = action && action.approval_status === 'APPROVED' && action.execution_status === 'PENDING' && token && !expired && d.status === 'APPROVED'
-  const canVerify = action && ['SUCCEEDED', 'PARTIAL', 'FAILED'].includes(action.execution_status) && ['EXECUTED', 'VERIFIED', 'PARTIALLY_CONTAINED', 'FAILED'].includes(d.status)
-  const canRollback = action && ['SUCCEEDED', 'PARTIAL'].includes(action.execution_status)
+  const [grant, setGrant] = useState(null) // one-time token: memory only, cleared on any scope change
+  const [rbPreview, setRbPreview] = useState(null)
+  useEffect(() => { setGrant(null); setRbPreview(null); setDialog(null) }, [scenarioId, runId, simulationId])
+  const st = useApi((s) => api.strategies(scenarioId, runId, s), [scenarioId, runId, simulationId], 0, { enabled: !!simulationId })
+  const data = st.data?.simulation_id === simulationId ? st.data : null
+  const approval = workspace?.approval
+  const strategyId = approval?.valid ? approval.strategy_id : selectedStrategyId || data?.recommendation?.strategy_id
+  const chosen = data?.strategy_results.find((r) => r.strategy_id === strategyId)
+  const before = useScenarioGraph(scenarioId, runId, 'attack', { enabled: !!workspace?.run })
+  const predicted = useScenarioGraph(scenarioId, runId, 'predicted', { simulationId, strategyId, enabled: !!simulationId && !!strategyId })
+  const actual = useScenarioGraph(scenarioId, runId, 'actual', { enabled: !!workspace?.run, interval: 8000 })
+  const tokenValid = grant && approval?.valid && grant.action_id === approval.action_id && grant.binding.simulation_id === simulationId
+  const execution = workspace?.execution
+  const v = workspace?.verification
+  const times = workspace?.run?.stage_times || {}
+  const fixture = status?.mode === 'fixture'
   const live = status?.mode === 'aws' && !status?.dry_run
 
-  const wrap = async (key, fn) => {
-    setBusy(key); setLastError(null)
-    try { await fn() } catch (e) { setLastError(e); notify(e.message, 'error') } finally { setBusy(null); bump() }
+  const act = async (name, fn, msg) => {
+    setBusy(name)
+    try { const r = await fn(); if (msg) notify(typeof msg === 'function' ? msg(r) : msg, 'success'); bump(); return r } catch (e) { notify(e.message, 'error'); return null } finally { setBusy(null) }
   }
-  const approve = (name) => wrap('approve', async () => {
-    const r = await api.approve(selectedIncident, { strategy_id: chosen.result.strategy_id, approved_by: name, acknowledge: true })
-    sessionStorage.setItem(tokenKey(r.id), r.approval_token)
-    setDialog(null); notify(`Approved by ${name}; valid until ${fmtTime(r.approval_expires_at)}`, 'success')
-  })
-  const execute = () => wrap('execute', async () => {
-    const r = await api.remediate(selectedIncident, { action_id: action.id, approval_token: token })
-    setLastExec(r); setDialog(null)
-    notify(`Execution ${r.status} (${r.mode})`, r.status === 'SUCCEEDED' ? 'success' : 'warn')
-  })
-  const verify = () => wrap('verify', async () => {
-    const r = await api.verify(selectedIncident, { action_id: action.id })
-    notify(`Verification: security ${r.security_status}, availability ${r.availability_status}`, r.security_status === 'PASS' ? 'success' : 'warn')
-  })
-  const openRollback = () => wrap('rollback-preview', async () => {
-    setRollbackPreview(await api.rollback(selectedIncident, { action_id: action.id, preview_only: true })); setDialog('rollback')
-  })
-  const doRollback = (name) => wrap('rollback', async () => {
-    const r = await api.rollback(selectedIncident, { action_id: action.id, operation_token: rollbackPreview.operation_token, approved_by: name, acknowledge: true })
-    setDialog(null); notify(`Rollback ${r.status}`, 'warn')
-  })
-  const openReset = () => wrap('reset-preview', async () => { setResetPreview(await api.resetPreview({ reactivate_keys: true })); setDialog('reset') })
-  const doReset = (name) => wrap('reset', async () => {
-    const r = await api.reset({ operation_token: resetPreview.operation_token, approved_by: name, acknowledge: true, reactivate_keys: true })
-    setDialog(null); notify(`Lab reset ${r.status}${r.baseline_verified ? ' – baseline verified' : ''}`, r.baseline_verified ? 'success' : 'warn')
-  })
-  const close = () => wrap('close', async () => { await api.closeIncident(selectedIncident); notify('Incident closed', 'success') })
+  const approve = async (approver) => {
+    const r = await act('approve', () => api.approve(scenarioId, { run_id: runId, simulation_id: simulationId, strategy_id: strategyId, approved_by: approver, acknowledge: true }), 'Approval recorded')
+    if (r) setGrant({ action_id: r.id, approval_token: r.approval_token, binding: r.binding, safety_checks: r.safety_checks })
+    setDialog(null)
+  }
+  const execute = () => act('execute', () => api.remediate(scenarioId, { action_id: grant.action_id, approval_token: grant.approval_token, binding: grant.binding }),
+    (r) => (r.status === 'DRY_RUN' ? 'Dry run complete — nothing changed; run remains Approved' : `Execution ${r.status.toLowerCase()}`))
+  const verify = () => act('verify', () => api.verify(scenarioId, runId), (r) => `Verification: security ${r.security_status}, availability ${r.availability_status}`)
+  const openRollback = async () => { const r = await act('rbp', () => api.rollbackPreview(scenarioId, runId)); if (r) { setRbPreview(r); setDialog('rollback') } }
+  const rollback = async (approver) => {
+    await act('rollback', () => api.rollback(scenarioId, { run_id: runId, operation_token: rbPreview.operation_token, approved_by: approver, acknowledge: true }), 'Rolled back to the pre-remediation configuration')
+    setDialog(null)
+  }
 
-  const exec = lastExec?.incident_id === selectedIncident ? lastExec : action?.execution_result?.status ? action.execution_result : null
-  const v = verification?.result
-  const before = d?.analysis?.attack
-
+  const checks = execution?.safety_checks?.length ? execution.safety_checks.map((c) => ({ name: c.check, status: c.status, detail: c.detail }))
+    : grant?.safety_checks?.length ? grant.safety_checks.map((c) => ({ name: c.check, status: c.status, detail: c.detail })) : EXPECTED_CHECKS.map((n) => ({ name: n, status: 'PENDING' }))
+  const execState = !execution ? 'pending' : execution.status === 'SUCCEEDED' ? 'done' : execution.status === 'DRY_RUN' ? 'skipped' : 'failed'
+  const steps = [
+    { label: 'Configuration reviewed', state: times.SIMULATED ? 'done' : 'pending', at: times.SIMULATED },
+    { label: 'Approval recorded', state: approval ? 'done' : 'pending', at: approval?.approved_at, note: approval ? `by ${approval.approved_by}` : null },
+    { label: 'Snapshot captured', state: execution?.snapshot_reference ? 'done' : execution ? 'failed' : 'pending', note: execution?.snapshot_reference },
+    { label: 'Remediation executed', state: execState, at: times.REMEDIATED, note: execution ? execution.status.toLowerCase() : null },
+    { label: 'Environment refreshed', state: execution?.status === 'SUCCEEDED' ? 'done' : 'pending' },
+    { label: 'Verification completed', state: v ? (v.security_status === 'PASS' ? 'done' : 'failed') : 'pending', at: v?.created_at, note: v ? `security ${v.security_status}` : null },
+  ]
+  const res = v?.result
   return (
-    <div className="space-y-4">
-      <PageHeader title="Remediation & Verification" description="Human approval gate, backend-enforced safety checks, snapshot-backed execution, then fresh discovery and controlled-identity probes to verify the real outcome.">
-        <IncidentPicker />
-        <Button icon={RotateCcw} loading={busy === 'reset-preview'} onClick={openReset}>Lab reset…</Button>
-      </PageHeader>
-      <ErrorBox error={lastError} />
-      {!selectedIncident ? <Card><EmptyState title="Select an incident" /></Card> : inc.error ? <ErrorBox error={inc.error} title="Incident unavailable" /> : !d ? <Loading /> : (<>
-        <div className="grid lg:grid-cols-3 gap-4">
-          <Card title="Selected incident & strategy" className="lg:col-span-2">
-            <div className="flex flex-wrap gap-2 text-xs mb-3"><IncidentStatus status={d.status} /><Pill>#{d.id} {d.title}</Pill><Pill>{d.affected_identity}</Pill>
-              <Pill className={live ? 'text-bad' : 'text-ok'}>{status?.execution}</Pill></div>
-            {sim?.stale && ['SIMULATED', 'APPROVED'].includes(d.status) && (
-              <p className="text-sm text-warn mb-2">The lab changed after this simulation – re-analyze and re-simulate on the Containment Simulator before approving.</p>
-            )}
-            {!sim ? <p className="text-sm text-muted">Simulate this incident first (Containment Simulator).</p> : !chosen ? null : (<>
-              <div className="text-sm mb-1"><b>{chosen.result.title}</b> {chosen.recommended && <span className="text-warn text-xs">★ recommended</span>}</div>
-              <p className="text-xs text-muted mb-2">{chosen.result.explanation}</p>
-              <div className="text-xs mb-2">Targets: {chosen.result.targets.join(', ') || '—'} · predicted R {pct(chosen.risk_reduction)} · D {pct(chosen.disruption)}</div>
-              <ChangeList changes={chosen.result.planned_changes} />
-              {chosen.result.simulation_only && <p className="text-xs text-warn mt-2">Simulation-only baseline – cannot be executed.</p>}
-            </>)}
-          </Card>
-          <Card title="Workflow">
-            <div className="space-y-2">
-              <Button className="w-full justify-center" variant="primary" icon={CheckCheck} disabled={!canApprove} onClick={() => setDialog('approve')}>1. Approve exact action</Button>
-              <Button className="w-full justify-center" variant={live ? 'danger' : 'primary'} icon={Play} disabled={!canExecute} loading={busy === 'execute'} onClick={() => setDialog('execute')}>2. Execute{status?.mode === 'aws' ? (status.dry_run ? ' (dry-run)' : ' (LIVE)') : ' (fixture)'}</Button>
-              <Button className="w-full justify-center" icon={ShieldCheck} disabled={!canVerify} loading={busy === 'verify'} onClick={verify}>3. Verify outcome</Button>
-              <Button className="w-full justify-center" icon={Undo2} disabled={!canRollback} loading={busy === 'rollback-preview'} onClick={openRollback}>Rollback…</Button>
-              <Button className="w-full justify-center" variant="ghost" disabled={!['VERIFIED', 'PARTIALLY_CONTAINED', 'FAILED', 'ROLLED_BACK'].includes(d.status)} loading={busy === 'close'} onClick={close}>Close incident</Button>
-            </div>
-            {action && (
-              <div className="mt-3 text-xs space-y-0.5 border-t border-line pt-2">
-                <div>Action #{action.id}: <b>{action.approval_status}</b> / <b>{action.execution_status}</b></div>
-                <div className="text-muted">approved by {action.approved_by} · revision {action.environment_revision}</div>
-                <div className={expired && action.execution_status === 'PENDING' ? 'text-bad' : 'text-muted'}>approval expires {fmtTime(action.approval_expires_at)}</div>
-                {action.execution_status === 'PENDING' && !token && <div className="text-warn">Approval token not in this browser session – re-approve to execute.</div>}
-              </div>
-            )}
-          </Card>
+    <div>
+      <div className="flex flex-wrap items-end justify-between gap-3 mb-4">
+        <div className="min-w-0">
+          <div className="t-meta mb-1">Scenario {scenarioNumber(scenario)} · {shortTitle(scenario)}</div>
+          <h1 className="t-title">Remediation</h1>
+          <p className="text-fg2 mt-1">Review the exact configuration change, approve it, execute it, then verify the result.</p>
         </div>
-
-        {exec && (
-          <Card title="Execution result" subtitle={`${exec.execution_id} · ${exec.mode} · ${fmtTime(exec.timestamp)}`}>
-            <div className="flex flex-wrap gap-2 items-center text-sm mb-2"><StatusBadge status={exec.status === 'SUCCEEDED' ? 'PASS' : exec.status === 'DRY_RUN' ? 'NOT_APPLICABLE' : 'FAIL'} label={exec.status} />
-              <span className="text-xs text-muted">{exec.completed_changes?.length ?? 0}/{exec.planned_changes?.length ?? 0} changes completed · snapshot {exec.snapshot_reference || 'none'}</span></div>
-            {exec.error && <p className="text-xs text-bad">{exec.error}</p>}
-            <h4 className="text-xs uppercase text-muted mt-2 mb-1">Safety validation</h4>
-            <ul className="text-xs space-y-0.5">{(exec.safety_checks || []).map((c, i) => <li key={i}><StatusBadge status={c.status} /> {c.check} – <span className="text-muted">{c.detail}</span></li>)}</ul>
-          </Card>
-        )}
-
-        {v ? (
-          <Card title="Post-remediation verification" subtitle={`${fmtTime(verification.created_at)} · confidence: ${v.verification_confidence} · ${v.mode === 'fixture' ? 'fixture-simulated probes against the remediated lab state' : 'live AWS probes with controlled identities'}`}>
-            <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">
-              <VerificationCard title="IAM configuration" icon={FileCog} status={v.critical_assets_still_reachable.length ? 'FAIL' : 'PASS'}>
-                <div>Fresh discovery and twin rebuild after execution.</div>
-                <div>Critical assets still reachable: <b className="text-fg">{v.critical_assets_still_reachable.join(', ') || 'none'}</b></div>
-              </VerificationCard>
-              <VerificationCard title="Attack-path reduction" icon={Network} status={v.graph_after.paths.length < (before?.paths.length || 0) || !v.graph_after.paths.length ? 'PASS' : 'FAIL'}>
-                <div>Before: {before?.reachable_critical.length ?? '?'} critical asset(s), {before?.paths.length ?? '?'} path(s)</div>
-                <div>After (actual): {v.critical_assets_still_reachable.length} critical asset(s), {v.graph_after.paths.length} path(s)</div>
-              </VerificationCard>
-              <VerificationCard title="Dangerous access check" icon={Target} status={v.security_objective}>
-                {v.security_checks.length ? v.security_checks.map((c, i) => <div key={i}>{c.label}: <b className="text-fg">{c.outcome}</b> ({c.attempts} attempt{c.attempts > 1 ? 's' : ''})</div>) : <div>No dangerous paths to probe.</div>}
-              </VerificationCard>
-              <VerificationCard title="Document Service" icon={KeyRound} status={v.document_service}>
-                <div>{v.service_checks.find((c) => c.service === 'document-service')?.detail}</div>
-                {v.document_service === 'FAIL' && <div className="text-bad">Real outage{v.predicted_disruption ? ' (predicted by the simulation)' : ''}.</div>}
-              </VerificationCard>
-              <VerificationCard title="Reporting Service" icon={KeyRound} status={v.reporting_service}>
-                <div>{v.service_checks.find((c) => c.service === 'reporting-service')?.detail}</div>
-              </VerificationCard>
-              <VerificationCard title="Prediction accuracy" icon={GitCompare} status={v.prediction_matched}>
-                <div>Predicted residual critical: {(v.predicted_critical_after || []).join(', ') || 'none'} · actual: {v.critical_assets_still_reachable.join(', ') || 'none'}</div>
-                <div>Predicted disruption {pct(v.predicted_disruption)} · actual measured {pct(v.actual_disruption)}</div>
-              </VerificationCard>
+        <LifecycleStatus status={workspace?.status} />
+      </div>
+      <Notice tone={fixture ? 'info' : live ? 'bad' : 'warn'} title={fixture ? 'Fixture execution.' : live ? 'Live AWS execution.' : 'AWS dry run.'} className="mb-4">
+        {fixture ? 'Changes apply to the simulated lab state only.' : live ? 'Approved changes are applied to real IAM resources in the allowlisted lab account.' : 'No AWS configuration is changed; verification is not applicable to a dry run.'}
+      </Notice>
+      <NeedsRun workspace={workspace} scenario={scenario} what="remediation">
+        {!simulationId && !EXECUTED.has(workspace?.status) ? (
+          <EmptyState title="No remediation to review">Approval requires a current simulation of this run. Simulate on the Containment Simulator page.</EmptyState>
+        ) : !data && simulationId ? <SkeletonRows rows={6} /> : (
+          <>
+            <Facts items={[
+              ['Strategy', chosen?.title || '—'],
+              ['Run', <span key="r"><span className="mono">{runId}</span> · {workspace.run.active ? 'active' : 'historical'}</span>],
+              ['Simulation', <span key="s" className="mono">{simulationId || '—'}</span>],
+              ['Approval', approval ? (approval.valid ? <StatusDot key="a" tone="ok">Valid until {new Date(approval.expiry).toLocaleTimeString()}</StatusDot> : approval.consumed ? <StatusDot key="a" tone="neutral">Consumed by execution</StatusDot> : <StatusDot key="a" tone="warn">{approval.invalidated_reason}</StatusDot>) : <StatusDot key="a" tone="off">Not approved</StatusDot>],
+              ['Risk reduction', <span key="rr" className="num">{pct(chosen?.risk_reduction)}</span>],
+              ['Predicted disruption', <span key="d" className="num">{pct(chosen?.disruption)}</span>],
+            ]} />
+            <div className="grid xl:grid-cols-[minmax(0,1fr)_360px] gap-6 mb-8">
+              <section aria-labelledby="diff-title" className="min-w-0">
+                <SectionTitle meta={chosen ? `op digest ${chosen.op_digest}` : undefined}><span id="diff-title">Configuration changes</span></SectionTitle>
+                {chosen && !chosen.execution_eligibility.eligible && <Notice tone="warn" title="Not executable." className="mb-3">{chosen.execution_eligibility.reason}</Notice>}
+                {data?.stale && <Notice tone="warn" title="Stale simulation." className="mb-3">The environment changed since simulation. Re-simulate before approving.</Notice>}
+                <PolicyDiffViewer changes={chosen?.planned_changes} />
+              </section>
+              <aside className="space-y-6 min-w-0">
+                <section aria-labelledby="sc-title">
+                  <SectionTitle><span id="sc-title">Safety checks</span></SectionTitle>
+                  <ul className="text-xs divide-y divide-line-subtle border-y border-line-subtle">{checks.map((c, i) => (
+                    <li key={i} className="flex items-start justify-between gap-3 py-1.5"><span className="text-fg2 min-w-0">{c.name}{c.detail && <span className="block t-meta">{c.detail}</span>}</span><ResultBadge status={c.status} /></li>))}</ul>
+                  {!execution && !grant && <p className="t-meta mt-1.5">Checks run on the backend at approval and again at execution.</p>}
+                </section>
+                <section aria-labelledby="ap-title">
+                  <SectionTitle><span id="ap-title">Approval & execution</span></SectionTitle>
+                  <div className="flex flex-wrap gap-2">
+                    <Button variant="primary" icon={CheckCircle2} disabled={!chosen?.execution_eligibility.eligible || !APPROVABLE.has(workspace.status) || data?.stale} onClick={() => setDialog('approve')}>
+                      {approval?.valid ? 'Re-approve' : 'Approve change'}</Button>
+                    <Button variant={live ? 'danger' : 'secondary'} icon={Zap} loading={busy === 'execute'} disabled={!tokenValid || workspace.status !== 'APPROVED'} onClick={execute}>
+                      {fixture ? 'Execute in fixture lab' : live ? 'Execute in AWS' : 'Execute dry run'}</Button>
+                    <Button icon={ShieldCheck} loading={busy === 'verify'} disabled={!EXECUTED.has(workspace.status)} onClick={verify}>Verify</Button>
+                  </div>
+                  {approval?.valid && !tokenValid && workspace.status === 'APPROVED' && <p className="t-meta mt-2">The one-time approval token lives only in this page. Approve again to execute after a reload.</p>}
+                  {approval && <details className="mt-3"><summary className="text-xs text-muted cursor-pointer hover:text-fg2">Approval binding</summary>
+                    <div className="mt-2"><JsonBlock value={Object.fromEntries(['scenario_id', 'run_id', 'simulation_id', 'strategy_id', 'environment_revision', 'evidence_revision', 'expiry', 'op_digest'].map((k) => [k, approval[k]]))} maxHeight={200} /></div></details>}
+                </section>
+                <section aria-labelledby="tl-title">
+                  <SectionTitle><span id="tl-title">Execution timeline</span></SectionTitle>
+                  <Timeline steps={steps} />
+                  {execution?.error && <p className="text-xs text-bad mt-2">{execution.error}</p>}
+                </section>
+              </aside>
             </div>
-            <p className="text-xs text-muted mt-3">{v.note}</p>
-          </Card>
-        ) : canVerify ? <Card><EmptyState icon={ShieldCheck} title="Not verified yet">Run verification – it re-discovers the environment and probes with the controlled test identities.</EmptyState></Card> : null}
 
-        {d.verifications.length > 1 && (
-          <Card title="Verification history">
-            <ul className="text-xs space-y-1">{d.verifications.map((x) => <li key={x.id}>#{x.id} {fmtTime(x.created_at)} · security <StatusBadge status={x.security_status} /> · availability <StatusBadge status={x.availability_status} /></li>)}</ul>
-          </Card>
+            <section aria-labelledby="ver-title" className="mb-8">
+              <SectionTitle meta={res?.verification_confidence}><span id="ver-title">Verification</span></SectionTitle>
+              {!v ? <p className="text-xs text-muted">{execution?.status === 'DRY_RUN' ? 'Not applicable: the dry run made no changes.' : 'Verification has not run. It probes dangerous access and legitimate services after execution.'}</p> : (
+                <>
+                  <dl className="text-xs divide-y divide-line-subtle border-y border-line-subtle max-w-3xl">
+                    {[
+                      ['Dangerous access', <ResultBadge key="1" status={v.security_status} label={v.security_status === 'PASS' ? 'Blocked (verified)' : undefined} />],
+                      ['Remaining critical exposure', res.critical_assets_still_reachable?.length ? <span key="2" className="mono text-bad">{res.critical_assets_still_reachable.join(', ')}</span> : <span key="2" className="text-fg2">None</span>],
+                      ['Document Service', <ResultBadge key="3" status={res.document_service} label={res.document_service === 'FAIL' ? 'Unavailable (outage)' : undefined} />],
+                      ['Reporting Service', <ResultBadge key="4" status={res.reporting_service} label={res.reporting_service === 'FAIL' ? 'Unavailable (outage)' : undefined} />],
+                      ['Disruption', <span key="5" className="num text-fg2">predicted {pct(v.predicted_disruption)} · actual {pct(v.actual_disruption)}</span>],
+                      ['Prediction agreement', <ResultBadge key="6" status={res.prediction_matched} label={res.prediction_matched === 'PASS' ? 'Matched' : res.prediction_matched === 'FAIL' ? 'Differed' : undefined} />],
+                      ['Remediation state', <LifecycleStatus key="7" status={workspace.status} />],
+                    ].map(([k, val]) => <div key={k} className="grid grid-cols-[200px_1fr] gap-3 py-2"><dt className="text-muted">{k}</dt><dd>{val}</dd></div>)}
+                  </dl>
+                  {res.note && <p className="t-meta mt-2">{res.note}</p>}
+                </>
+              )}
+            </section>
+          </>
         )}
-      </>)}
+      </NeedsRun>
 
-      <ConfirmDialog open={dialog === 'approve'} title="Approve containment action" busy={busy === 'approve'} onCancel={() => setDialog(null)} onConfirm={approve} confirmLabel="Approve">
-        {chosen && (<>
-          <p>Strategy: <b>{chosen.result.title}</b> for incident #{d?.id}. Approval is bound to this exact strategy, these targets, environment revision <span className="mono">{sim?.environment_revision}</span> and expires after a short window.</p>
-          <ChangeList changes={chosen.result.planned_changes} />
-          {chosen.result.safety_warnings.map((w, i) => <p key={i} className="text-warn text-xs">⚠ {w}</p>)}
-        </>)}
+      {workspace?.run && (
+        <section aria-labelledby="bpa-title" className="mb-8">
+          <SectionTitle><span id="bpa-title">Before · predicted · actual</span></SectionTitle>
+          <GraphComparison height={380} key={`${scenarioId}|${runId}`} diff={actual.data?.diff || predicted.data?.diff} panels={[
+            { graph: before.data?.graph, label: 'Before', side: 'before', kind: 'attack snapshot', note: before.data?.reason },
+            { graph: predicted.data?.overlay || predicted.data?.graph, label: 'Predicted', side: 'predicted', kind: 'simulation', note: predicted.data?.reason || 'No simulation for this run.' },
+            { graph: actual.data?.overlay || actual.data?.graph, label: 'Actual', side: 'actual', kind: 'after verification', note: actual.data?.reason },
+          ]} />
+          <div className="mt-2"><GraphLegend diff /></div>
+        </section>
+      )}
+
+      <section aria-labelledby="sec-title" className="border-t border-line pt-5">
+        <SectionTitle><span id="sec-title">Recovery actions</span></SectionTitle>
+        <div className="grid md:grid-cols-2 gap-6 text-xs">
+          <div>
+            <Button icon={Undo2} loading={busy === 'rbp'} disabled={!EXECUTED.has(workspace?.status)} onClick={openRollback}>Roll back remediation…</Button>
+            <p className="t-meta mt-1.5">Restores the pre-remediation snapshot of this run (may re-introduce the scenario's vulnerable configuration). Invalidates its simulation and approvals.</p>
+          </div>
+          <div>
+            <Button icon={RotateCcw} loading={reset.busy} onClick={reset.open}>Reset active lab…</Button>
+            <p className="t-meta mt-1.5">Restores the allowlisted baseline, verifies it and archives the active run. Evidence and reports are preserved.</p>
+          </div>
+        </div>
+      </section>
+
+      <ConfirmDialog open={dialog === 'approve'} title={`Approve · ${chosen?.title || ''}`} confirmLabel="Record approval" busy={busy === 'approve'} onCancel={() => setDialog(null)} onConfirm={approve} icon={CheckCircle2} width={720}>
+        <Notice tone={fixture ? 'info' : live ? 'bad' : 'warn'} title={fixture ? 'Fixture mode.' : live ? 'Live AWS.' : 'Dry run.'}>Execution mode once approved.</Notice>
+        <p>Scenario {scenarioNumber(scenario)} · run <span className="mono">{runId}</span> · simulation <span className="mono">{simulationId}</span>. Predicted risk reduction {pct(chosen?.risk_reduction)}, disruption {pct(chosen?.disruption)}.</p>
+        {chosen?.safety_warnings?.length > 0 && <ul className="text-xs text-warn list-disc pl-4 space-y-0.5">{chosen.safety_warnings.map((w, i) => <li key={i}>{w}</li>)}</ul>}
+        <ChangeList changes={chosen?.planned_changes} />
+        <p className="text-xs text-muted">The approval is bound to the current environment and evidence revisions and op digest <span className="mono">{chosen?.op_digest}</span>; any change invalidates it.</p>
       </ConfirmDialog>
-      <ConfirmDialog open={dialog === 'execute'} title={live ? 'Execute LIVE change in AWS lab' : 'Execute approved action'} danger={live} requireName={false}
-        busy={busy === 'execute'} onCancel={() => setDialog(null)} onConfirm={execute} confirmLabel={live ? 'Execute in AWS lab' : 'Execute'}>
-        <p>{status?.mode === 'fixture' ? 'Fixture mode: the simulated lab configuration will be changed. No AWS API calls are made.' : status?.dry_run ? 'Dry-run: the planned change is validated and recorded but no AWS mutation is performed.' : 'This performs real IAM changes on the designated lab identities after account, allowlist, tag and snapshot checks.'}</p>
-        <ChangeList changes={action?.planned_changes?.described} />
+      <ConfirmDialog open={dialog === 'rollback'} title="Roll back remediation" danger confirmLabel="Roll back" busy={busy === 'rollback'} onCancel={() => setDialog(null)} onConfirm={rollback} icon={Undo2}>
+        <p>Restores the configuration captured before execution. The run becomes Rolled back; its simulation and approvals are invalidated. Use Reset to return to the baseline.</p>
+        {rbPreview?.warnings?.map((w, i) => <p key={i} className="text-xs text-warn">{w}</p>)}
+        <ChangeList changes={rbPreview?.operations} />
       </ConfirmDialog>
-      <ConfirmDialog open={dialog === 'rollback'} title="Roll back remediation" danger busy={busy === 'rollback'} onCancel={() => setDialog(null)} onConfirm={doRollback} confirmLabel="Roll back">
-        {rollbackPreview && (<>
-          {rollbackPreview.warnings.map((w, i) => <p key={i} className="text-warn text-xs">⚠ {w}</p>)}
-          <ChangeList changes={rollbackPreview.operations} />
-        </>)}
-      </ConfirmDialog>
-      <ConfirmDialog open={dialog === 'reset'} title="Reset lab to approved baseline" busy={busy === 'reset'} onCancel={() => setDialog(null)} onConfirm={doReset} confirmLabel="Reset lab">
-        {resetPreview && (<>
-          <p className="text-xs text-muted">{resetPreview.preserves} {resetPreview.terraform_hint || ''}</p>
-          {resetPreview.already_baseline ? <p className="text-ok text-sm">The lab already matches the approved baseline.</p> : <ChangeList changes={resetPreview.operations} />}
-          {resetPreview.operations.some((o) => o.op === 'set_access_key_status') && <p className="text-warn text-xs flex gap-1"><Ban size={12} />Includes re-activation of designated controlled lab credentials.</p>}
-        </>)}
-      </ConfirmDialog>
+      {reset.dialog}
     </div>
   )
 }

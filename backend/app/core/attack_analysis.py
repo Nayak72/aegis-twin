@@ -121,9 +121,16 @@ def analyze(g: nx.MultiDiGraph, start_nodes: list[str], observed_resources: set[
     }
 
 
-def path_elements(analysis: dict) -> tuple[set[str], set[tuple]]:
+def path_elements(analysis: dict) -> tuple[set[str], set[str]]:
+    """Nodes and exact edge IDs (``source|TYPE|target``) on attack paths.
+
+    Edges are identified by id + relationship type, never by (source, target) alone, so parallel non-attack edges
+    between the same nodes (RUNS_AS, REQUIRES) are never highlighted by an attack hop.
+    """
     nodes, edges = set(), set()
     for p in analysis.get("paths", []):
         nodes.update(p["nodes"])
-        edges.update(zip(p["nodes"], p["nodes"][1:]))
+        for hop in p.get("hops", []):
+            for t in hop.get("edge_types", []):
+                edges.add(f"{hop['from']}|{t}|{hop['to']}")
     return nodes, edges

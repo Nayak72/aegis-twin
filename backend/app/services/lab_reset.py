@@ -44,7 +44,17 @@ def preview(rt: Runtime, reactivate_keys: bool = True) -> dict:
             "dry_run": rt.settings.dry_run and not rt.settings.is_fixture,
             "terraform_hint": None if rt.settings.is_fixture else
             "Also run `terraform plan` in terraform/ to review drift of Terraform-managed baseline resources.",
-            "preserves": "Incident, event, simulation and verification history is preserved."}
+            "preserves": "Incident, event, simulation and verification history is preserved; the active scenario run is archived.",
+            "active_run": _active_run_summary(),
+            "never_runs": "terraform destroy is never run automatically."}
+
+
+def _active_run_summary() -> dict | None:
+    from . import scenario_workspace
+
+    with session_scope() as db:
+        row = scenario_workspace._active_row(db)
+        return scenario_workspace.run_dict(row) if row else None
 
 
 def execute(rt: Runtime, req: ResetRequest) -> dict:
@@ -81,6 +91,10 @@ def execute(rt: Runtime, req: ResetRequest) -> dict:
         after = rt.environment(fresh=True)
         remaining = reset_ops(after, rt.lab, reactivate)
         baseline_ok = not remaining
+        from . import scenario_workspace
+
+        archived = None if dry else scenario_workspace.on_reset(rt, after, baseline_ok)
         return {"status": "DRY_RUN" if dry else ("SUCCEEDED" if baseline_ok else "INCOMPLETE"), "results": results,
+                "archived_run": archived, "active_scenario_cleared": bool(archived),
                 "baseline_verified": baseline_ok if not dry else None, "remaining_differences": [describe_op(o, after) for o in remaining],
                 "environment_revision": environment_revision(after)}

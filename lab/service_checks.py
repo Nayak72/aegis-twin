@@ -25,7 +25,9 @@ def classify_error(exc: Exception) -> tuple[str, str]:
     if isinstance(exc, ClientError):
         code = exc.response.get("Error", {}).get("Code", "")
         if code in DENIED:
-            return "ACCESS_DENIED", code
+            # keep AWS's explanation (which policy type denied: identity, SCP, resource, boundary...)
+            message = exc.response.get("Error", {}).get("Message", "")
+            return "ACCESS_DENIED", f"{code}: {message[:300]}" if message else code
         if code in INVALID_CRED:
             return "INVALID_CREDENTIAL", code
         if code in EXPIRED:

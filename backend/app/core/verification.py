@@ -54,18 +54,31 @@ def service_probes() -> list[dict]:
     ]
 
 
-def run_probe(adapter, spec: dict, retries: int, backoff: float) -> dict:
-    """Bounded retries (IAM propagation). Never mutates configuration to force a result."""
-    attempts = 0
+MAX_BACKOFF_SECONDS = 30.0  # cap each wait so ~10 retries cover several minutes of IAM propagation
+
+
+def run_probe(adapter, spec: dict, retries: int, backoff: float, settle_on: str | None = None) -> dict:
+    """Bounded retries (IAM propagation). Never mutates configuration to force a result.
+
+    settle_on ("contained" | "allowed", default: the probe's own expectation) is the state the change is expected to
+    produce; retries only WAIT for it, and the reported outcome is always the last one observed. While IAM changes
+    propagate, AWS endpoints can disagree (a live run saw DENIED -> ALLOWED -> DENIED), so with retries available the
+    settled state must be observed on two consecutive attempts before it is accepted - a single stale answer from an
+    endpoint the change has not reached yet must not hide a real outage or a real containment.
+    """
+    settle_on = settle_on or spec["expect"]
+    confirmations = 2 if retries > 0 else 1
+    attempts, streak = 0, 0
     while True:
         attempts += 1
         res = adapter.probe(spec)
-        wanted = (res.outcome in CONTAINED) if spec["expect"] == "contained" else (res.outcome == "ALLOWED")
-        retryable = res.outcome in {"THROTTLED", "NETWORK_ERROR"} or not wanted and res.outcome in {"ALLOWED", "ACCESS_DENIED"}
-        if wanted or not retryable or attempts > retries:
+        settled = (res.outcome in CONTAINED) if settle_on == "contained" else (res.outcome == "ALLOWED")
+        streak = streak + 1 if settled else 0
+        retryable = res.outcome in {"THROTTLED", "NETWORK_ERROR", "ALLOWED", "ACCESS_DENIED"}
+        if streak >= confirmations or not retryable or attempts > retries:
             break
         if backoff:
-            time.sleep(backoff * (2 ** (attempts - 1)))
+            time.sleep(min(backoff * (2 ** (attempts - 1)), MAX_BACKOFF_SECONDS))
     if spec["expect"] == "contained":
         status = "PASS" if res.outcome in CONTAINED else ("FAIL" if res.outcome in ("ALLOWED", "FUNCTION_ERROR") else "UNKNOWN")
         if res.outcome == "FUNCTION_ERROR":
@@ -86,8 +99,14 @@ def verify(adapter, env_after: Environment, ctx: IncidentContext, before: dict, 
 
     # 2. security probes with controlled identities
     sec = [run_probe(adapter, p, retries, backoff) for p in dangerous_probes(before, ctx)]
-    # 3. legitimate service probes with the intended identities
-    svc = [run_probe(adapter, p, retries, backoff) for p in service_probes()]
+    # 3. legitimate service probes with the intended identities. A service the simulation predicts the change will
+    # break is given time for the change to propagate (settle on "contained") before it is judged; one that should
+    # keep working settles on "allowed". Either way the last observed outcome is what is reported.
+    predicted_broken_names = set((predicted or {}).get("services_affected") or [])
+    service_names = {s.id: s.name for s in env_after.services}
+    svc = [run_probe(adapter, p, retries, backoff,
+                     settle_on="contained" if service_names.get(p["service"], p["service"]) in predicted_broken_names else "allowed")
+           for p in service_probes()]
 
     if any(p["status"] == "FAIL" for p in sec) or actual_after:
         security_status = "FAIL"

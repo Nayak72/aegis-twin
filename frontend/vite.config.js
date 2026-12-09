@@ -6,6 +6,7 @@ import tailwindcss from '@tailwindcss/vite'
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   build: { chunkSizeWarningLimit: 1600 },
+  test: { environment: 'jsdom', setupFiles: ['./src/test/setup.js'], globals: true },
   server: {
     host: 'localhost',
     port: 5173,

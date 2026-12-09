@@ -1,257 +1,158 @@
-import { ArrowRight, Eye, FlaskConical, ListFilter, Play, RotateCcw } from 'lucide-react'
-import { useState } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { ChevronRight, ExternalLink } from 'lucide-react'
+import { useMemo, useState } from 'react'
 import { api } from '../api/client'
-import EventTable from '../components/EventTable'
-import { incidentLabel } from '../components/IncidentPicker'
-import SeverityBadge from '../components/SeverityBadge'
-import { Button, Card, ChangeList, ConfirmDialog, EmptyState, ErrorBox, IncidentStatus, Loading, PageHeader, Pill, SourceBadge, fmtTime } from '../components/ui'
-import { useApp } from '../context/AppContext'
+import EvidenceTimeline from '../components/intelligence/EvidenceTimeline'
+import { scenarioNumber, scenarioServices, shortTitle } from '../components/scenarios/meta'
+import { NeedsRun, useScenario } from '../components/scenarios/workspace'
+import { DataSource, EmptyState, ErrorState, LifecycleStatus, Mono, SkeletonRows, StatusDot, Tabs, Tag, cx, fmtTime } from '../components/ui'
 import { useApi } from '../hooks/usePolling'
 
-const SERVICES = ['', 's3', 'dynamodb', 'lambda', 'iam', 'sts']
+const SEV_TONE = { Critical: 'bad', High: 'bad', Medium: 'warn', Low: 'neutral' }
+
+function Th({ children, className }) { return <th scope="col" className={cx('py-2 pr-4 font-medium text-left', className)}>{children}</th> }
 
 export default function ThreatIntelligence() {
-  const [params, setParams] = useSearchParams()
-  const tab = params.get('tab') || 'incidents'
-  const { status, tick, bump, notify, selectedIncident, setSelectedIncident } = useApp()
-  const [filters, setFilters] = useState({ service: '', outcome: '', data_source: '', severity: '', status: '' })
-  const events = useApi(() => api.events({ limit: 200, service: filters.service, outcome: filters.outcome, data_source: filters.data_source }),
-    [tick, filters.service, filters.outcome, filters.data_source], 4000)
-  const incidents = useApi(() => api.incidents({ severity: filters.severity, status: filters.status }), [tick, filters.severity, filters.status], 4000)
-  const scenarios = useApi(() => api.scenarios(), [])
-  const [preview, setPreview] = useState(null)
-  const [busy, setBusy] = useState(null)
-  const [showClosed, setShowClosed] = useState(false)
+  const { scenario, scenarioId, workspace, runId, status, environment } = useScenario()
+  const ev = useApi((s) => api.evidence(scenarioId, runId, s), [scenarioId, runId], 6000, { enabled: !!scenarioId })
+  const rules = useApi((s) => api.threatRules(s), ['rules'])
+  const health = useApi((s) => api.monitoringHealth(s), ['health'], 20000)
+  const [tab, setTab] = useState('evidence')
+  const [showUnclassified, setShowUnclassified] = useState(false)
+  const inc = ev.data?.incident
+  const draft = inc?.evidence
+  const related = useMemo(() => new Set(draft?.supporting_event_ids || []), [draft])
+  const triggered = useMemo(() => {
+    const byRule = {}
+    for (const e of draft?.evidence || []) (byRule[e.rule] ||= []).push(e)
+    return byRule
+  }, [draft])
+  const ruleDefs = rules.data?.rules?.rules || []
+  const weights = rules.data?.rules?.evidence_weights || {}
+  const mon = status?.monitoring
+  const indicators = draft?.evidence || []
 
-  const setF = (k) => (e) => setFilters((f) => ({ ...f, [k]: e.target.value }))
-  const fixture = status?.mode === 'fixture'
-
-  const doPreview = async (sc) => {
-    setBusy(sc.id)
-    try { setPreview(await api.previewScenario(sc.id)) } catch (e) { notify(e.message, 'error') } finally { setBusy(null) }
-  }
-  const doRun = async (approver) => {
-    const sc = preview.scenario
-    setBusy('run')
-    try {
-      const r = await api.runScenario(sc.id, fixture ? {} : { operation_token: preview.operation_token, approved_by: approver, acknowledge: true })
-      if (r.status === 'DRY_RUN') notify('Dry-run: no AWS changes were made. Set AEGIS_DRY_RUN=false for a live lab run.', 'warn')
-      else if (fixture) notify(`Scenario ${sc.number}: ${r.stored} fixture events, ${r.incidents_created.length} incident(s) created`, 'success')
-      else notify('Scenario executed in the AWS lab. Events arrive via CloudTrail → EventBridge → SQS within minutes.', 'success')
-      if (r.incidents_created?.[0]) { setSelectedIncident(r.incidents_created[0]); setParams({ tab: 'incidents' }) }
-      setPreview(null)
-      bump()
-    } catch (e) { notify(e.message, 'error') } finally { setBusy(null) }
-  }
-  const replay = async (dataset) => {
-    setBusy(dataset)
-    try {
-      const r = await api.replay(dataset)
-      notify(`Replayed ${dataset}: ${r.stored} events (${r.data_source}), ${r.incidents_created.length} incident(s) created`, r.incidents_created.length ? 'warn' : 'success')
-      bump()
-    } catch (e) { notify(e.message, 'error') } finally { setBusy(null) }
-  }
-
-  return (
-    <div className="space-y-4">
-      <PageHeader title="Threat Intelligence" description="Collection → processing → analysis → dissemination. CloudTrail-format events are normalized, deduplicated and evaluated by six deterministic rules, correlated per identity, scored and mapped to MITRE ATT&CK.">
-        <details className="relative">
-          <summary className="cursor-pointer list-none rounded-lg border border-line bg-side px-3 py-1.5 text-sm text-muted hover:text-fg">Demo fallback ▾</summary>
-          <div className="absolute right-0 z-30 mt-1 w-80 rounded-lg border border-line bg-card p-3 text-xs space-y-2 shadow-xl">
-            <p className="text-muted">Replay recorded events only (no configuration change), labelled <b>{fixture ? 'fixture' : 'replay'}</b>. {fixture ? '' : 'Use only if live CloudTrail delivery is delayed during a demo – it does not change AWS.'}</p>
-            <div className="flex flex-wrap gap-1.5">
-              {[['normal', 'Normal baseline'], ...(scenarios.data || []).map((s) => [`scenario_${s.number}`, `Scenario ${s.number}`])].map(([k, l]) => (
-                <Button key={k} className="!px-2 !py-1 !text-xs" icon={RotateCcw} loading={busy === k} onClick={() => replay(k)}>{l}</Button>))}
-            </div>
-          </div>
-        </details>
-      </PageHeader>
-
-      <Card title="Controlled incident scenarios" subtitle={fixture ? 'Fixture mode – changes only the simulated lab state; events are labelled FIXTURE.' : 'AWS mode – preview shows the exact lab-only changes; execution requires approval and is blocked while dry-run is enabled.'}>
-        <div className="grid md:grid-cols-2 xl:grid-cols-4 gap-3">
-          {(scenarios.data || []).map((sc) => (
-            <div key={sc.id} className="rounded-lg border border-line bg-side p-3 flex flex-col gap-2">
-              <div className="flex items-center justify-between"><Pill>Scenario {sc.number}</Pill><Pill>{sc.affected_identity}</Pill></div>
-              <div className="text-sm font-medium">{sc.title}</div>
-              <p className="text-xs text-muted flex-1">{sc.description}</p>
-              <p className="text-[11px] text-muted">Critical targets: {sc.critical_targets.join(', ')}</p>
-              <div className="flex gap-2">
-                <Button icon={Eye} loading={busy === sc.id} onClick={() => doPreview(sc)}>Preview & run</Button>
-              </div>
-            </div>
-          ))}
-        </div>
-      </Card>
-
-      <div className="flex gap-1 border-b border-line">
-        {[['incidents', 'Detected incidents'], ['events', 'Live security events']].map(([k, l]) => (
-          <button key={k} onClick={() => setParams({ tab: k })} className={`px-4 py-2 text-sm border-b-2 -mb-px ${tab === k ? 'border-accent text-fg' : 'border-transparent text-muted hover:text-fg'}`}>{l}</button>
-        ))}
-      </div>
-
-      <div className="flex flex-wrap gap-2 items-center text-xs">
-        <ListFilter size={14} className="text-muted" />
-        {tab === 'events' ? (<>
-          <Sel value={filters.service} onChange={setF('service')} options={SERVICES} label="AWS service" />
-          <Sel value={filters.outcome} onChange={setF('outcome')} options={['', 'success', 'denied', 'failure']} label="Outcome" />
-          <Sel value={filters.data_source} onChange={setF('data_source')} options={['', 'fixture', 'replay', 'live']} label="Data source" />
-        </>) : (<>
-          <Sel value={filters.severity} onChange={setF('severity')} options={['', 'High', 'Medium', 'Low']} label="Severity" />
-          <Sel value={filters.status} onChange={setF('status')} options={['', 'DETECTED', 'ANALYZED', 'SIMULATED', 'APPROVED', 'EXECUTED', 'VERIFIED', 'PARTIALLY_CONTAINED', 'FAILED', 'ROLLED_BACK', 'CLOSED']} label="Status" />
-        </>)}
-      </div>
-
-      {tab === 'events' ? (
-        <Card title={`Security events (${events.data?.total ?? 0})`} subtitle="Newest first · polled every 4 s">
-          <ErrorBox error={events.error} />
-          {events.loading && !events.data ? <Loading /> : <EventTable events={events.data?.items} />}
-        </Card>
-      ) : (
-        <div className="grid xl:grid-cols-5 gap-4">
-          <Card title="Incidents" className="xl:col-span-2" actions={<label className="text-xs text-muted flex items-center gap-1"><input type="checkbox" checked={showClosed} onChange={(e) => setShowClosed(e.target.checked)} />show closed</label>}>
-            {incidents.loading && !incidents.data ? <Loading /> : incidents.data?.length ? (
-              <ul className="divide-y divide-line">
-                {incidents.data.filter((i) => showClosed || i.status !== 'CLOSED').map((i) => (
-                  <li key={i.id}>
-                    <button onClick={() => setSelectedIncident(i.id)} className={`w-full text-left py-2.5 px-2 rounded-md ${selectedIncident === i.id ? 'bg-accent/10' : 'hover:bg-side'}`}>
-                      <div className="flex items-center gap-2"><SeverityBadge severity={i.severity} score={i.severity_score} /><IncidentStatus status={i.status} /><span className="text-[11px] text-muted ml-auto">{fmtTime(i.detected_at)}</span></div>
-                      <div className="text-sm font-medium mt-1">{incidentLabel(i).split(' · ').filter((p, n, a) => n !== a.length - 1 && !['High', 'Medium', 'Low'].includes(p)).join(' · ')}</div>
-                      <div className="text-xs text-muted">{i.affected_identity} · {i.rules?.join(', ')} · {i.mitre.join(', ') || 'no technique'}</div>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            ) : <EmptyState title="No incidents">Run a scenario to generate controlled activity.</EmptyState>}
-          </Card>
-          <div className="xl:col-span-3">{selectedIncident ? <IncidentDetail id={selectedIncident} /> : <Card><EmptyState title="Select an incident to see its evidence" /></Card>}</div>
-        </div>
-      )}
-
-      <ConfirmDialog open={!!preview} title={`Run scenario: ${preview?.scenario?.title || ''}`} danger={!fixture}
-        confirmLabel={fixture ? 'Run fixture scenario' : preview?.dry_run ? 'Run (dry-run – no changes)' : 'Apply lab change & run activity'}
-        requireName={!fixture} busy={busy === 'run'} onCancel={() => setPreview(null)} onConfirm={doRun}>
-        {preview && (<>
-          <p className="text-muted">{preview.scenario.description}</p>
-          <p className="text-warn text-xs">{preview.warning}</p>
-          <h4 className="font-medium">Planned configuration changes</h4>
-          <ChangeList changes={preview.planned_changes} />
-          <h4 className="font-medium">Controlled activity</h4>
-          <ul className="text-xs text-muted list-disc pl-5">{preview.activity.map((a, i) => <li key={i}>{a.identity} identity: {a.call} {a.keys?.join(', ') || a.customer_ids?.join(', ') || ''}</li>)}</ul>
-          <p className="text-xs text-muted">Mode: {preview.mode}{preview.dry_run ? ' (dry-run)' : ''} · environment revision {preview.environment_revision}</p>
-        </>)}
-      </ConfirmDialog>
-    </div>
-  )
-}
-
-function Sel({ value, onChange, options, label }) {
-  return (
-    <select value={value} onChange={onChange} aria-label={label} className="rounded-md bg-card border border-line px-2 py-1">
-      {options.map((o) => <option key={o} value={o}>{o || `Any ${label.toLowerCase()}`}</option>)}
-    </select>
-  )
-}
-
-function IncidentDetail({ id }) {
-  const { tick, bump, notify } = useApp()
-  const nav = useNavigate()
-  const inc = useApi(() => api.incident(id), [id, tick], 5000)
-  const [busy, setBusy] = useState(false)
-  if (inc.error) return <ErrorBox error={inc.error} title="Incident not found" />
-  if (!inc.data) return <Loading />
-  const d = inc.data
-  const ev = d.evidence
-  const analyze = async () => {
-    setBusy(true)
-    try { await api.analyze(id); notify('Attack paths computed', 'success'); bump(); nav('/simulator') } catch (e) { notify(e.message, 'error') } finally { setBusy(false) }
-  }
-  return (
-    <div className="space-y-4">
-      <Card title={`#${d.id} ${d.title}`} subtitle={ev.classification}
-        actions={<Button variant="primary" icon={FlaskConical} loading={busy} onClick={analyze} disabled={['EXECUTED', 'VERIFIED', 'CLOSED'].includes(d.status)}>Analyze incident</Button>}>
-        <div className="flex flex-wrap gap-2 items-center text-xs mb-3">
-          <SeverityBadge severity={d.severity} score={d.severity_score} /><IncidentStatus status={d.status} />
-          <Pill>affected: {d.affected_identity}</Pill><Pill>confidence: {ev.confidence}</Pill><Pill>mode: {d.mode}</Pill>
-          <Pill>detected {fmtTime(d.detected_at)}</Pill>
-        </div>
-        <p className="text-xs text-muted mb-3">{ev.note}</p>
-        {d.analysis.superseded && <p className="text-xs text-warn mb-3">Superseded: {d.analysis.superseded.reason}.</p>}
-        <div className="grid md:grid-cols-2 gap-4 text-sm">
-          <div>
-            <h4 className="text-xs uppercase text-muted mb-1.5">Indicators & detection explanation</h4>
-            <ul className="space-y-1.5 text-xs">{ev.evidence.map((e, i) => (
-              <li key={i} className="flex gap-2"><Pill className="text-accent2 shrink-0">{e.rule}</Pill><span>{e.description}</span></li>))}
-            </ul>
-          </div>
-          <div className="space-y-3">
-            <div>
-              <h4 className="text-xs uppercase text-muted mb-1.5">MITRE ATT&CK mapping</h4>
-              {d.mitre.length ? d.mitre.map((m) => (
-                <div key={m.id} className="text-xs mb-2">
-                  <a href={m.url} target="_blank" rel="noreferrer" className="text-accent2 font-medium">{m.id} {m.name}</a>
-                  <span className="text-muted"> · {m.basis} · {m.tactics.join(', ')}</span>
-                  <p className="text-muted">{m.justification}</p>
-                </div>)) : <p className="text-xs text-muted">No technique mapped.</p>}
-            </div>
-            <div className="text-xs space-y-1">
-              <div><span className="text-muted">Observed actors: </span>{ev.observed_actors.join(', ')}</div>
-              <div><span className="text-muted">Related resources: </span>{ev.target_resources.join(', ') || '—'}</div>
-              {ev.sessions.length > 0 && <div><span className="text-muted">Known role sessions: </span>{ev.sessions.map((s) => `${s.role_id} (issued ${fmtTime(s.issued_at)})`).join('; ')}</div>}
-            </div>
-            <div>
-              <h4 className="text-xs uppercase text-muted mb-1">Recommended investigation</h4>
-              <ul className="list-disc pl-4 text-xs text-muted">{ev.recommended_investigation.map((s, i) => <li key={i}>{s}</li>)}</ul>
-            </div>
-            <AnalystFeedback incident={d} />
-          </div>
-        </div>
-      </Card>
-      <Card title="Evidence timeline" subtitle={`${ev.timeline.length} supporting events`}>
-        <ol className="relative border-l border-line ml-2 space-y-2">
-          {ev.timeline.map((t) => (
-            <li key={t.event_id} className="ml-4 text-xs">
-              <span className={`absolute -left-[5px] mt-1 w-2.5 h-2.5 rounded-full ${t.outcome === 'success' ? 'bg-ok' : t.outcome === 'denied' ? 'bg-bad' : 'bg-warn'}`} />
-              <span className="text-muted">{fmtTime(t.time)}</span> · <b>{t.service}:{t.event_name}</b> by {t.actor}{t.session ? ` (session ${t.session})` : ''} → {(t.targets || []).join(', ') || '—'} · <span>{t.outcome}</span> <SourceBadge source={t.data_source} />
-            </li>
-          ))}
-        </ol>
-        {d.status !== 'DETECTED' && <button onClick={() => nav('/simulator')} className="mt-3 text-xs text-accent2 flex items-center gap-1">Continue in containment simulator <ArrowRight size={12} /></button>}
-      </Card>
-    </div>
-  )
-}
-
-const DISPOSITIONS = [['true_positive', 'True positive'], ['benign_true_positive', 'Benign (expected)'], ['false_positive', 'False positive']]
-
-// Feedback stage of the threat-intelligence lifecycle: analyst disposition feeds rule-refinement suggestions.
-function AnalystFeedback({ incident }) {
-  const { bump, notify } = useApp()
-  const [analyst, setAnalyst] = useState('')
-  const [notes, setNotes] = useState('')
-  const [busy, setBusy] = useState(null)
-  const [showClosed, setShowClosed] = useState(false)
-  const history = incident.analysis.analyst_feedback || []
-  const latest = history[history.length - 1]
-  const send = async (disposition) => {
-    setBusy(disposition)
-    try {
-      await api.feedback(incident.id, { disposition, analyst: analyst.trim(), notes })
-      notify('Analyst feedback recorded', 'success'); setNotes(''); bump()
-    } catch (e) { notify(e.message, 'error') } finally { setBusy(null) }
-  }
   return (
     <div>
-      <h4 className="text-xs uppercase text-muted mb-1">Analyst feedback</h4>
-      {latest && <p className="text-xs mb-1.5">Latest: <b>{latest.disposition.replaceAll('_', ' ')}</b> by {latest.analyst}{latest.notes ? ` – ${latest.notes}` : ''}</p>}
-      <div className="flex flex-wrap gap-1.5 mb-1.5">
-        <input value={analyst} onChange={(e) => setAnalyst(e.target.value)} placeholder="Analyst" aria-label="Analyst name"
-          className="rounded-md bg-side border border-line px-2 py-1 text-xs w-28" />
-        <input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Notes (optional)" aria-label="Feedback notes"
-          className="rounded-md bg-side border border-line px-2 py-1 text-xs flex-1 min-w-32" />
+      <div className="flex flex-wrap items-end justify-between gap-3 mb-5">
+        <div className="min-w-0">
+          <div className="t-meta mb-1">Scenario {scenarioNumber(scenario)} · {shortTitle(scenario)}</div>
+          <h1 className="t-title">Threat Intelligence</h1>
+        </div>
+        <LifecycleStatus status={workspace?.status} />
       </div>
-      <div className="flex flex-wrap gap-1.5">
-        {DISPOSITIONS.map(([k, l]) => <Button key={k} className="!px-2 !py-1 !text-xs" disabled={!analyst.trim()} loading={busy === k} onClick={() => send(k)}>{l}</Button>)}
+      <ErrorState error={ev.error} title="Evidence request failed" stale={!!ev.data} />
+      <NeedsRun workspace={workspace} scenario={scenario} what="detection evidence">
+        {ev.loading && !ev.data ? <SkeletonRows rows={5} /> : !inc ? (
+          <EmptyState title="No threat evidence has been received">
+            Nothing is attributed to run <span className="mono">{runId}</span> yet. {status?.mode === 'aws' ? 'Live events arrive through CloudTrail → EventBridge → SQS, usually within minutes.' : 'Fixture runs replay their recorded events immediately.'}
+          </EmptyState>
+        ) : (
+          <>
+            {/* Header facts */}
+            <dl className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-x-6 gap-y-3 border-y border-line py-3 mb-5 text-xs">
+              {[
+                ['Affected identity', <Mono key="i" copy>{inc.affected_identity}</Mono>],
+                ['Severity', <StatusDot key="s" tone={SEV_TONE[inc.severity] || 'neutral'}>{inc.severity} · <span className="num">{inc.severity_score}</span></StatusDot>],
+                ['Confidence', draft.confidence ?? '—'],
+                ['Classification', draft.classification],
+                ['Supporting events', <span key="n" className="num">{related.size}</span>],
+                ['Detected', <span key="d" className="mono">{fmtTime(inc.detected_at)}</span>],
+              ].map(([k, v]) => <div key={k} className="min-w-0"><dt className="t-meta">{k}</dt><dd className="mt-0.5 text-fg2 truncate">{v}</dd></div>)}
+            </dl>
+
+            {/* Overview: facts only, from the detection draft */}
+            <section className="mb-6 max-w-4xl" aria-labelledby="ti-overview">
+              <h2 id="ti-overview" className="t-h3 mb-1.5">{inc.title}</h2>
+              <ul className="text-[13px] text-fg2 space-y-1 list-disc pl-4 marker:text-disabled">
+                <li>Identity <span className="mono">{inc.affected_identity}</span>; observed actors {draft.observed_actors?.map((a) => <span key={a} className="mono">{a} </span>)}</li>
+                <li>Services involved: {scenarioServices(scenario, environment).join(', ')}; related resources {draft.target_resources?.length ? draft.target_resources.map((r) => <span key={r} className="mono">{r} </span>) : '—'}</li>
+                {draft.observed_critical_access?.length > 0 && <li>Critical assets accessed in evidence: {draft.observed_critical_access.map((r) => <span key={r} className="mono text-bad">{r} </span>)}</li>}
+                <li>Evidence is {status?.mode === 'fixture' ? 'replayed from recorded CloudTrail-format fixtures' : 'observed from CloudTrail'}; reachability beyond it is modelled on the Analysis page, not proven.</li>
+                {ev.data.related_incidents.length > 0 && <li>{ev.data.related_incidents.length} follow-up detection(s) are attached to this run as evidence only.</li>}
+              </ul>
+              {draft.note && <p className="t-meta mt-2">{draft.note}</p>}
+            </section>
+
+            <Tabs label="Intelligence" value={tab} onChange={setTab} className="mb-4" tabs={[
+              { value: 'evidence', label: 'Evidence', count: ev.data.events.length },
+              { value: 'indicators', label: 'Indicators', count: indicators.length },
+              { value: 'rules', label: 'Detection rules', count: Object.keys(triggered).length },
+              { value: 'mitre', label: 'ATT&CK mapping', count: inc.mitre?.length || 0 },
+            ]} />
+
+            <div className="fade-enter" key={tab}>
+              {tab === 'evidence' && <EvidenceTimeline events={ev.data.events} related={related} empty="No events attributed to this run." />}
+              {tab === 'indicators' && (indicators.length ? (
+                <div className="overflow-x-auto"><table className="w-full text-xs">
+                  <thead className="text-muted border-b border-line"><tr><Th>Rule</Th><Th>Indicator</Th><Th>Type</Th><Th>Supporting event</Th><Th>First observed</Th><Th>Relevance</Th></tr></thead>
+                  <tbody>{indicators.map((e, i) => (
+                    <tr key={i} className="border-b border-line-subtle align-top">
+                      <td className="py-2 pr-4 mono">{e.rule}</td>
+                      <td className="py-2 pr-4 text-fg2 max-w-[420px]">{e.description}</td>
+                      <td className="py-2 pr-4 text-muted">{e.category}</td>
+                      <td className="py-2 pr-4 mono text-muted max-w-[200px] truncate" title={e.event_id}>{e.event_id || '—'}</td>
+                      <td className="py-2 pr-4 mono text-muted whitespace-nowrap">{e.time ? fmtTime(e.time) : '—'}</td>
+                      <td className="py-2 pr-4">{e.authorized_actor ? <StatusDot tone="neutral">Authorized actor</StatusDot> : e.category === 'known_bad_indicator' ? <StatusDot tone="bad">Known-bad match</StatusDot> : <StatusDot tone="warn">Suspicious, unconfirmed</StatusDot>}</td>
+                    </tr>))}</tbody>
+                </table></div>
+              ) : <EmptyState title="No indicators" compact />)}
+              {tab === 'rules' && (
+                <div className="overflow-x-auto"><table className="w-full text-xs">
+                  <thead className="text-muted border-b border-line"><tr><Th>Rule</Th><Th>Name</Th><Th className="hidden lg:table-cell">Condition</Th><Th>Triggered</Th><Th>Weight</Th></tr></thead>
+                  <tbody>{ruleDefs.map((r) => {
+                    const hits = triggered[r.id] || []
+                    return (
+                      <tr key={r.id} className={cx('border-b border-line-subtle align-top', !hits.length && 'text-muted')}>
+                        <td className="py-2 pr-4 mono">{r.id}</td>
+                        <td className="py-2 pr-4 font-medium text-fg2">{r.name}</td>
+                        <td className="py-2 pr-4 hidden lg:table-cell max-w-[480px]">{r.description}</td>
+                        <td className="py-2 pr-4">{hits.length ? <StatusDot tone="bad">{hits.length} item{hits.length > 1 ? 's' : ''}</StatusDot> : 'No'}</td>
+                        <td className="py-2 pr-4 num">{weights[r.evidence] ?? '—'}</td>
+                      </tr>
+                    )
+                  })}</tbody>
+                </table></div>
+              )}
+              {tab === 'mitre' && (inc.mitre?.length ? (
+                <ul className="divide-y divide-line-subtle border-y border-line-subtle">{inc.mitre.map((m) => (
+                  <li key={m.id} className="grid md:grid-cols-[110px_1fr] gap-x-4 gap-y-1 py-3 text-xs">
+                    <span className="mono text-fg">{m.id}</span>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2"><span className="font-medium text-[13px]">{m.name}</span><Tag>{m.basis}</Tag>
+                        {m.url && <a href={m.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-muted hover:text-fg">ATT&CK <ExternalLink size={11} /></a>}</div>
+                      <div className="t-meta mt-0.5">{m.tactics?.join(' · ')}</div>
+                      <p className="text-fg2 mt-1">{m.justification}</p>
+                    </div>
+                  </li>))}</ul>
+              ) : <EmptyState title="No technique mapped" compact />)}
+            </div>
+          </>
+        )}
+      </NeedsRun>
+
+      <div className="grid lg:grid-cols-2 gap-8 mt-8">
+        <section aria-labelledby="mon-title">
+          <h2 id="mon-title" className="t-h3 mb-2">Monitoring</h2>
+          <dl className="text-xs divide-y divide-line-subtle border-y border-line-subtle">
+            {[
+              ['Source', mon ? <StatusDot tone={mon.connected ? 'ok' : 'warn'}>{mon.source}</StatusDot> : '—'],
+              ['Delivery', status?.mode === 'fixture' ? <DataSource source="fixture" /> : 'CloudTrail → EventBridge → SQS'],
+              ['Last event', mon?.last_event_time ? <span className="mono">{fmtTime(mon.last_event_time)}</span> : 'None'],
+              ['Last processed', mon?.last_received_at ? <span className="mono">{fmtTime(mon.last_received_at)}</span> : 'None'],
+              ['Events ingested', <span key="n" className="num">{mon?.events_ingested ?? 0}</span>],
+              ...((health.data?.checks || []).map((c) => [c.name || c.check, <StatusDot key="c" tone={c.ok ? 'ok' : 'bad'}>{c.detail || c.message}</StatusDot>])),
+            ].map(([k, v]) => <div key={k} className="grid grid-cols-[130px_1fr] gap-3 py-2"><dt className="text-muted">{k}</dt><dd className="text-fg2 min-w-0">{v}</dd></div>)}
+          </dl>
+          {mon?.note && <p className="t-meta mt-2">{mon.note}</p>}
+        </section>
+        <section aria-labelledby="unc-title">
+          <button type="button" onClick={() => setShowUnclassified(!showUnclassified)} aria-expanded={showUnclassified} className="flex items-center gap-1.5 t-h3 mb-2 hover:text-fg2">
+            <ChevronRight size={14} className={showUnclassified ? 'rotate-90' : ''} aria-hidden /><span id="unc-title">Unclassified activity</span>
+            <span className="t-meta num">{ev.data?.unclassified_events?.length ?? 0}</span>
+          </button>
+          <p className="t-meta mb-2">Events outside any scenario run and not part of a detection. Kept for audit; they never create a workspace.</p>
+          {showUnclassified && <EvidenceTimeline events={ev.data?.unclassified_events || []} empty="No unclassified events." pageSize={25} />}
+        </section>
       </div>
     </div>
   )

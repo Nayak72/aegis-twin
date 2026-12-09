@@ -1,170 +1,162 @@
-import { ArrowRight, FlaskConical, Radar } from 'lucide-react'
+import { ArrowRight, FlaskConical, Star } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { api } from '../api/client'
-import CloudGraph from '../components/CloudGraph'
-import IncidentPicker from '../components/IncidentPicker'
-import StrategyTable from '../components/StrategyTable'
-import { Button, Card, ChangeList, EmptyState, ErrorBox, IncidentStatus, Loading, PageHeader, Pill, pct } from '../components/ui'
+import GraphChangeSummary from '../components/graph/GraphChangeSummary'
+import GraphComparison from '../components/graph/GraphComparison'
+import GraphInspector from '../components/graph/GraphInspector'
+import GraphLegend from '../components/graph/GraphLegend'
+import { displayName } from '../components/graph/graphStyles'
+import { scenarioNumber, shortTitle } from '../components/scenarios/meta'
+import { NeedsRun, useScenario } from '../components/scenarios/workspace'
+import { Bar, Button, EmptyState, ErrorState, LifecycleStatus, Notice, SectionTitle, SkeletonRows, StatusDot, cx, pct } from '../components/ui'
 import { useApp } from '../context/AppContext'
 import { useApi } from '../hooks/usePolling'
 
-// Mirrors the backend incident state machine: actions are only offered where they are allowed.
-const CAN_ANALYZE = ['DETECTED', 'ANALYZED', 'SIMULATED', 'APPROVED', 'PARTIALLY_CONTAINED', 'FAILED', 'ROLLED_BACK']
-const CAN_SIMULATE = ['ANALYZED', 'SIMULATED', 'APPROVED', 'PARTIALLY_CONTAINED', 'FAILED', 'ROLLED_BACK']
-const tooltipStyle = { background: '#111827', border: '1px solid #263244', borderRadius: 8, fontSize: 12, color: '#F1F5F9' }
+const SIMULATABLE = new Set(['ANALYZED', 'SIMULATED', 'APPROVED', 'PARTIALLY_CONTAINED', 'FAILED', 'ROLLED_BACK'])
+const SVC_TONE = { operational: 'ok', degraded: 'warn', unavailable: 'bad', stopped: 'off', unknown: 'warn' }
+
+export function StrategyTable({ results, selected, onSelect }) {
+  const onKey = (e, id) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelect(id) } }
+  return (
+    <div className="overflow-x-auto border border-line rounded-lg bg-panel">
+      <table className="w-full text-xs" aria-label="Containment strategies">
+        <thead className="text-muted text-left border-b border-line-subtle"><tr>
+          <th scope="col" className="py-2 pl-4 pr-3 font-medium">Strategy</th>
+          <th scope="col" className="pr-3 font-medium text-right w-[150px]">Risk reduction</th>
+          <th scope="col" className="pr-3 font-medium text-right w-[150px]">Disruption</th>
+          <th scope="col" className="pr-3 font-medium hidden lg:table-cell">Remaining critical</th>
+          <th scope="col" className="pr-3 font-medium text-right whitespace-nowrap">Cost S</th>
+          <th scope="col" className="pr-4 font-medium hidden md:table-cell">Applicability</th>
+        </tr></thead>
+        <tbody>
+          {results.map((r) => (
+            <tr key={r.strategy_id} tabIndex={0} aria-selected={selected === r.strategy_id} onClick={() => onSelect(r.strategy_id)} onKeyDown={(e) => onKey(e, r.strategy_id)}
+              className={cx('border-b border-line-subtle last:border-0 cursor-pointer outline-none focus-visible:bg-hover transition-colors transition-std',
+                selected === r.strategy_id ? 'bg-selected' : 'hover:bg-hover/60', !r.applicability.applicable && 'text-muted')}>
+              <td className="py-2.5 pl-4 pr-3">
+                <div className="flex items-center gap-1.5 font-medium text-[13px] text-fg">{r.recommended && <Star size={12} className="text-accent fill-accent shrink-0" aria-label="Recommended" />}{r.title}</div>
+                <div className="t-meta">{r.type.replaceAll('_', ' ').toLowerCase()}{r.simulation_only ? ' · simulation only' : ''}</div>
+              </td>
+              <td className="pr-3"><div className="flex items-center gap-2 justify-end"><Bar value={r.risk_reduction} tone="ok" label={`Risk reduction ${pct(r.risk_reduction)}`} /><span className="num w-9 text-right text-fg2">{pct(r.risk_reduction)}</span></div></td>
+              <td className="pr-3"><div className="flex items-center gap-2 justify-end">{r.applicability.applicable ? <><Bar value={r.disruption} tone="warn" label={`Disruption ${pct(r.disruption)}`} /><span className="num w-9 text-right text-fg2">{pct(r.disruption)}</span></> : <span className="text-muted">n/a</span>}</div></td>
+              <td className="pr-3 hidden lg:table-cell">{r.critical_after == null ? <span className="text-muted">n/a</span> : r.critical_after.length ? <span className="mono text-bad">{r.critical_after.map(displayName).join(', ')}</span> : <span className="text-fg2">None predicted</span>}</td>
+              <td className="pr-3 text-right num text-fg">{r.score == null ? '—' : r.score.toFixed(2)}</td>
+              <td className="pr-4 hidden md:table-cell">{r.execution_eligibility.eligible ? <StatusDot tone="neutral">Executable</StatusDot> : <span className="text-muted">{r.execution_eligibility.reason}</span>}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+}
 
 export default function Simulator() {
-  const { selectedIncident, selectedStrategy, setSelectedStrategy, tick, bump, notify } = useApp()
+  const { scenario, scenarioId, workspace, runId, simulationId, selectedStrategyId, setSelectedStrategyId } = useScenario()
+  const { notify, bump } = useApp()
   const nav = useNavigate()
-  const inc = useApi(() => (selectedIncident ? api.incident(selectedIncident) : Promise.resolve(null)), [selectedIncident, tick])
-  const strat = useApi(() => (selectedIncident ? api.strategies(selectedIncident).catch((e) => (e.status === 404 ? null : Promise.reject(e))) : Promise.resolve(null)), [selectedIncident, tick])
-  const [busy, setBusy] = useState(null)
-  const sim = strat.data
-
-  useEffect(() => {
-    if (sim && !sim.strategies.some((s) => s.result.strategy_id === selectedStrategy)) setSelectedStrategy(sim.recommendation.strategy_id)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sim])
-
-  const run = async (kind) => {
-    setBusy(kind)
-    try {
-      if (kind === 'analyze') await api.analyze(selectedIncident)
-      else { const r = await api.simulate(selectedIncident); setSelectedStrategy(r.recommendation.strategy_id) }
-      notify(kind === 'analyze' ? 'Attack paths recomputed from current environment' : 'Strategies simulated on independent copies', 'success')
-      bump()
-    } catch (e) { notify(e.message, 'error') } finally { setBusy(null) }
+  const [busy, setBusy] = useState(false)
+  const [selection, setSelection] = useState(null)
+  const st = useApi((s) => api.strategies(scenarioId, runId, s), [scenarioId, runId, simulationId], 0, { enabled: !!simulationId })
+  const data = st.data && st.data.simulation_id === simulationId ? st.data : null
+  const chosenId = selectedStrategyId || data?.recommendation?.strategy_id
+  const chosen = data?.strategy_results.find((r) => r.strategy_id === chosenId)
+  useEffect(() => setSelection(null), [chosenId, simulationId])
+  const canSim = workspace?.run && SIMULATABLE.has(workspace.status)
+  const run = async () => {
+    setBusy(true)
+    try { await api.simulate(scenarioId, runId); notify('Simulation complete', 'success'); bump() } catch (e) { notify(e.message, 'error') } finally { setBusy(false) }
   }
-
-  const analysis = inc.data?.analysis?.attack
-  const chosen = sim?.strategies.find((s) => s.result.strategy_id === selectedStrategy)
-  const chart = (sim?.strategies || []).filter((s) => s.applicable && s.risk_reduction !== null).map((s) => ({
-    name: s.result.title.replace(/\(.*\)/, '').trim(), risk: Math.round(s.risk_reduction * 100), disruption: Math.round(s.disruption * 100)}))
-
+  const after = chosen?.diff_overlay || chosen?.predicted_graph
+  const inspectGraph = selection?.side === 'before' ? data?.before_graph : after
+  const before = data?.strategy_results.find((r) => r.critical_before)?.critical_before || []
   return (
-    <div className="space-y-4">
-      <PageHeader title="Containment Simulator" description="Counterfactual evaluation: each strategy is applied to an independent copy of the environment, the twin is rebuilt and reachability and legitimate dependencies are recomputed. Nothing here changes the lab.">
-        <IncidentPicker />
-      </PageHeader>
-      {!selectedIncident ? <Card><EmptyState icon={Radar} title="Select an incident">Incidents are created on the Threat Intelligence page.</EmptyState></Card> : (<>
-        <ErrorBox error={inc.error || strat.error} />
-        <div className="grid lg:grid-cols-3 gap-4">
-          <Card title="Current blast radius" className="lg:col-span-2"
-            actions={<>
-              <Button onClick={() => run('analyze')} loading={busy === 'analyze'} disabled={!CAN_ANALYZE.includes(inc.data?.status)}
-                title={CAN_ANALYZE.includes(inc.data?.status) ? '' : `Not available for ${inc.data?.status} incidents`}>{analysis ? 'Re-analyze' : 'Analyze'}</Button>
-              <Button variant="primary" icon={FlaskConical} onClick={() => run('simulate')} loading={busy === 'simulate'}
-                disabled={!analysis || !CAN_SIMULATE.includes(inc.data?.status)}>Simulate strategies</Button>
-            </>}>
-            {inc.data && <div className="flex flex-wrap gap-2 mb-3 text-xs"><IncidentStatus status={inc.data.status} /><Pill>#{inc.data.id} {inc.data.title}</Pill></div>}
-            {!analysis ? <p className="text-sm text-muted">Not analyzed yet – click Analyze to compute attack paths from the current environment.</p> : (
-              <div className="grid md:grid-cols-2 gap-4 text-sm">
-                <div>
-                  <h4 className="text-xs uppercase text-muted mb-1">Starting identities</h4>
-                  <ul className="text-xs space-y-1">{analysis.start_nodes.map((s) => <li key={s.id}><b>{s.label || s.id}</b> <span className={s.usable ? 'text-bad' : 'text-muted'}>({s.reason})</span></li>)}</ul>
-                  <h4 className="text-xs uppercase text-muted mt-3 mb-1">Reachable critical assets</h4>
-                  <div className="text-2xl font-semibold text-bad">{analysis.reachable_critical.length}</div>
-                  <div className="text-xs">{analysis.reachable_critical.map((a) => <span key={a} className="mr-2">{a} <span className="text-muted">({analysis.critical_evidence[a]})</span></span>)}</div>
-                  {analysis.unknown_critical.length > 0 && <p className="text-xs text-warn mt-1">Unknown authorization: {analysis.unknown_critical.join(', ')}</p>}
-                </div>
-                <div>
-                  <h4 className="text-xs uppercase text-muted mb-1">Potential attack paths</h4>
-                  <ul className="text-xs space-y-1.5">{analysis.paths.map((p, i) => <li key={i}>{p.labels.join(' → ')} <span className="text-muted">· {p.evidence}</span></li>)}</ul>
-                  <p className="text-[11px] text-muted mt-2">{analysis.note}</p>
-                  {inc.data?.analysis?.oracle && (
-                    <div className="mt-2 text-[11px]">
-                      <span className="text-muted">Independent check (AWS IAM policy simulator): </span>
-                      {inc.data.analysis.oracle.available
-                        ? (inc.data.analysis.oracle.agreement == null ? 'no checkable hops'
-                          : <span className={inc.data.analysis.oracle.agreement === 1 ? 'text-ok' : 'text-bad'}>{Math.round(inc.data.analysis.oracle.agreement * 100)}% agreement on {inc.data.analysis.oracle.results.length} permission(s)</span>)
-                        : <span className="text-muted">{inc.data.analysis.oracle.reason}</span>}
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-          </Card>
-          <Card title="Scoring model">
-            <ul className="text-xs text-muted space-y-1.5">
-              <li><b className="text-fg">R</b> = (A0 − A1) / A0 – share of modelled critical assets no longer reachable</li>
-              <li><b className="text-fg">D</b> = Σ weights of broken services / Σ all weights (Document 8, Reporting 2)</li>
-              <li><b className="text-fg">S</b> = 0.7·(1 − R) + 0.3·D – lower is better</li>
-              <li>Unsafe, inapplicable or unknown-outcome strategies are never recommended as fully effective; ties prefer fewer modifications and restoration of approved least privilege.</li>
-            </ul>
-          </Card>
+    <div>
+      <div className="flex flex-wrap items-end justify-between gap-3 mb-5">
+        <div className="min-w-0">
+          <div className="t-meta mb-1">Scenario {scenarioNumber(scenario)} · {shortTitle(scenario)}</div>
+          <h1 className="t-title">Containment Simulator</h1>
+          <p className="text-fg2 mt-1">Security gained versus legitimate service disrupted, computed on an immutable copy of the environment.</p>
         </div>
-
-        {strat.loading && !sim ? <Loading /> : !sim ? <Card><EmptyState icon={FlaskConical} title="No simulation yet">Analyze, then simulate strategies.</EmptyState></Card> : (<>
-          {sim.stale && ['SIMULATED', 'APPROVED'].includes(inc.data?.status) && (
-            <div className="rounded-lg border border-warn/50 bg-warn/10 p-3 text-sm text-amber-200">
-              The lab configuration changed after this simulation (revision {sim.environment_revision} → {sim.current_revision}). Approval would be rejected as stale – click <b>Re-analyze</b>, then <b>Simulate strategies</b>.
-            </div>
-          )}
-          {sim.stale && !['SIMULATED', 'APPROVED'].includes(inc.data?.status) && (
-            <p className="text-xs text-muted">Historical simulation: the lab has changed since (e.g. remediation or reset), so these results describe the configuration at simulation time.</p>
-          )}
-          <Card title="Strategy comparison" subtitle={`Simulated against environment revision ${sim.environment_revision} at ${new Date(sim.created_at).toLocaleTimeString()} · click a row to review`}>
-            <StrategyTable strategies={sim.strategies} selected={selectedStrategy} onSelect={setSelectedStrategy} />
-            <div className={`mt-3 rounded-lg border p-3 text-sm ${sim.recommendation.kind === 'complete' ? 'border-ok/40 bg-ok/5' : 'border-warn/40 bg-warn/5'}`}>
-              <b>Recommendation ({sim.recommendation.kind}):</b> {sim.recommendation.explanation}
-            </div>
-          </Card>
-          <div className="grid lg:grid-cols-2 gap-4">
-            <Card title="Risk reduction vs disruption" subtitle="Applicable strategies, percent (same 0–100 scale)">
-              <div className="h-64">
-                <ResponsiveContainer>
-                  <BarChart data={chart} barGap={2} margin={{ bottom: 30 }}>
-                    <CartesianGrid stroke="#1E293B" vertical={false} />
-                    <XAxis dataKey="name" stroke="#94A3B8" fontSize={10} interval={0} angle={-15} textAnchor="end" tickLine={false} />
-                    <YAxis stroke="#94A3B8" fontSize={11} domain={[0, 100]} unit="%" tickLine={false} axisLine={false} />
-                    <Tooltip contentStyle={tooltipStyle} cursor={{ fill: '#1E293B' }} formatter={(v) => `${v}%`} />
-                    <Legend wrapperStyle={{ fontSize: 12 }} verticalAlign="top" />
-                    <Bar dataKey="risk" name="Risk reduction" fill="#3987e5" radius={[4, 4, 0, 0]} />
-                    <Bar dataKey="disruption" name="Business disruption" fill="#d95926" radius={[4, 4, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            </Card>
-            {chosen && (
-              <Card title={`Selected: ${chosen.result.title}`} subtitle={chosen.result.explanation}
-                actions={chosen.applicable && !chosen.result.simulation_only && ['SIMULATED', 'APPROVED'].includes(inc.data?.status) && !sim.stale && <Button variant="primary" icon={ArrowRight} onClick={() => nav('/remediation')}>Review for approval</Button>}>
-                <div className="grid grid-cols-3 gap-2 text-center mb-3">
-                  <div className="rounded-lg bg-side p-2"><div className="text-xs text-muted">Risk reduction</div><div className="text-lg font-semibold">{pct(chosen.risk_reduction)}</div></div>
-                  <div className="rounded-lg bg-side p-2"><div className="text-xs text-muted">Disruption</div><div className="text-lg font-semibold">{chosen.applicable ? pct(chosen.disruption) : 'n/a'}</div></div>
-                  <div className="rounded-lg bg-side p-2"><div className="text-xs text-muted">Residual critical</div><div className="text-lg font-semibold">{chosen.result.critical_after?.length ?? 'n/a'}</div></div>
+        <Button variant={simulationId ? 'secondary' : 'primary'} icon={FlaskConical} loading={busy} disabled={!canSim} onClick={run}>{simulationId ? 'Re-simulate' : 'Run simulation'}</Button>
+      </div>
+      <NeedsRun workspace={workspace} scenario={scenario} what="the simulator">
+        {!simulationId ? (
+          <EmptyState title={workspace?.analysis ? 'No simulation for this run' : 'Analysis is required before simulation'}>
+            {workspace?.analysis ? 'Run the simulation to compare containment strategies.' : 'Analyze the scenario on the Attack Analysis page first.'}
+          </EmptyState>
+        ) : (
+          <>
+            <ErrorState error={st.error} title="Strategies could not be loaded" />
+            {!data ? <SkeletonRows rows={5} /> : (
+              <>
+                <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-muted border-y border-line py-2.5 mb-5">
+                  <span>Critical exposure before <span className={cx('num font-medium', before.length ? 'text-bad' : 'text-fg2')}>{before.length}</span></span>
+                  <LifecycleStatus status={workspace.status} />
+                  <span>simulation <span className="mono text-fg2">{data.simulation_id}</span></span>
+                  <span>source revision <span className="mono text-fg2">{data.environment_revision}</span></span>
+                  <span>evaluated <span className="mono text-fg2">{data.evaluation_timestamp}</span></span>
+                  <span className="mono">S = 0.7(1 − R) + 0.3D</span>
                 </div>
-                {!chosen.applicable ? <p className="text-sm text-muted">Not applicable: {chosen.result.inapplicable_reason}</p> : (<>
-                  <div className="text-xs space-y-1 mb-3">
-                    <div><span className="text-muted">Predicted broken services: </span>{chosen.result.services_affected?.join(', ') || 'none'}</div>
-                    <div><span className="text-muted">Predicted preserved services: </span>{chosen.result.services_preserved?.join(', ') || 'none'}</div>
-                    {chosen.result.observed_usage && (
-                      <div><span className="text-muted">Observed legitimate usage: </span>
-                        {chosen.result.observed_usage.checked === 0 ? 'no history yet'
-                          : chosen.result.observed_usage.broken.length
-                            ? <span className="text-warn">{chosen.result.observed_usage.broken.length} of {chosen.result.observed_usage.checked} distinct operation(s) would be denied – {chosen.result.observed_usage.broken.join('; ')}</span>
-                            : <span className="text-ok">all {chosen.result.observed_usage.checked} observed operation(s) still allowed</span>}
-                      </div>
-                    )}
-                    <div><span className="text-muted">Residual paths: </span>{chosen.result.residual_paths?.map((p) => p.join(' → ')).join('; ') || 'none'}</div>
-                    {chosen.result.safety_warnings?.map((w, i) => <div key={i} className="text-warn">⚠ {w}</div>)}
-                  </div>
-                  <h4 className="text-xs uppercase text-muted mb-1">Planned changes</h4>
-                  <ChangeList changes={chosen.result.planned_changes} />
-                </>)}
-              </Card>
+                {data.stale && <Notice tone="warn" title="Stale simulation." className="mb-4">The environment changed since this simulation; approval is refused until you re-simulate.</Notice>}
+                <div className="grid 2xl:grid-cols-[minmax(0,1fr)_380px] gap-4 mb-6">
+                  <StrategyTable results={data.strategy_results} selected={chosenId} onSelect={setSelectedStrategyId} />
+                  <section aria-labelledby="rec-title" className="text-xs">
+                    <h2 id="rec-title" className="t-h3 mb-1.5">Recommendation</h2>
+                    <p className="text-fg2 leading-relaxed">{data.recommendation.explanation}</p>
+                  </section>
+                </div>
+                {chosen && (
+                  <>
+                    <section aria-labelledby="cmp-title" className="mb-6">
+                      <SectionTitle meta={chosen.title}><span id="cmp-title">Before vs predicted after</span></SectionTitle>
+                      {chosen.predicted_graph ? (
+                        <GraphComparison key={`${scenarioId}|${runId}|${simulationId}`} diff={chosen.graph_diff} onSelect={setSelection} selection={selection}
+                          panels={[{ graph: data.before_graph, label: 'Before containment', side: 'before', kind: 'simulation source' },
+                            { graph: after, label: 'Predicted after containment', side: 'after', kind: 'prediction — not verified' }]} />
+                      ) : <Notice tone="info" title="No predicted graph.">{chosen.applicability.reason || 'This strategy is not applicable.'}</Notice>}
+                      <div className="mt-2"><GraphLegend diff /></div>
+                    </section>
+                    <div className="grid lg:grid-cols-3 gap-6 mb-6">
+                      <section aria-labelledby="chg-title" className="min-w-0">
+                        <SectionTitle><span id="chg-title">Relationship changes</span></SectionTitle>
+                        <GraphChangeSummary diff={chosen.graph_diff} before={data.before_graph} after={after} />
+                      </section>
+                      <section aria-labelledby="svc-title" className="min-w-0">
+                        <SectionTitle><span id="svc-title">Service impact</span></SectionTitle>
+                        <table className="w-full text-xs"><thead className="text-muted text-left border-b border-line"><tr><th scope="col" className="py-1.5 font-medium">Service</th><th scope="col" className="font-medium">Before</th><th scope="col" className="font-medium">Predicted</th></tr></thead>
+                          <tbody>{chosen.service_diff.map((s) => (
+                            <tr key={s.id} className="border-b border-line-subtle"><td className="py-2 text-fg2">{s.name}</td>
+                              <td><StatusDot tone={SVC_TONE[s.before] || 'warn'}>{s.before}</StatusDot></td><td><StatusDot tone={SVC_TONE[s.after] || 'warn'}>{s.after}</StatusDot></td></tr>))}</tbody></table>
+                        <p className="t-meta mt-2">Predicted disruption <span className="num text-fg2">{pct(chosen.disruption)}</span> of weighted legitimate service.</p>
+                      </section>
+                      <section aria-labelledby="res-title" className="min-w-0 text-xs">
+                        <SectionTitle><span id="res-title">Residual exposure</span></SectionTitle>
+                        {chosen.residual_paths?.length ? <ul className="space-y-1">{chosen.residual_paths.map((p, i) => <li key={i} className="text-bad">{p.map(displayName).join(' → ')}</li>)}</ul>
+                          : chosen.applicability.applicable ? <p className="text-fg2">No modelled attack path remains (prediction).</p> : <p className="text-muted">Not applicable.</p>}
+                        {chosen.unknown_outcomes?.length > 0 && <p className="text-warn mt-2">Unknown outcome for {chosen.unknown_outcomes.join(', ')}.</p>}
+                        {chosen.safety_warnings?.length > 0 && <ul className="mt-3 space-y-1 text-warn list-disc pl-4">{chosen.safety_warnings.map((w, i) => <li key={i}>{w}</li>)}</ul>}
+                      </section>
+                    </div>
+                    {selection && <section aria-label="Inspector" className="mb-6 rounded-lg border border-line bg-panel p-4 max-w-xl">
+                      <GraphInspector graph={inspectGraph} selection={selection} snapshotLabel={selection.side === 'before' ? 'before' : 'predicted'} onClose={() => setSelection(null)} onSelect={(s) => setSelection(s && { ...s, side: selection.side })} />
+                    </section>}
+                    <div className="sticky bottom-0 z-30 -mx-3 sm:-mx-5 md:-mx-6 lg:-mx-7 px-3 sm:px-5 md:px-6 lg:px-7 py-3 bg-bg/95 border-t border-line flex flex-wrap items-center gap-x-6 gap-y-2 text-xs">
+                      <span className="font-medium text-[13px] text-fg">{chosen.title}</span>
+                      <span>R <span className="num text-fg2">{pct(chosen.risk_reduction)}</span></span>
+                      <span>D <span className="num text-fg2">{pct(chosen.disruption)}</span></span>
+                      <span>S <span className="num text-fg2">{chosen.score == null ? '—' : chosen.score.toFixed(2)}</span></span>
+                      {!chosen.execution_eligibility.eligible && <span className="text-muted">{chosen.execution_eligibility.reason}</span>}
+                      <div className="flex-1" />
+                      <Button variant="primary" icon={ArrowRight} disabled={!chosen.execution_eligibility.eligible || data.stale} onClick={() => { setSelectedStrategyId(chosen.strategy_id); nav('/remediation') }}>Review remediation</Button>
+                    </div>
+                  </>
+                )}
+              </>
             )}
-          </div>
-          {chosen?.result?.predicted_graph && inc.data?.analysis?.attack_graph && (
-            <div className="grid lg:grid-cols-2 gap-4">
-              <Card title="Before containment" subtitle="Attack graph at analysis time"><CloudGraph graph={inc.data.analysis.attack_graph} hiddenTypes={['APPLICATION_SERVICE']} height={360} /></Card>
-              <Card title="Predicted after containment" subtitle={chosen.result.title}><CloudGraph graph={chosen.result.predicted_graph} hiddenTypes={['APPLICATION_SERVICE']} height={360} /></Card>
-            </div>
-          )}
-          <p className="text-xs text-muted">Execution is not possible from the simulator; approval and execution happen on the Remediation page.</p>
-        </>)}
-      </>)}
+          </>
+        )}
+      </NeedsRun>
     </div>
   )
 }

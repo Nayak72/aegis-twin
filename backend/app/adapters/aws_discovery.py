@@ -35,7 +35,12 @@ class AwsDiscovery:
         self.designated_keys = designated_keys
 
     def _client(self, name):
-        return self.session.client(name)
+        # Bounded timeouts: a stalled connection fails in seconds (reported as a discovery error) instead of hanging
+        # for minutes under botocore's defaults (60 s connect + 60 s read, legacy retries).
+        from botocore.config import Config
+
+        return self.session.client(name, config=Config(connect_timeout=10, read_timeout=30,
+                                                        retries={"max_attempts": 3, "mode": "standard"}))
 
     def discover(self) -> Environment:
         try:

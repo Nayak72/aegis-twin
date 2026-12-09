@@ -28,15 +28,36 @@ def _since_start(rt: Runtime, records: list[dict]) -> list[dict]:
 
 
 def _init_not_before(rt: Runtime) -> None:
+    """Live monitoring covers activity from this database's FIRST start onwards - across restarts too.
+
+    The cutoff used to apply only to an empty database. After a restart it was dropped, so the CloudTrail S3 log
+    poller re-read the trail's history and turned old policy changes (from earlier sessions, whose operator context
+    this database never recorded) into new 'Suspicious activity' incidents. The start time is now stored once and
+    reused; databases created before this fix fall back to when they first received a live event.
+    """
+    import json
+
     from sqlalchemy import func, select
 
     from ..core.lab_model import utcnow
-    from ..database import session_scope
-    from ..models import EventRow
+    from ..core.threat_intelligence import parse_time
+    from ..models import EventRow, OperationRow
 
     with session_scope() as db:
-        empty = not db.scalar(select(func.count(EventRow.id)))
-    rt.monitor_not_before = utcnow() if empty else None
+        row = db.scalars(select(OperationRow).where(OperationRow.kind == "monitor_start").order_by(OperationRow.id)).first()
+        if row is not None:
+            rt.monitor_not_before = parse_time(json.loads(row.details_json)["not_before"])
+            return
+        if not db.scalar(select(func.count(EventRow.id))):
+            start = utcnow()
+        else:  # pre-existing database: when it first RECEIVED a live event marks when monitoring began
+            start = db.scalar(select(func.min(EventRow.received_at)).where(EventRow.data_source.in_(["live", "drift"])))
+            if start is None:
+                rt.monitor_not_before = None
+                return
+            start = parse_time(start)
+        inc.record_operation(db, "monitor_start", "live-monitoring", {"not_before": start.isoformat()}, status="RECORDED")
+    rt.monitor_not_before = start
 
 
 def start_listener(rt: Runtime) -> bool:

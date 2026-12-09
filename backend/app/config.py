@@ -79,7 +79,9 @@ class Settings:
     snapshot_dir: Path = REPO_ROOT / "snapshots"
     report_dir: Path = REPO_ROOT / "reports"
     runtime_dir: Path = DATA_DIR / "runtime"
-    verification_retries: int = 4
+    # Live IAM changes (notably Deny on lambda:InvokeFunction) were observed to take longer than 30 s to be enforced;
+    # 10 retries with waits capped at 30 s allow ~4 minutes, and a probe that has already settled returns at once.
+    verification_retries: int = 10
     verification_backoff_seconds: float = 2.0
 
     @property

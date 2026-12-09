@@ -195,3 +195,25 @@ def test_replayed_normal_baseline_uses_recorded_networks_and_reevaluation_closes
         row.evidence_json = _json.dumps(ev)
     r = client.post("/api/incidents/reevaluate").json()
     assert r["incidents_created"] == []
+
+
+def test_verification_window_closes_when_probes_finish(client):
+    """Live CloudTrail events carry no exercise id, so an open verification window used to swallow the NEXT scenario's
+    activity by the same lab identities (it was classified as AegisTwin's own probes and never detected)."""
+    import json
+    from datetime import timedelta
+
+    from sqlalchemy import select
+
+    from app.core.lab_model import utcnow
+    from app.core.threat_intelligence import parse_time
+    from app.database import session_scope
+    from app.models import OperationRow
+
+    run_full_workflow(client, "unauthorized_lambda_permission")
+    finished = utcnow()
+    with session_scope() as db:
+        rows = db.scalars(select(OperationRow).where(OperationRow.kind == "verification")).all()
+        assert rows
+        end = parse_time(json.loads(rows[-1].details_json)["window_end"])
+    assert end <= finished + timedelta(minutes=1)  # closed shortly after the probes, not 30 minutes later
