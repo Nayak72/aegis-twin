@@ -146,7 +146,7 @@ def normalize(record: dict, lab: LabMap, received: datetime, data_source: str) -
         "actor_arn": ui.get("arn"),
         "actor_name": actor_name,
         "actor_type": utype,
-        "actor_is_operator": bool(actor_name and actor_name in lab.operator_names),
+        "actor_is_operator": lab.is_operator(ui.get("arn"), actor_name, ui.get("accountId")),
         "session_issuer": session_issuer,
         "session_name": session_name,
         "credential_ref": credential_ref(ui.get("accessKeyId")),

@@ -2,8 +2,8 @@ import { Check, ChevronsUpDown, Play } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { api } from '../../api/client'
 import { useApp } from '../../context/AppContext'
-import { Button, ChangeList, ConfirmDialog, LifecycleStatus, Notice, cx } from '../ui'
-import { runFeedback } from '../../lib/outcomes'
+import { Button, ChangeList, ConfirmDialog, LifecycleStatus, Notice, StatusDot, cx } from '../ui'
+import { healthLabel, healthTone, runFeedback } from '../../lib/outcomes'
 import { scenarioNumber, scenarioServices, shortTitle } from './meta'
 
 // Run / activate is a separate, explicit action: preview -> (approval in AWS mode) -> run.
@@ -16,6 +16,8 @@ export function useRunScenario() {
     try { setPreview({ id, ...(await api.previewScenario(id)) }) } catch (e) { notify(e.message, 'error') } finally { setBusy(false) }
   }
   const fixture = status?.mode === 'fixture'
+  const dryRun = !fixture && !!(preview?.dry_run ?? status?.dry_run)
+  const blocked = !fixture && !dryRun && (preview?.preconditions || []).some((c) => c.status !== 'PASS')
   const confirm = async (name) => {
     setBusy(true)
     try {
@@ -30,12 +32,17 @@ export function useRunScenario() {
   }
   const dialog = (
     <ConfirmDialog open={!!preview} title={`Run scenario ${preview?.scenario ? scenarioNumber(preview.scenario) : ''} · ${preview?.scenario?.title || ''}`}
-      confirmLabel={fixture ? 'Run in fixture lab' : 'Run in AWS lab'} icon={Play}
-      requireName={!fixture} busy={busy} onCancel={() => setPreview(null)} onConfirm={confirm} danger={!fixture}>
+      confirmLabel={fixture ? 'Run in fixture lab' : dryRun ? 'Preview dry run (no AWS changes)' : 'Run in AWS lab'} icon={Play}
+      requireName={!fixture} busy={busy} blocked={blocked} onCancel={() => setPreview(null)} onConfirm={confirm} danger={!fixture && !dryRun}>
       {preview && <>
-        <Notice tone={fixture ? 'info' : 'bad'} title={fixture ? 'Fixture mode.' : 'AWS mode.'}>
-          {fixture ? 'Changes the simulated lab state only.' : preview.dry_run ? 'Dry run: no AWS configuration will change.' : 'This changes real lab configuration in the allowlisted AWS account.'}
+        <Notice tone={fixture ? 'info' : dryRun ? 'warn' : 'bad'} title={fixture ? 'Fixture mode.' : dryRun ? 'AWS dry run.' : 'AWS live execution.'}>
+          {fixture ? 'Changes the simulated lab state only.' : dryRun ? 'AEGIS_DRY_RUN=true: this only previews the operations. No AWS configuration is changed, no activity runs and no scenario run is activated.' : 'This changes real lab configuration in the allowlisted AWS account.'}
         </Notice>
+        {preview.preconditions?.length > 0 && <div>
+          <div className="t-label mb-1.5">Live preconditions</div>
+          <ul className="space-y-1">{preview.preconditions.map((c) => <li key={c.check}><StatusDot tone={healthTone(c)}>{healthLabel(c)} · {c.detail}</StatusDot></li>)}</ul>
+          {blocked && <p className="text-xs text-bad mt-1">Activation is blocked until every precondition passes; nothing will be changed.</p>}
+        </div>}
         <p>{preview.isolation}</p>
         {preview.known_sessions?.length > 0 && <Notice tone="warn" title="Known controlled sessions.">{preview.known_sessions.length} role session(s) from earlier runs are still valid; restoration keeps them contained until they expire.</Notice>}
         {preview.notes?.map((n, i) => <p key={i} className="text-xs text-muted">{n}</p>)}

@@ -115,7 +115,8 @@ class FixtureLab:
 
     # ---- monitoring / oracle ---------------------------------------------------------------
     def monitoring_health(self) -> dict:
-        return {"mode": "fixture", "checks": [], "note": "Fixture mode replays recorded events; there is no live trail, rule or queue to check."}
+        return {"mode": "fixture", "status": "NOT_APPLICABLE", "checks": [], "identity_checks": [], "identity_status": "NOT_APPLICABLE",
+                "note": "Fixture mode replays recorded events; there is no live trail, rule or queue to check."}
 
     def oracle_check(self, items: list[dict]) -> dict:
         return {"available": False, "reason": "The AWS IAM policy simulator is only available in AWS mode.", "results": []}

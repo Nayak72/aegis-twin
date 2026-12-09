@@ -189,8 +189,21 @@ def actual_verification(rt: Runtime, env_before, sessions, retries: int | None =
     fixture = rt.settings.is_fixture
     retries = (0 if fixture else rt.settings.verification_retries) if retries is None else retries
     backoff = (0 if fixture else rt.settings.verification_backoff_seconds) if backoff is None else backoff
-    services = [run_probe(rt.adapter, spec, retries, backoff) for spec in service_probes()]
-    session_checks = []
+    from ..core.verification import service_probes
+
+    svc_specs, sess_specs = service_probes(), _session_probe_specs(env_before, sessions)
+    # The probes' own CloudTrail records (and their AccessDenied retries while IAM changes propagate) belong to a recorded
+    # verification window matching exactly these probes: without it they were detected as an R06 request burst.
+    with session_scope() as db:
+        window_id = inc.open_verification_window(db, "lab-reset", svc_specs + sess_specs)
+    try:
+        return _actual_verification(rt, svc_specs, sess_specs, retries, backoff, fixture)
+    finally:
+        inc._close_operation_window(window_id)
+
+
+def _session_probe_specs(env_before, sessions) -> list[dict]:
+    specs = []
     for x in session_exposure(env_before, sessions):
         sess = next((s for s in sessions if s.id == x["session"]), None)
         for target in x["reachable_critical"]:
@@ -201,10 +214,20 @@ def actual_verification(rt: Runtime, env_before, sessions, retries: int | None =
             if kind == "s3_get":
                 from ..core.lab_model import sample_data
                 spec["key"] = sorted(sample_data()["sensitive_documents"])[0]
-            try:
-                session_checks.append(run_probe(rt.adapter, spec, retries, backoff, settle_on="contained"))
-            except Exception as exc:  # noqa: BLE001 - an unavailable probe is UNKNOWN, never a pass
-                session_checks.append({"label": spec["label"], "status": "UNKNOWN", "outcome": "UNEXPECTED_ERROR", "detail": str(exc)})
+            specs.append(spec)
+    return specs
+
+
+def _actual_verification(rt: Runtime, svc_specs: list[dict], sess_specs: list[dict], retries: int, backoff: float, fixture: bool) -> dict:
+    from ..core.verification import run_probe
+
+    services = [run_probe(rt.adapter, spec, retries, backoff) for spec in svc_specs]
+    session_checks = []
+    for spec in sess_specs:
+        try:
+            session_checks.append(run_probe(rt.adapter, spec, retries, backoff, settle_on="contained"))
+        except Exception as exc:  # noqa: BLE001 - an unavailable probe is UNKNOWN, never a pass
+            session_checks.append({"label": spec["label"], "status": "UNKNOWN", "outcome": "UNEXPECTED_ERROR", "detail": str(exc)})
 
     def agg(items):
         if not items:
@@ -294,13 +317,15 @@ def apply_restoration(rt: Runtime, env, ops: list[ChangeOp], approved_by: str | 
         raise ServiceError(403, "safety_rejected", str(exc)) from exc
     results = rt.adapter.apply_changes(ops, dry_run=dry) if ops else []
     with session_scope() as db:
-        details = {"results": results, "match": inc.ops_match_entries(ops),
-                   "window_start": (utcnow() - timedelta(minutes=1)).isoformat(),
+        # A dry run changed nothing: it must not open a window that would label real changes as AegisTwin's own.
+        details = {"results": results, "match": [] if dry else inc.ops_match_entries(ops), "dry_run": dry,
+                   "window_start": (inc.cloudtrail_window_start() - timedelta(minutes=1)).isoformat(),
                    "window_end": (utcnow() + timedelta(minutes=30)).isoformat()}
         if automatic:
             details["automatic"] = automatic
         if not dry:
-            details["boundary"] = {"id": f"reset-{uuid.uuid4().hex[:8]}", "at": utcnow().isoformat()}  # new exercise
+            # new exercise; floored to CloudTrail's whole-second precision
+            details["boundary"] = {"id": f"reset-{uuid.uuid4().hex[:8]}", "at": utcnow().replace(microsecond=0).isoformat()}
         inc.record_operation(db, "reset", "lab", details, approved_by=approved_by)
     return results
 
@@ -308,7 +333,7 @@ def apply_restoration(rt: Runtime, env, ops: list[ChangeOp], approved_by: str | 
 def execute(rt: Runtime, req: ResetRequest) -> dict:
     if not req.acknowledge:
         raise bad_request("acknowledgement_required", "explicit acknowledgement is required to reset the lab")
-    with rt.lock:
+    with rt.exclusive("lab_reset.execute"):
         env = rt.environment(fresh=True)
         sessions = known_sessions()
         active = _active_run_summary()

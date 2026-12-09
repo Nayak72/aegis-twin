@@ -111,7 +111,22 @@ class Environment(BaseModel):
     services: list[Service] = Field(default_factory=list)
     services_running: bool = True
     scps: list[Policy] = Field(default_factory=list)  # service control policies that apply to the lab account
+    # Authorization-modelling warnings (policy elements the engine cannot evaluate: those edges are UNKNOWN).
     warnings: list[str] = Field(default_factory=list)
+    # Core resource discovery (IAM, S3, DynamoDB, Lambda) completed. Discovery raises on any core failure, so a
+    # returned environment is topologically complete; this is never cleared by advisories.
+    discovery_complete: bool = True
+    # Organizational guardrail (SCP) visibility: complete | not_in_organization | observed_only | unavailable.
+    # "unavailable" never means "no SCPs": reachability claims may be over-approximations (an unreadable SCP can only
+    # deny MORE), so exposure conclusions stay marked as guardrail-uncertain.
+    guardrail_visibility: str = "complete"
+    advisories: list[str] = Field(default_factory=list)  # expected access limits (e.g. member account cannot read SCPs)
+
+    def authorization_uncertainty(self) -> list[str]:
+        out = list(self.warnings)
+        if self.guardrail_visibility in ("unavailable", "observed_only"):
+            out += [a for a in self.advisories if a not in out]
+        return out
 
     def identity(self, logical_id: str) -> Identity | None:
         return next((i for i in self.identities if i.id == logical_id), None)

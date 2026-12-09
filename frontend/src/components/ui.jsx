@@ -330,12 +330,12 @@ export function Dialog({ open, onClose, title, children, footer, width = 640, ic
 }
 
 // Explicit human authorisation: a name (where required) and an acknowledgement, never pre-filled.
-export function ConfirmDialog({ open, title, children, confirmLabel = 'Confirm', danger, onConfirm, onCancel, requireName = true, busy, icon, width }) {
+export function ConfirmDialog({ open, title, children, confirmLabel = 'Confirm', danger, onConfirm, onCancel, requireName = true, busy, icon, width, blocked }) {
   const [name, setName] = useState('')
   const [ack, setAck] = useState(false)
   const id = useId()
   useEffect(() => { if (open) { setAck(false); setName('') } }, [open])
-  const ok = ack && (!requireName || name.trim().length > 0)
+  const ok = !blocked && ack && (!requireName || name.trim().length > 0)
   return (
     <Dialog open={open} onClose={onCancel} title={title} icon={icon} tone={danger ? 'bad' : 'accent'} width={width}
       footer={

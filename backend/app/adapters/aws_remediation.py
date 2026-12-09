@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
+import time
 
 from botocore.exceptions import BotoCoreError, ClientError
 
 from ..config import REPO_ROOT, Settings
-from ..core.lab_model import LabMap, aws_lab_map, build_baseline_environment
+from ..core.changes import mask_key
+from ..core.lab_model import LabMap, aws_lab_map, build_baseline_environment, principal_arn
 from ..schemas import ChangeOp, Environment
 from .aws_discovery import AwsDiscovery
 from .fixture import ProbeResult
@@ -15,6 +18,25 @@ from .fixture import ProbeResult
 if str(REPO_ROOT / "lab") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "lab"))
 import service_checks  # noqa: E402  (lab/service_checks.py)
+
+
+def client_config(connect_timeout: int = 10, read_timeout: int = 30, max_attempts: int = 3):
+    """Bounded SDK timeouts and retries for every client: a stalled connection fails in seconds (reported honestly)
+    instead of hanging a workflow for minutes under botocore's defaults (60 s connect + 60 s read, legacy retries)."""
+    from botocore.config import Config
+
+    return Config(connect_timeout=connect_timeout, read_timeout=read_timeout,
+                  retries={"max_attempts": max_attempts, "mode": "standard"})
+
+
+IDENTITY_CACHE_SECONDS = 300
+
+
+def _overall(checks: list[dict]) -> str:
+    statuses = {c["status"] for c in checks}
+    if not statuses:
+        return "UNKNOWN"
+    return "FAIL" if "FAIL" in statuses else ("UNKNOWN" if "UNKNOWN" in statuses else "PASS")
 
 
 def make_session(profile: str | None, region: str, **kwargs):
@@ -33,10 +55,52 @@ class AwsLab:
         self._test_sessions = test_sessions  # injected in tests
         self.role_sessions: dict[str, object] = {}  # credential_ref -> boto3.Session (memory only, never persisted)
         self.designated_keys = dict(settings.designated_keys)
+        self._identity_lock = threading.Lock()
+        self._operator_check: tuple[float, dict] | None = None
+        self._profile_checks: dict[str, tuple[float, dict, object]] = {}  # principal -> (checked_at, result, session)
+
+    def client(self, name: str, session=None):
+        return (session or self.session).client(name, config=client_config())
 
     # ---- identity / discovery ------------------------------------------------------------
+    def caller_identity(self) -> dict:
+        """sts:GetCallerIdentity of the operator profile (ARN, account and user id only; never credentials)."""
+        r = self.client("sts").get_caller_identity()
+        return {"account": r["Account"], "arn": r["Arn"], "user_id": r.get("UserId")}
+
     def caller_account(self) -> str:
-        return self.session.client("sts").get_caller_identity()["Account"]
+        return self.caller_identity()["account"]
+
+    def validate_operator(self, max_age: float = 0) -> dict:
+        """Resolve the caller through STS and validate it: the lab account AND an explicitly authorized operator
+        principal (exact ARN; an assumed-role session is matched by its role ARN). Never trusts whatever STS returns."""
+        with self._identity_lock:
+            if max_age and self._operator_check and time.monotonic() - self._operator_check[0] < max_age:
+                return self._operator_check[1]
+        allowed = self.settings.allowed_account_id
+        try:
+            ident = self.caller_identity()
+        except Exception as exc:  # noqa: BLE001 - unresolvable identity blocks live operations
+            code = exc.response["Error"]["Code"] if isinstance(exc, ClientError) else type(exc).__name__
+            result = {"check": "operator identity", "status": "UNKNOWN", "caller_arn": None, "account": None,
+                      "detail": f"cannot resolve the operator identity through STS ({code}); check AWS_PROFILE "
+                                f"{self.settings.aws_profile or '(default)'} credentials and network access"}
+        else:
+            principal = principal_arn(ident["arn"])
+            if not allowed or ident["account"] != allowed:
+                result = {"check": "operator identity", "status": "FAIL", "caller_arn": ident["arn"], "account": ident["account"],
+                          "detail": f"caller account {ident['account']} is not the allowed lab account {allowed}; "
+                                    "switch AWS_PROFILE to the lab operator profile"}
+            elif principal not in self.lab.operator_arns:
+                result = {"check": "operator identity", "status": "FAIL", "caller_arn": ident["arn"], "account": ident["account"],
+                          "detail": f"caller {principal} is not an authorized operator ({', '.join(sorted(self.lab.operator_arns))}); "
+                                    "set AWS_PROFILE to the authorized operator or add its exact ARN to AEGIS_AUTHORIZED_OPERATOR_ARNS"}
+            else:
+                result = {"check": "operator identity", "status": "PASS", "caller_arn": ident["arn"], "account": ident["account"],
+                          "detail": f"caller {principal} is an authorized operator in lab account {allowed}"}
+        with self._identity_lock:
+            self._operator_check = (time.monotonic(), result)
+        return result
 
     def allowed_account(self) -> str:
         return self.settings.allowed_account_id
@@ -56,7 +120,7 @@ class AwsLab:
 
         def client(name):
             if name not in clients:
-                clients[name] = self.session.client(name)
+                clients[name] = self.client(name)
             return clients[name]
 
         results = []
@@ -106,25 +170,40 @@ class AwsLab:
                 code = exc.response["Error"]["Code"] if isinstance(exc, ClientError) else type(exc).__name__
                 checks.append({"check": name, "status": "UNKNOWN", "detail": code})
 
+
         if self.settings.cloudtrail_name:
             def trail():
-                st = self.session.client("cloudtrail").get_trail_status(Name=self.settings.cloudtrail_name)
+                st = self.client("cloudtrail").get_trail_status(Name=self.settings.cloudtrail_name)
                 err = st.get("LatestDeliveryError")
                 return bool(st.get("IsLogging")) and not err, f"IsLogging={st.get('IsLogging')}" + (f", delivery error {err}" if err else "")
             run("CloudTrail logging", trail)
         for rule in self.settings.eventbridge_rules:
             def rule_state(rule=rule):
-                state = self.session.client("events").describe_rule(Name=rule)["State"]
+                state = self.client("events").describe_rule(Name=rule)["State"]
                 return state.startswith("ENABLED"), f"{rule}: {state}"
             run(f"EventBridge rule {rule}", rule_state)
         if self.settings.sqs_queue_url:
             def queue():
-                attrs = self.session.client("sqs").get_queue_attributes(
+                attrs = self.client("sqs").get_queue_attributes(
                     QueueUrl=self.settings.sqs_queue_url, AttributeNames=["ApproximateNumberOfMessages"])["Attributes"]
                 backlog = int(attrs.get("ApproximateNumberOfMessages", 0))
                 return backlog < 500, f"backlog {backlog} message(s)"
             run("SQS queue backlog", queue)
-        return {"mode": "aws", "checks": checks}
+        identity_checks = self.identity_checks(refresh=True)
+        for c in checks + identity_checks:  # boolean mirror of the authoritative status (UNKNOWN is never ok)
+            c["ok"] = c["status"] == "PASS"
+        return {"mode": "aws", "status": _overall(checks), "checks": checks,
+                "identity_status": _overall(identity_checks), "identity_checks": identity_checks}
+
+    def identity_checks(self, refresh: bool = False) -> list[dict]:
+        """Operator identity + controlled test-profile bindings (ARNs and masked key ids only)."""
+        op = self.validate_operator(max_age=0 if refresh else IDENTITY_CACHE_SECONDS)
+        out = [{"check": "Operator identity", "status": op["status"], "detail": op["detail"], "caller_arn": op.get("caller_arn")}]
+        for principal in ("lab-reports-user", "lab-document-user"):
+            b = self.test_profile_binding(principal, refresh=refresh)
+            out.append({"check": f"Test profile {b['profile'] or '(not configured)'} -> {principal}", "status": b["status"],
+                        "detail": b["detail"], "principal": principal, "resolved_arn": b.get("resolved_arn")})
+        return out
 
     def oracle_check(self, items: list[dict]) -> dict:
         """Cross-check AegisTwin identity-side decisions with AWS's own IAM policy simulator (read-only).
@@ -132,7 +211,7 @@ class AwsLab:
         items: [{"principal_arn", "action", "resource_arn", "aegis"}]. The simulator evaluates identity policies,
         permission boundaries and SCPs (not resource policies here), so the comparison uses AegisTwin's identity-side result.
         """
-        iam = self.session.client("iam")
+        iam = self.client("iam")
         results = []
         for it in items:
             try:
@@ -156,17 +235,65 @@ class AwsLab:
                 if any(r["agree"] is not None for r in results) else None}
 
     # ---- verification probes -------------------------------------------------------------
+    def _profile_for(self, principal: str) -> str | None:
+        return {"lab-reports-user": self.settings.reports_test_profile,
+                "lab-document-user": self.settings.document_test_profile}.get(principal)
+
+    def test_profile_binding(self, principal: str, refresh: bool = False) -> dict:
+        """Validate that a controlled test profile resolves to exactly its intended lab IAM user (STS ARN in the lab
+        account) and, when a designated key is configured, that it signs with that designated access key ID.
+
+        Returns {"status": PASS|FAIL|UNKNOWN, ...}; key ids are masked and secrets never leave the SDK."""
+        profile = self._profile_for(principal)
+        expected = self.lab.arn(principal)
+        base = {"principal": principal, "profile": profile, "expected_arn": expected}
+        if self._test_sessions is not None:  # injected test doubles
+            sess = self._test_sessions.get(principal)
+            return {**base, "status": "PASS" if sess is not None else "UNKNOWN", "session": sess,
+                    "detail": "injected test session" if sess is not None else "no injected test session"}
+        if not refresh and principal in self._profile_checks:
+            checked_at, result, sess = self._profile_checks[principal]
+            if time.monotonic() - checked_at < IDENTITY_CACHE_SECONDS:
+                return {**result, "session": sess}
+        if not profile:
+            result, sess = {**base, "status": "UNKNOWN",
+                            "detail": f"no controlled test profile configured for {principal} "
+                                      f"({'AEGIS_REPORTS_TEST_PROFILE' if principal == 'lab-reports-user' else 'AEGIS_DOCUMENT_TEST_PROFILE'})"}, None
+        else:
+            try:
+                sess = make_session(profile, self.settings.aws_region)
+                ident = self.client("sts", sess).get_caller_identity()
+                creds = sess.get_credentials()
+                key_id = creds.access_key if creds is not None else None
+            except Exception as exc:  # noqa: BLE001 - ProfileNotFound, NoCredentials, InvalidClientTokenId, network...
+                code = exc.response["Error"]["Code"] if isinstance(exc, ClientError) else type(exc).__name__
+                result, sess = {**base, "status": "UNKNOWN" if code in ("EndpointConnectionError", "ConnectTimeoutError",
+                                                                         "ReadTimeoutError") else "FAIL",
+                                "detail": f"profile {profile} could not be resolved through STS ({code})"}, None
+            else:
+                designated = self.designated_keys.get(principal)
+                if ident["Account"] != self.settings.allowed_account_id or ident["Arn"] != expected:
+                    result, sess = {**base, "status": "FAIL", "resolved_arn": ident["Arn"],
+                                    "detail": f"profile {profile} resolves to {ident['Arn']}, not {expected}; "
+                                              "fix the profile's credentials in ~/.aws/credentials"}, None
+                elif designated and key_id != designated:
+                    result, sess = {**base, "status": "FAIL", "resolved_arn": ident["Arn"], "access_key_id": mask_key(key_id),
+                                    "detail": f"profile {profile} signs with access key {mask_key(key_id)}, not the designated "
+                                              f"lab key {mask_key(designated)}"}, None
+                else:
+                    result = {**base, "status": "PASS", "resolved_arn": ident["Arn"], "access_key_id": mask_key(key_id),
+                              "detail": f"profile {profile} resolves to {expected}"
+                                        + (f" with designated key {mask_key(designated)}" if designated else
+                                           " (no designated key configured to compare)")}
+        self._profile_checks[principal] = (time.monotonic(), result, sess)
+        return {**result, "session": sess}
+
     def test_session(self, principal: str):
+        """A session for a controlled test identity, only if its profile binding validated (never an unchecked profile)."""
         if self._test_sessions is not None:
             return self._test_sessions.get(principal)
-        profile = {"lab-reports-user": self.settings.reports_test_profile,
-                   "lab-document-user": self.settings.document_test_profile}.get(principal)
-        if not profile:
-            return None
-        try:
-            return make_session(profile, self.settings.aws_region)
-        except Exception:  # noqa: BLE001 - ProfileNotFound etc.
-            return None
+        b = self.test_profile_binding(principal)
+        return b["session"] if b["status"] == "PASS" else None
 
     def probe(self, spec: dict) -> ProbeResult:
         session_obj = spec.get("session")
@@ -178,17 +305,19 @@ class AwsLab:
         else:
             sess = self.test_session(spec["principal"])
             if sess is None:
-                return ProbeResult("NO_TEST_CREDENTIALS", f"no controlled test profile configured for {spec['principal']}", source="aws-live")
+                detail = (self.test_profile_binding(spec["principal"]).get("detail") if self._test_sessions is None
+                          else f"no controlled test session for {spec['principal']}")
+                return ProbeResult("NO_TEST_CREDENTIALS", detail or f"no validated test profile for {spec['principal']}", source="aws-live")
         kind = spec["kind"]
         try:
             if kind == "s3_get":
-                r = service_checks.s3_get(sess.client("s3"), self.lab.names[spec["resource"]], spec["key"])
+                r = service_checks.s3_get(self.client("s3", sess), self.lab.names[spec["resource"]], spec["key"])
             elif kind == "ddb_get":
-                r = service_checks.dynamodb_get(sess.client("dynamodb"), self.lab.names[spec["resource"]], spec.get("customer_id", "CUST001"))
+                r = service_checks.dynamodb_get(self.client("dynamodb", sess), self.lab.names[spec["resource"]], spec.get("customer_id", "CUST001"))
             elif kind == "assume_role":
-                r = service_checks.assume_role(sess.client("sts"), self.lab.arn(spec["role"]))
+                r = service_checks.assume_role(self.client("sts", sess), self.lab.arn(spec["role"]))
             elif kind == "invoke":
-                r = service_checks.invoke_document_service(sess.client("lambda"), self.lab.names["aegis-document-service"],
+                r = service_checks.invoke_document_service(self.client("lambda", sess), self.lab.names["aegis-document-service"],
                                                            spec.get("customer_id", "CUST001"))
             else:
                 return ProbeResult("UNEXPECTED_ERROR", f"unsupported probe {kind}", source="aws-live")

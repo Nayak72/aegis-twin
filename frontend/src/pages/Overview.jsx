@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom'
 import { api } from '../api/client'
 import { scenarioNumber, scenarioServices, shortTitle } from '../components/scenarios/meta'
 import { RunScenarioButton } from '../components/scenarios/ScenarioSelector'
+import { executionMode, healthLabel, healthTone } from '../lib/outcomes'
 import { ErrorState, LifecycleStatus, MetricStrip, PageHeader, SectionTitle, SkeletonRows, StatusDot, cx, fmtClock, fmtTime, lifecycleLabel, lifecycleTone } from '../components/ui'
 import { useApp } from '../context/AppContext'
 import { useApi } from '../hooks/usePolling'
@@ -100,12 +101,12 @@ export default function Overview() {
           <SectionTitle><span id="env-title">Environment health</span></SectionTitle>
           <dl className="text-xs divide-y divide-line-subtle border-y border-line-subtle">
             {[
-              ['Mode', status ? (status.mode === 'fixture' ? 'Fixture (simulated lab, recorded events)' : `AWS · ${status.dry_run ? 'dry run' : 'live execution'}`) : '—'],
+              ['Mode', status ? <StatusDot key="m" tone={executionMode(status).tone}>{executionMode(status).label}</StatusDot> : '—'],
               ['AWS connection', status ? (status.aws_connection === 'not_applicable' ? <span className="text-muted">Not used in fixture mode</span> : <StatusDot tone={status.aws_connection === 'connected' ? 'ok' : 'bad'}>{status.aws_connection}</StatusDot>) : '—'],
               ['Event pipeline', mon ? <StatusDot tone={mon.connected ? 'ok' : 'warn'}>{mon.source}{mon.connected ? '' : ' · down'}</StatusDot> : '—'],
               ['Last event', mon?.last_event_time ? <span className="mono">{fmtTime(mon.last_event_time)}</span> : <span className="text-muted">None received</span>],
               ['Last discovery', status?.last_discovery ? <span className="mono">{fmtTime(status.last_discovery)}</span> : <span className="text-muted">Never</span>],
-              ...((health.data?.checks || []).map((c) => [c.name || c.check, <StatusDot key="x" tone={c.ok ? 'ok' : 'bad'}>{c.detail || c.message || (c.ok ? 'ok' : 'issue')}</StatusDot>])),
+              ...([...(health.data?.checks || []), ...(health.data?.identity_checks || [])].map((c) => [c.name || c.check, <StatusDot key="x" tone={healthTone(c)}>{healthLabel(c)}{c.detail || c.message ? ` · ${c.detail || c.message}` : ''}</StatusDot>])),
             ].map(([k, v]) => <div key={k} className="grid grid-cols-[130px_1fr] gap-3 py-2"><dt className="text-muted">{k}</dt><dd className="text-fg2 min-w-0">{v}</dd></div>)}
           </dl>
           {health.data?.note && <p className="t-meta mt-2">{health.data.note}</p>}

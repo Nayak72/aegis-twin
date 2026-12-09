@@ -112,6 +112,49 @@ def record_operation(db, kind: str, reference: str, details: dict, status: str =
 
 
 VERIFICATION_WINDOW_GRACE = timedelta(seconds=30)  # clock skew between this host and AWS event timestamps
+# CloudTrail eventTime has whole-second precision (sub-seconds are truncated). Window starts are floored to the second
+# and moved back by this bounded tolerance so a probe issued in the same second as the window opened still matches.
+CLOUDTRAIL_TIME_TOLERANCE = timedelta(seconds=1)
+
+
+def cloudtrail_window_start(at: datetime | None = None) -> datetime:
+    return (at or utcnow()).replace(microsecond=0) - CLOUDTRAIL_TIME_TOLERANCE
+
+
+PROBE_EVENTS = {"s3_get": "GetObject", "ddb_get": "GetItem", "invoke": "Invoke", "assume_role": "AssumeRole"}
+
+
+def verification_match(specs: list[dict]) -> list[dict]:
+    """Exact CloudTrail match entries for the probes about to run: identity (or controlled-session role), API call,
+    target resource and, for S3, the object key. Only those calls are labelled controlled_verification - any other
+    activity by the same identities inside the window stays "observed" and is detected normally."""
+    out = []
+    for spec in specs:
+        sess = spec.get("session")
+        actor = getattr(sess, "role_id", None) if sess is not None else spec.get("principal")
+        name = PROBE_EVENTS.get(spec.get("kind"))
+        if not actor or not name:
+            continue
+        target = {"s3_get": spec.get("resource"), "ddb_get": spec.get("resource"), "invoke": "aegis-document-service",
+                  "assume_role": spec.get("role")}[spec["kind"]]
+        m = {"actor_identity": actor, "event_name": name}
+        if target:
+            m["target_resources"] = [target]
+        if spec["kind"] == "s3_get" and spec.get("key"):
+            m["object_key"] = spec["key"]
+        if m not in out:
+            out.append(m)
+    return out
+
+
+def open_verification_window(db, reference: str, specs: list[dict]) -> int:
+    """Record a verification operation window BEFORE live probes run, so their CloudTrail records (including AccessDenied
+    retries while IAM changes propagate) are classified controlled_verification instead of attacker activity (no false
+    R06 burst). The match is exact per probe (see verification_match). The window is provisional: it is closed by
+    _close_operation_window as soon as the probes finish."""
+    return record_operation(db, "verification", reference, {
+        "match": verification_match(specs), "window_start": cloudtrail_window_start().isoformat(),
+        "window_end": (utcnow() + timedelta(minutes=30)).isoformat()}).id
 
 
 def _close_operation_window(op_id: int) -> None:
@@ -280,7 +323,11 @@ def run_detection(rt: Runtime, since: datetime, allow_create: bool = True) -> di
             if related:
                 held_all = set().union(*(h for _, h in related))
                 new_items = [e for e in draft["evidence"] if e["event_id"] not in held_all]
-                if new_items and all(e.get("authorized_actor") for e in new_items) and related[0][0].run_id not in frozen_runs:
+                if new_items and all(e.get("authorized_actor") for e in new_items):
+                    if related[0][0].run_id in frozen_runs:
+                        # Late audit records of a recorded operation of an ARCHIVED run: the events are stored and
+                        # attributed to that run as late evidence; they never open a new incident in a later exercise.
+                        continue
                     # Late-arriving records of our OWN authorized changes (setup, remediation, rollback, reset):
                     # add them to the latest incident's audit trail instead of opening a new incident.
                     latest = related[0][0]
@@ -475,7 +522,7 @@ def incident_context(incident_id: int) -> IncidentContext:
 
 # ---------------------------------------------------------------------------------------------- analyze / simulate
 def analyze(rt: Runtime, incident_id: int) -> dict:
-    with rt.lock, session_scope() as db:
+    with rt.exclusive("incident_service.analyze"), session_scope() as db:
         row = db.get(IncidentRow, incident_id)
         if row is None:
             raise not_found(f"incident {incident_id}")
@@ -559,7 +606,7 @@ def _supersede_pending(db, incident_id: int) -> None:
 
 
 def simulate(rt: Runtime, incident_id: int) -> dict:
-    with rt.lock, session_scope() as db:
+    with rt.exclusive("incident_service.simulate"), session_scope() as db:
         row = db.get(IncidentRow, incident_id)
         if row is None:
             raise not_found(f"incident {incident_id}")
@@ -622,7 +669,7 @@ def _safety_tag(rt: Runtime) -> tuple[str, str]:
 def approve(rt: Runtime, incident_id: int, req: ApproveRequest) -> dict:
     if not req.acknowledge:
         raise bad_request("acknowledgement_required", "explicit acknowledgement of the planned changes is required")
-    with rt.lock, session_scope() as db:
+    with rt.exclusive("incident_service.approve"), session_scope() as db:
         row = db.get(IncidentRow, incident_id)
         if row is None:
             raise not_found(f"incident {incident_id}")
@@ -667,7 +714,7 @@ def approve(rt: Runtime, incident_id: int, req: ApproveRequest) -> dict:
 
 
 def remediate(rt: Runtime, incident_id: int, req: RemediateRequest) -> dict:
-    with rt.lock:
+    with rt.exclusive("incident_service.remediate"):
         with session_scope() as db:
             action = db.get(ActionRow, req.action_id)
             if action is None or action.incident_id != incident_id:
@@ -781,7 +828,7 @@ def read_snapshot(rt: Runtime, ref: str) -> dict:
 
 # ---------------------------------------------------------------------------------------------- verification
 def verify(rt: Runtime, incident_id: int, req: VerifyRequest) -> dict:
-    with rt.lock:
+    with rt.exclusive("incident_service.verify"):
         with session_scope() as db:
             row = db.get(IncidentRow, incident_id)
             if row is None:
@@ -804,11 +851,10 @@ def verify(rt: Runtime, incident_id: int, req: VerifyRequest) -> dict:
             ctx = _context(row)
             action_id = action.id
             # Provisional window (probe runtime is unknown up front); closed below as soon as the probes finish.
-            verification_op_id = record_operation(db, "verification", f"incident-{incident_id}", {
-                "match": [{"actor_identity": p, "event_name": n} for p in ("lab-reports-user", "lab-document-user")
-                          for n in ("GetObject", "Invoke", "AssumeRole", "GetItem")]
-                         + [{"actor_identity": s.role_id, "event_name": "GetItem"} for s in ctx.sessions],
-                "window_start": utcnow().isoformat(), "window_end": (utcnow() + timedelta(minutes=30)).isoformat()}).id
+            from ..core.verification import dangerous_probes, service_probes
+
+            verification_op_id = open_verification_window(db, f"incident-{incident_id}",
+                                                          dangerous_probes(before or {}, ctx) + service_probes())
         try:
             env_after = rt.environment(fresh=True)
             retries = 0 if rt.settings.is_fixture else rt.settings.verification_retries
@@ -844,7 +890,7 @@ def verify(rt: Runtime, incident_id: int, req: VerifyRequest) -> dict:
 
 # ---------------------------------------------------------------------------------------------- rollback
 def rollback(rt: Runtime, incident_id: int, req: RollbackRequest) -> dict:
-    with rt.lock:
+    with rt.exclusive("incident_service.rollback"):
         with session_scope() as db:
             action = db.get(ActionRow, req.action_id)
             if action is None or action.incident_id != incident_id:

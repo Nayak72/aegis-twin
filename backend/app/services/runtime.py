@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
+from contextlib import contextmanager
 
 from ..config import Settings
 from ..core.changes import environment_revision
@@ -21,7 +23,20 @@ class Runtime:
         self._env: Environment | None = None
         self._env_gen = 0  # bumped whenever the cached environment is replaced
         self.last_discovery_error: str | None = None
-        self.lock = threading.RLock()  # serialises mutating workflows
+        # Short critical sections only (environment cache). Never held across AWS network calls, IAM propagation waits
+        # or CloudTrail delivery waits, so ingestion, drift checks and reads are never blocked behind a long workflow.
+        self.lock = threading.RLock()
+        # Exclusive ownership of workflow mutations (scenario activation, reset, remediation, verification, rollback,
+        # analysis/simulation/approval state changes): at most one runs at a time; a concurrent request gets a 409
+        # naming the running operation instead of waiting minutes. Re-entrant for the owning thread.
+        self._op_lock = threading.Lock()
+        self._op_meta = threading.Lock()
+        self._op_owner: int | None = None
+        self._op_depth = 0
+        self.current_operation: dict | None = None
+        self.operation_wait_seconds = 2.0
+        self._disc_seq = 0  # discovery start order
+        self._cached_seq = 0  # start order of the cached environment
         self.monitor = {
             "source": "fixture-replay" if settings.is_fixture else "sqs",
             "connected": settings.is_fixture, "last_event_time": None, "last_received_at": None,
@@ -39,37 +54,72 @@ class Runtime:
         self.learned_networks_loaded = False
         self.monitor_not_before = None  # fresh database: ignore live history from before the first start
 
-    def environment_unlocked(self) -> Environment:
-        """Fresh discovery for background checks (drift) WITHOUT holding the workflow lock.
+    @contextmanager
+    def exclusive(self, operation: str):
+        """Exclusive ownership of a mutating workflow (see __init__). Raises 409 operation_in_progress when another
+        thread owns it; nested use by the owning thread is allowed."""
+        me = threading.get_ident()
+        with self._op_meta:
+            nested = self._op_owner == me
+            if nested:
+                self._op_depth += 1
+        if not nested:
+            if not self._op_lock.acquire(timeout=self.operation_wait_seconds):
+                cur = dict(self.current_operation or {})
+                raise ServiceError(409, "operation_in_progress",
+                                   f"another operation is in progress ({cur.get('operation', 'unknown')} since {cur.get('since')}); "
+                                   "wait for it to finish, then retry", {"current_operation": cur})
+            with self._op_meta:
+                self._op_owner, self._op_depth = me, 1
+                self.current_operation = {"operation": operation, "since": utcnow().isoformat()}
+        try:
+            yield
+        finally:
+            with self._op_meta:
+                self._op_depth -= 1
+                release = self._op_depth == 0
+                if release:
+                    self._op_owner, self.current_operation = None, None
+            if release:
+                self._op_lock.release()
 
-        Discovery makes dozens of AWS calls; holding the lock for it made approvals, executions and lab resets wait
-        behind the 60-second drift tick (minutes when a connection stalled). The result is cached only if no workflow
-        refreshed the environment in the meantime, so a background read never overwrites newer state.
-        """
-        gen = self._env_gen
-        env = self.adapter.discover()
-        self._apply_observed_scps(env)
+    def _discover(self) -> tuple[int, Environment]:
         with self.lock:
-            if self._env_gen == gen:
-                self._env = env
+            self._disc_seq += 1
+            seq = self._disc_seq
+        env = self.adapter.discover()  # dozens of AWS calls: never under the lock
+        self._apply_observed_scps(env)
+        return seq, env
+
+    def environment_unlocked(self) -> Environment:
+        """Fresh discovery for background checks (drift) WITHOUT holding any lock during the AWS calls.
+
+        The result is cached only if no discovery that STARTED later has already been cached, so a slow background read
+        never overwrites newer state."""
+        seq, env = self._discover()
+        with self.lock:
+            if seq > self._cached_seq:
+                self._env, self._cached_seq = env, seq
                 self._env_gen += 1
                 self.last_discovery_error = None
         return env
 
     def environment(self, fresh: bool = False) -> Environment:
-        with self.lock:
-            if fresh or self._env is None:
-                try:
-                    self._env = self.adapter.discover()
-                    self._env_gen += 1
-                    self._apply_observed_scps(self._env)
-                    self.last_discovery_error = None
-                except Exception as exc:  # noqa: BLE001
-                    self.last_discovery_error = f"{type(exc).__name__}: {exc}"[:400]
-                    log.warning("discovery failed: %s", self.last_discovery_error)
-                    raise ServiceError(503, "discovery_failed", "Environment discovery failed; no result is reported as successful.",
-                                       {"error": self.last_discovery_error}) from exc
+        if not fresh and self._env is not None:
             return self._env
+        try:
+            seq, env = self._discover()
+        except Exception as exc:  # noqa: BLE001
+            self.last_discovery_error = f"{type(exc).__name__}: {exc}"[:400]
+            log.warning("discovery failed: %s", self.last_discovery_error)
+            raise ServiceError(503, "discovery_failed", "Environment discovery failed; no result is reported as successful.",
+                               {"error": self.last_discovery_error}) from exc
+        with self.lock:
+            if seq > self._cached_seq:
+                self._env, self._cached_seq = env, seq
+                self._env_gen += 1
+            self.last_discovery_error = None
+        return env  # the caller always gets the state it just discovered
 
     def _apply_observed_scps(self, env) -> None:
         from ..schemas import Policy
@@ -80,8 +130,10 @@ class Runtime:
         statements += [{"Sid": f"ObservedOrgDeny{i}", "Effect": "Deny", "Action": [a], "Resource": [r]}
                        for i, (a, r) in enumerate(sorted(self.scp_denials))]
         env.scps = [Policy(name="scp:observed-via-iam-policy-simulator", kind="managed", document={"Statement": statements})]
-        env.warnings.append(f"{len(self.scp_denials)} organization SCP denial(s) observed via the IAM policy simulator are "
-                            "modelled as an account guardrail")
+        if env.guardrail_visibility == "unavailable":
+            env.guardrail_visibility = "observed_only"
+        env.advisories.append(f"{len(self.scp_denials)} organization SCP denial(s) observed via the IAM policy simulator are "
+                              "modelled as an account guardrail (other SCP restrictions may exist)")
 
     def revision(self, fresh: bool = True) -> str:
         return environment_revision(self.environment(fresh=fresh))
@@ -97,7 +149,41 @@ class Runtime:
             "aws_connection": aws_status, "last_discovery": env.discovered_at.isoformat() if env and env.discovered_at else None,
             "last_discovery_error": self.last_discovery_error, "environment_revision": environment_revision(env) if env else None,
             "monitoring": dict(self.monitor), "server_time": utcnow().isoformat(), "config": self.settings.public_dict(),
+            "execution_mode": self.execution_mode(env), "current_operation": self.current_operation,
+            "guardrail_visibility": getattr(env, "guardrail_visibility", None) if env else None,
+            "discovery_advisories": list(getattr(env, "advisories", []) or []) if env else [],
+            "identity": self.identity_status(),
         }
+
+    def execution_mode(self, env=None) -> dict:
+        """One explicit execution-mode value for the UI: fixture | aws_dry_run | aws_live | aws_disconnected."""
+        if self.settings.is_fixture:
+            return {"id": "fixture", "label": "Fixture mode", "changes_aws": False,
+                    "detail": "Simulated lab state and recorded CloudTrail-format events; nothing in AWS is touched."}
+        env = env if env is not None else self._env
+        if env is None or self.last_discovery_error is not None:
+            return {"id": "aws_disconnected", "label": "AWS disconnected", "changes_aws": False,
+                    "detail": "AWS discovery is failing; no operation can be verified or executed until it recovers."}
+        ident = self.identity_status()
+        if ident.get("status") in ("FAIL", "UNKNOWN") and ident.get("checked"):
+            return {"id": "aws_disconnected", "label": "AWS identity not validated", "changes_aws": False,
+                    "detail": ident.get("detail") or "operator identity validation failed; live operations are blocked"}
+        if self.settings.dry_run:
+            return {"id": "aws_dry_run", "label": "AWS connected · dry run", "changes_aws": False,
+                    "detail": "AEGIS_DRY_RUN=true: operations are previewed only; no AWS configuration is changed."}
+        return {"id": "aws_live", "label": "AWS connected · live execution", "changes_aws": True,
+                "detail": "Approved operations change real lab configuration in the allowlisted AWS account."}
+
+    def identity_status(self) -> dict:
+        """Cached operator-identity validation (refreshed by monitoring health / live gates); never credentials."""
+        cached = getattr(self.adapter, "_operator_check", None)
+        if self.settings.is_fixture or not hasattr(self.adapter, "validate_operator"):
+            return {"status": "NOT_APPLICABLE", "checked": False}
+        if not cached:
+            return {"status": "UNKNOWN", "checked": False, "detail": "operator identity not validated yet"}
+        checked_at, result = cached
+        return {"status": result["status"], "checked": True, "detail": result["detail"], "caller_arn": result.get("caller_arn"),
+                "age_seconds": round(time.monotonic() - checked_at)}
 
 
 _runtime: Runtime | None = None

@@ -4,6 +4,7 @@ import { api } from '../api/client'
 import EvidenceTimeline from '../components/intelligence/EvidenceTimeline'
 import { scenarioNumber, scenarioServices, shortTitle } from '../components/scenarios/meta'
 import { WorkspaceGate, useScenario } from '../components/scenarios/workspace'
+import { healthLabel, healthTone } from '../lib/outcomes'
 import { DataSource, EmptyState, ErrorState, LifecycleStatus, Mono, SkeletonRows, StatusDot, Tabs, Tag, cx, fmtTime } from '../components/ui'
 import { useApi } from '../hooks/usePolling'
 
@@ -143,7 +144,7 @@ export default function ThreatIntelligence() {
               ['Last event', mon?.last_event_time ? <span className="mono">{fmtTime(mon.last_event_time)}</span> : 'None'],
               ['Last processed', mon?.last_received_at ? <span className="mono">{fmtTime(mon.last_received_at)}</span> : 'None'],
               ['Events ingested', <span key="n" className="num">{mon?.events_ingested ?? 0}</span>],
-              ...((health.data?.checks || []).map((c) => [c.name || c.check, <StatusDot key="c" tone={c.ok ? 'ok' : 'bad'}>{c.detail || c.message}</StatusDot>])),
+              ...([...(health.data?.checks || []), ...(health.data?.identity_checks || [])].map((c) => [c.name || c.check, <StatusDot key="c" tone={healthTone(c)}>{healthLabel(c)}{c.detail || c.message ? ` · ${c.detail || c.message}` : ''}</StatusDot>])),
             ].map(([k, v]) => <div key={k} className="grid grid-cols-[130px_1fr] gap-3 py-2"><dt className="text-muted">{k}</dt><dd className="text-fg2 min-w-0">{v}</dd></div>)}
           </dl>
           {mon?.note && <p className="t-meta mt-2">{mon.note}</p>}

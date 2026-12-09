@@ -3,17 +3,50 @@ const TONE = {
   SUCCEEDED: 'success', EXECUTED: 'success', VERIFIED: 'success',
   DRY_RUN: 'info',
   PARTIAL: 'warn', INCOMPLETE: 'warn', UNKNOWN: 'warn', PARTIALLY_CONTAINED: 'warn',
-  FAILED: 'error', SETUP_FAILED: 'error', ABORTED: 'error',
+  FAILED: 'error', SETUP_FAILED: 'error', ABORTED: 'error', ACTIVITY_FAILED: 'error', ACTIVITY_PARTIAL: 'warn',
 }
 
 export function outcomeTone(status) {
   return TONE[status] || 'warn'
 }
 
+// Monitoring / identity check tone. The backend's status field is authoritative: PASS ok, FAIL bad, UNKNOWN (uncertain or
+// unavailable) warn - never rendered as a pass. The boolean is only a fallback for responses without a status.
+export function healthTone(c) {
+  const st = c?.status
+  if (st === 'PASS') return 'ok'
+  if (st === 'FAIL') return 'bad'
+  if (st) return 'warn'
+  if (c?.ok === true) return 'ok'
+  if (c?.ok === false) return 'bad'
+  return 'warn'
+}
+
+export function healthLabel(c) {
+  return c?.status || (c?.ok === true ? 'PASS' : c?.ok === false ? 'FAIL' : 'UNKNOWN')
+}
+
+// The one execution-mode value the UI shows: fixture | aws_dry_run | aws_live | aws_disconnected.
+export function executionMode(status) {
+  if (!status) return { id: 'unknown', label: '—', short: '—', tone: 'neutral', changesAws: false, detail: '' }
+  const m = status.execution_mode
+  const id = m?.id || (status.mode === 'fixture' ? 'fixture' : status.aws_connection === 'disconnected' ? 'aws_disconnected'
+    : status.dry_run ? 'aws_dry_run' : 'aws_live')
+  const base = {
+    fixture: { label: 'Fixture mode', short: 'Fixture', tone: 'info' },
+    aws_dry_run: { label: 'AWS connected · dry run', short: 'Dry run', tone: 'warn' },
+    aws_live: { label: 'AWS connected · live execution', short: 'LIVE', tone: 'bad' },
+    aws_disconnected: { label: 'AWS disconnected', short: 'AWS down', tone: 'bad' },
+  }[id] || { label: id, short: id, tone: 'warn' }
+  return { id, ...base, label: m?.label || base.label, changesAws: id === 'aws_live', detail: m?.detail || status.execution || '' }
+}
+
 // Notification for a scenario activation response.
 export function runFeedback(r) {
   if (!r) return { kind: 'error', message: 'No response from the backend.' }
-  if (r.status === 'DRY_RUN') return { kind: 'info', message: 'Dry run: nothing changed and the active run was not archived.' }
+  if (r.status === 'DRY_RUN') return { kind: 'info', message: 'Dry-run preview only: no AWS changes were made, no activity ran and no scenario run was activated.' }
+  if (r.status === 'ACTIVITY_FAILED') return { kind: 'error', message: `Scenario NOT executed (run ${r.run_id}): setup applied but no controlled activity step succeeded (${(r.activity_problems || []).map((p) => p.outcome).join(', ') || 'see the workspace'}). Reset the lab, fix the cause, run again.` }
+  if (r.status === 'ACTIVITY_PARTIAL') return { kind: 'warn', message: `Scenario configured (run ${r.run_id}) but some activity steps failed (${(r.activity_problems || []).map((p) => p.outcome).join(', ')}); evidence may be incomplete.` }
   if (r.status === 'SETUP_FAILED') return { kind: 'error', message: `Scenario setup failed (run ${r.run_id}); the lab may be partially configured — reset it.` }
   const st = r.run?.status
   if (st === 'FAILED') return { kind: 'error', message: `Scenario run ${r.run_id} failed.` }
@@ -50,7 +83,7 @@ export function rollbackFeedback(r) {
 
 export function resetFeedback(r) {
   if (r?.status === 'SUCCEEDED') return { kind: 'success', message: `Lab reset verified${r.archived_run ? ` · run ${r.archived_run.archived_run} archived` : ''}.` }
-  if (r?.status === 'DRY_RUN') return { kind: 'info', message: 'Reset dry run: nothing changed; the active run was not archived.' }
+  if (r?.status === 'DRY_RUN') return { kind: 'info', message: 'Reset dry-run preview only: no AWS changes were made; the active run was not archived.' }
   if (r?.status === 'RESTORED_UNVERIFIED') return { kind: 'warn', message: 'Configuration restored per the model, but live verification was unavailable — not a verified baseline.' }
   if (r?.status !== 'INCOMPLETE') return { kind: 'warn', message: `Reset returned an unexpected status (${r?.status || 'none'}).` }
   return { kind: 'warn', message: `Reset INCOMPLETE — configuration ${r?.configuration_restored}, sessions ${r?.known_sessions_contained}, live services ${r?.actual_service_availability ?? r?.legitimate_services_verified}.` }

@@ -129,7 +129,8 @@ TRANSITION = {("REACHABLE", "REACHABLE"): "still_exposed", ("REACHABLE", "NOT_RE
 
 
 def graph_diff(before: dict | None, after: dict | None, ops: list[dict] | None = None, discovery_complete: bool = True,
-               evidence_quality: str = "modelled", before_analysis: dict | None = None, after_analysis: dict | None = None) -> dict:
+               evidence_quality: str = "modelled", before_analysis: dict | None = None, after_analysis: dict | None = None,
+               guardrail_visibility: str = "complete", authorization_uncertainty: list[str] | None = None) -> dict:
     ops = ops or []
     bn, an = _index(before, "nodes"), _index(after, "nodes")
     be, ae = _index(before, "edges"), _index(after, "edges")
@@ -195,6 +196,13 @@ def graph_diff(before: dict | None, after: dict | None, ops: list[dict] | None =
                      "after": sorted(n["id"] for n in node_changes if n["exposure_after"] == "REACHABLE"),
                      "unknown_after": sorted(n["id"] for n in node_changes if n["exposure_after"] == "UNKNOWN")},
         "discovery_complete": discovery_complete, "evidence_quality": evidence_quality,
+        # Topology completeness and authorization certainty are separate: unreadable organization SCPs leave the graph
+        # complete but mean a REACHABLE claim may be blocked by a guardrail AegisTwin cannot see (never the reverse).
+        "guardrail_visibility": guardrail_visibility,
+        "authorization_uncertainty": list(authorization_uncertainty or [])[:10],
+        "guardrail_note": None if guardrail_visibility in ("complete", "not_in_organization") else
+        "Organization SCPs are not fully visible: reachable exposures are upper bounds; removals by AegisTwin's own deny "
+        "or restore operations are unaffected.",
         "counts": {"nodes_before": len(bn), "nodes_after": len(an), "edges_before": len(be), "edges_after": len(ae),
                    "added_edges": len(added_edges), "removed_edges": len(removed_edges), "changed_edges": len(changed_edges),
                    "added_nodes": len(an.keys() - bn.keys()), "removed_nodes": len(bn.keys() - an.keys()),

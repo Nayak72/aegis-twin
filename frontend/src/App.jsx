@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
 import { Route, Routes, useLocation } from 'react-router-dom'
 import ErrorBoundary from './components/ErrorBoundary'
 import CommandPalette from './components/layout/CommandPalette'
+import ExecutionModeBanner from './components/layout/ExecutionModeBanner'
 import Header from './components/layout/Header'
 import Sidebar from './components/layout/Sidebar'
 import StatusBar from './components/layout/StatusBar'
@@ -58,6 +59,7 @@ export default function App() {
       )}
       <div className="flex-1 flex flex-col min-w-0">
         <Header onMenu={() => setDrawer(true)} />
+        <ExecutionModeBanner />
         {WORKSPACE_ROUTES.has(pathname) && <StatusBar />}
         <main id="main" className="flex-1 overflow-auto">
           <div key={pathname} className="page-enter px-3 py-4 sm:px-5 md:px-6 lg:px-7 lg:py-6 max-w-[1800px] mx-auto">

@@ -72,6 +72,8 @@ class Settings:
     incident_merge_window_seconds: int = 900
     aws_names: dict[str, str] = field(default_factory=dict)
     operator_user_name: str = ""
+    # Additional explicitly authorized operator principals (exact IAM user/role ARNs in the lab account), optional.
+    authorized_operator_arns: list[str] = field(default_factory=list)
     sqs_queue_url: str = ""
     cloudtrail_name: str = ""
     eventbridge_rules: list[str] = field(default_factory=list)
@@ -102,6 +104,11 @@ class Settings:
             for logical, var in AWS_NAME_VARS.items():
                 if not self.aws_names.get(logical):
                     missing.append(var)
+            if not self.operator_user_name and not self.authorized_operator_arns:
+                missing.append("OPERATOR_USER_NAME or AEGIS_AUTHORIZED_OPERATOR_ARNS (authorized operator identity)")
+            for arn in self.authorized_operator_arns:
+                if not arn.startswith(f"arn:aws:iam::{self.allowed_account_id}:") or not (":user/" in arn or ":role/" in arn):
+                    missing.append(f"AEGIS_AUTHORIZED_OPERATOR_ARNS entry {arn!r} must be an IAM user/role ARN in the lab account")
             if not self.sqs_queue_url and self.event_poll_enabled:
                 missing.append("SQS_QUEUE_URL")
             if missing:
@@ -155,6 +162,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         incident_merge_window_seconds=int(e("INCIDENT_MERGE_WINDOW_SECONDS", "900")),
         aws_names={k: e(v, "") for k, v in AWS_NAME_VARS.items() if e(v, "")},
         operator_user_name=e("OPERATOR_USER_NAME", ""),
+        authorized_operator_arns=[x.strip() for x in (e("AEGIS_AUTHORIZED_OPERATOR_ARNS", "") or "").split(",") if x.strip()],
         sqs_queue_url=e("SQS_QUEUE_URL", ""),
         cloudtrail_name=e("CLOUDTRAIL_NAME", ""),
         eventbridge_rules=[x.strip() for x in (e("EVENTBRIDGE_RULE_NAMES", "") or "").split(",") if x.strip()],

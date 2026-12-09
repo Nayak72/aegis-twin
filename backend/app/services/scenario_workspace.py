@@ -55,6 +55,8 @@ TRANSITIONS = {
     "RESET": set(),
 }
 SIMULATION_ONLY = {"STOP_APPLICATION_CLIENTS", "stop-application-clients"}
+SETUP_LABELS = {"controlled_setup", "setup"}
+MAX_ATTRIBUTION_PASSES = 4
 
 
 # ------------------------------------------------------------------------------------------------- helpers
@@ -91,8 +93,34 @@ def _digest(obj) -> str:
     return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
+def _split_evidence(evs: list[dict]) -> tuple[set[str], list[dict], set[str], list[dict]]:
+    """(material ids, material items, audit-only ids, audit items).
+
+    Audit evidence = records of AegisTwin's own recorded operations (controlled setup, remediation, rollback, reset,
+    verification), flagged authorized_actor by detection. Their late arrival (e.g. global IAM events delivered minutes
+    later through the CloudTrail S3 path) documents a change the environment revision already reflects; it is kept in
+    the evidence history but does not change the material threat context. Everything else - including policy changes
+    by anyone who is not a recorded operation - is material."""
+    material_items = [e for ev in evs for e in ev.get("evidence", []) if not e.get("authorized_actor")]
+    audit_items = [e for ev in evs for e in ev.get("evidence", []) if e.get("authorized_actor")]
+    all_ids = {i for ev in evs for i in ev.get("supporting_event_ids", [])}
+    audit_only = {e["event_id"] for e in audit_items} - {e["event_id"] for e in material_items}
+    return all_ids - audit_only, material_items, audit_only, audit_items
+
+
 def evidence_revision(incident: IncidentRow | None) -> str | None:
-    """Material evidence revision of the run's effective threat context for the affected identity."""
+    """MATERIAL evidence revision of the run's effective threat context for the affected identity (what a simulation and
+    approval depend on). Late audit records of recorded, authorized operations do not change it."""
+    if incident is None:
+        return None
+    ids, items, _, _ = _split_evidence(inc.run_threat_evidence(incident))
+    return _digest({"identity": incident.affected_identity, "ids": sorted(ids),
+                    "evidence": sorted(json.dumps(e, sort_keys=True, default=str) for e in items)})
+
+
+def audit_evidence_revision(incident: IncidentRow | None) -> str | None:
+    """Revision of the complete evidence history (material + audit). Informational: it changes when late audit records
+    arrive, without invalidating simulations or approvals."""
     if incident is None:
         return None
     evs = inc.run_threat_evidence(incident)
@@ -191,9 +219,18 @@ def _snapshot(db, row: ScenarioRunRow, stage: str, graph: dict, revision: str | 
                 for n in graph.get("nodes", []) if n["data"].get("type") == "APPLICATION_SERVICE"]
     env_obj = extra.pop("env", None)
     if "discovery_complete" not in extra:
-        extra["discovery_complete"] = (not env_obj.warnings) if env_obj is not None else True
-        if env_obj is not None and env_obj.warnings:
-            extra["discovery_warnings"] = list(env_obj.warnings)[:10]
+        # Topology completeness only: advisories (e.g. unreadable member-account SCPs) and policy-modelling warnings
+        # are recorded separately as authorization uncertainty - never hidden, never treated as missing resources.
+        extra["discovery_complete"] = bool(getattr(env_obj, "discovery_complete", True)) if env_obj is not None else True
+    if env_obj is not None:
+        extra.setdefault("guardrail_visibility", getattr(env_obj, "guardrail_visibility", "complete"))
+        uncertainty = env_obj.authorization_uncertainty() if hasattr(env_obj, "authorization_uncertainty") else list(env_obj.warnings)
+        if uncertainty:
+            extra.setdefault("authorization_uncertainty", uncertainty[:10])
+        if env_obj.warnings:
+            extra.setdefault("discovery_warnings", list(env_obj.warnings)[:10])
+        if getattr(env_obj, "advisories", None):
+            extra.setdefault("discovery_advisories", list(env_obj.advisories)[:10])
     snap = ScenarioSnapshotRow(run_id=row.run_id, scenario_id=row.scenario_id, stage=stage, environment_revision=revision,
                                simulation_id=extra.pop("simulation_id", None), strategy_id=extra.pop("strategy_id", None),
                                evidence_revision=evidence_revision(incident), threat_context_revision=threat_context_revision(incident),
@@ -278,8 +315,10 @@ def _event_candidates(data: dict, t, runs: list[tuple]) -> tuple[list[str], str]
             continue
         affected = sc["affected_identity"] if sc else None
         actor = data.get("actor_identity")
+        # Recorded setup of this run's scenario targets the affected identity. Detection persists the label
+        # "controlled_setup" (older rows / tests may carry "setup").
         related = actor in idents or (affected and data.get("session_issuer") == affected) or (
-            affected and data.get("target_identity") == affected and data.get("classification") == "setup")
+            affected and data.get("target_identity") == affected and data.get("classification") in SETUP_LABELS)
         if related:
             hits.append((row, scope))
     if len(hits) <= 1:
@@ -369,20 +408,46 @@ def attribute(db, row: ScenarioRunRow, sc: dict | None = None, new_event_ids: li
 
 
 def on_ingest(rt: Runtime) -> dict:
-    """Called after every ingestion: attribute new events to the single run they reliably belong to (active or archived)."""
-    out = {}
+    """Called after every ingestion: attribute new events to the single run they reliably belong to (active or archived).
+
+    Attribution runs to a fixed point: attaching a detection to a run can make new identities attributable (the role of a
+    controlled session issued to the affected identity - Scenario 2), so the role-session events of the same batch are
+    attributed in the next pass instead of waiting for an unrelated later ingestion."""
+    out: dict[str, int] = {}
+    touched: set[str] = set()
     with session_scope() as db:
-        if db.scalar(select(EventRow.id).where(EventRow.run_id.is_(None)).limit(1)) is None:
-            return out
-        assigned = _assign_events(rt, db)
-        for rid, ids in assigned.items():
+        for _ in range(MAX_ATTRIBUTION_PASSES):
+            if db.scalar(select(EventRow.id).where(EventRow.run_id.is_(None)).limit(1)) is None:
+                break
+            assigned = _assign_events(rt, db)
+            if not assigned:
+                break
+            for rid, ids in assigned.items():
+                row = db.scalars(select(ScenarioRunRow).where(ScenarioRunRow.run_id == rid)).one()
+                attribute(db, row, _registry(rt).get(row.scenario_id), new_event_ids=ids)
+                out[rid] = out.get(rid, 0) + len(ids)
+                touched.add(rid)
+            db.flush()
+        for rid in touched:
             row = db.scalars(select(ScenarioRunRow).where(ScenarioRunRow.run_id == rid)).one()
-            sc = _registry(rt).get(row.scenario_id)
-            attribute(db, row, sc, new_event_ids=ids)
-            out[rid] = len(ids)
-            if row.active and row.status == "DETECTED" and not _latest_snapshot(db, rid, "attack"):
-                _capture_attack(rt, db, row, sc)
+            if row.active and not row.archived:
+                refresh_attack_snapshot(rt, db, row, _registry(rt).get(row.scenario_id))
     return out
+
+
+def refresh_attack_snapshot(rt: Runtime, db, row: ScenarioRunRow, sc: dict | None) -> int | None:
+    """Capture the initial attack snapshot once a detection is attributed, and an UPDATED immutable snapshot whenever
+    the material evidence revision changes (e.g. the rest of an attack burst or downstream session activity arrives).
+    Earlier snapshots are never modified; simulations keep their own source snapshot (stage simulation_source)."""
+    if not row.incident_id or sc is None:
+        return None
+    incident = db.get(IncidentRow, row.incident_id)
+    latest = _latest_snapshot(db, row.run_id, "attack")
+    if latest is None:
+        return _capture_attack(rt, db, row, sc)
+    if latest.evidence_revision == evidence_revision(incident):
+        return None
+    return _capture_attack(rt, db, row, sc, fresh=True, supersedes=latest.id)
 
 
 def reconcile_unfinished(rt: Runtime) -> list[str]:
@@ -436,16 +501,19 @@ def current_simulation_id(scenario_id: str, run_id: str) -> str | None:
         return row.simulation_id if row else None
 
 
-def _capture_attack(rt: Runtime, db, row: ScenarioRunRow, sc: dict) -> None:
+def _capture_attack(rt: Runtime, db, row: ScenarioRunRow, sc: dict, fresh: bool = False, supersedes: int | None = None) -> int:
+    """Append an attack snapshot. fresh=True recomputes from the current threat context (an earlier analysis graph may
+    predate the new material evidence)."""
     incident = db.get(IncidentRow, row.incident_id) if row.incident_id else None
     env = rt.environment()
     analysis = json.loads(incident.analysis_json or "{}") if incident else {}
-    if analysis.get("attack_graph"):
+    if analysis.get("attack_graph") and not fresh:
         graph, revision, result = analysis["attack_graph"], analysis.get("analysis_revision"), analysis.get("attack")
     else:
         graph, result = _attack_graph(env, _ctx_for(sc, incident))
         revision = environment_revision(env)
-    _snapshot(db, row, "attack", graph, revision, analysis=_analysis_digest(result), incident=incident)
+    extra = {"supersedes_snapshot_id": supersedes, "reason": "material evidence changed"} if supersedes else {}
+    return _snapshot(db, row, "attack", graph, revision, analysis=_analysis_digest(result), incident=incident, env=env, **extra)
 
 
 def _invalidate_and_raise(run_id: str, reason: str, exc: Exception):
@@ -609,7 +677,7 @@ def active(rt: Runtime) -> dict | None:
         if row.status == "WAITING_FOR_EVIDENCE":
             attribute(db, row, _scenario(rt, row.scenario_id))
             if row.status == "DETECTED":
-                _capture_attack(rt, db, row, _scenario(rt, row.scenario_id))
+                refresh_attack_snapshot(rt, db, row, _scenario(rt, row.scenario_id))
         return run_dict(row)
 
 
@@ -669,7 +737,7 @@ def workspace(rt: Runtime, scenario_id: str, run_id: str | None = None) -> dict:
         if row is not None and row.active and row.status == "WAITING_FOR_EVIDENCE":
             attribute(db, row, sc)
             if row.status == "DETECTED":
-                _capture_attack(rt, db, row, sc)
+                refresh_attack_snapshot(rt, db, row, sc)
         other = _active_row(db)
         state = "never_executed" if row is None else ("active" if row.active else ("failed" if row.status == "FAILED" else "historical"))
         base = {"scenario": _registry(rt).public(sc), "scenario_id": scenario_id, "mode": rt.settings.mode,
@@ -719,6 +787,7 @@ def workspace(rt: Runtime, scenario_id: str, run_id: str | None = None) -> dict:
                              .order_by(VerificationRow.id.desc())).first()
             base["verification"] = inc.verification_dict(ver) if ver else None
             base["revisions"] = {"evidence_revision": evidence_revision(incident), "threat_context_revision": threat_context_revision(incident),
+                                 "audit_evidence_revision": audit_evidence_revision(incident),
                                  "environment_revision": environment_revision(env) if env is not None else None}
         approval = d.get("approval")
         if approval:
@@ -899,7 +968,9 @@ def graph(rt: Runtime, scenario_id: str, stage: str = "baseline", strategy_id: s
         quality = "verified" if stage == "actual" and details.get("security_status") == "PASS" and complete else "observed"
         ref_analysis = json.loads(ref.details_json or "{}").get("analysis") if ref else None
         diff = graph_diff(json.loads(ref.graph_json), g, ops=ops, discovery_complete=complete, evidence_quality=quality,
-                          before_analysis=ref_analysis, after_analysis=details.get("analysis")) if ref else None
+                          before_analysis=ref_analysis, after_analysis=details.get("analysis"),
+                          guardrail_visibility=details.get("guardrail_visibility", "complete"),
+                          authorization_uncertainty=details.get("authorization_uncertainty")) if ref else None
         return _graph_payload(scenario_id, rid, stage, g, snap.environment_revision, inc._iso(snap.created_at), diff=diff,
                               reference_snapshot_id=ref.id if ref else None,
                               overlay=diff_overlay(json.loads(ref.graph_json), g, diff) if ref else None, **_snap_meta(snap))
@@ -949,6 +1020,8 @@ def preview(rt: Runtime, scenario_id: str) -> dict:
     out["notes"] = plan["notes"]
     out["op_digest"] = plan["digest"]
     out["service_impact"] = [{"id": s["id"], "name": s["name"], "status": s["operational_status"]} for s in evaluate_services(env)]
+    out["preconditions"] = scenario_service.live_preconditions(rt, _scenario(rt, scenario_id))
+    out["execution_mode"] = rt.execution_mode(env)
     out["isolation"] = ((f"Active run {other.run_id} ({other.scenario_id}) will be archived; " if other else "")
                         + "the previous configuration is restored and the baseline verified before this scenario is applied."
                         + ("" if rt.settings.is_fixture else " The whole sequence is one approved operation; it aborts if the baseline cannot be verified."))
@@ -973,7 +1046,15 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest) -> dict:
     fixture = rt.settings.is_fixture
     if not fixture and not (req.operation_token and req.approved_by and req.acknowledge):
         raise bad_request("approval_required", "AWS mode requires a previewed operation token, approved_by and acknowledge")
-    with rt.lock:
+    with rt.exclusive("scenario_workspace.run"):
+        if not fixture and not rt.settings.dry_run:
+            # Read-only gates BEFORE anything is restored, archived or applied (and before the approval token is used):
+            # an unauthorized operator or an unusable test profile would otherwise leave a half-switched lab.
+            pre = scenario_service.live_preconditions(rt, sc)
+            failed = [c for c in pre if c["status"] != "PASS"]
+            if failed:
+                raise ServiceError(412, "preconditions_failed", "live scenario activation blocked: " + "; ".join(c["detail"] for c in failed),
+                                   {"preconditions": pre, "changes_made": False})
         env = rt.environment(fresh=True)
         if fixture:
             plan = _switch_plan(rt, scenario_id, env)
@@ -995,11 +1076,14 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest) -> dict:
         if not fixture:
             if rt.settings.dry_run:
                 # Dry run: nothing is changed, the active run is NOT archived and no run is claimed as activated.
-                return {"scenario_id": scenario_id, "mode": "aws", "status": "DRY_RUN", "run_id": None, "run": None,
+                return {"scenario_id": scenario_id, "mode": "aws", "status": "DRY_RUN", "dry_run": True, "changes_made": False,
+                        "run_id": None, "run": None,
                         "planned_restoration": [describe_op(o, env) for o in plan["restore"]],
                         "planned_setup": [describe_op(o, env) for o in plan["setup"]],
                         "setup_results": rt.adapter.apply_changes(plan["setup"], dry_run=True), "baseline_restoration": [],
-                        "note": "AEGIS_DRY_RUN=true: no AWS configuration was changed and the active run was not archived."}
+                        "preconditions": scenario_service.live_preconditions(rt, sc),
+                        "note": "Dry run (AEGIS_DRY_RUN=true): the operations were previewed only. No AWS configuration was "
+                                "changed, no activity ran and the active run was not archived."}
         # 1-2. restore the previous configuration (with known-session containment), then verify the baseline
         restored = []
         if plan["restore"]:
@@ -1058,16 +1142,38 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest) -> dict:
             status = result.get("status")
             if status == "SETUP_FAILED":
                 d = _details(row)
-                d["recovery"] = {"required": True, "at": utcnow().isoformat(), "operation": "setup", "reason": "scenario setup partially failed",
-                                 "results": result.get("setup_results"), "next_action": "reset the lab (the setup may be partially applied)"}
+                partial = result.get("partially_applied")
+                d["recovery"] = {"required": partial is not False, "at": utcnow().isoformat(), "operation": "setup",
+                                 "reason": "scenario setup failed" + (" after some changes were applied" if partial else
+                                                                      " (no change applied)" if partial is False else
+                                                                      " (whether changes were applied is unknown)"),
+                                 "results": result.get("setup_results"), "error": result.get("error"),
+                                 "partially_applied": partial,
+                                 "next_action": "; ".join(result.get("recovery_steps") or ["reset the lab"])}
+                _set_details(row, d)
+                _move(row, "FAILED")
+            elif status == "ACTIVITY_FAILED":
+                # The scenario configuration IS applied (the lab is not at baseline) but the attack activity did not
+                # happen: never reported as executed; the run stays active so it can be reset.
+                d = _details(row)
+                d["recovery"] = {"required": True, "at": utcnow().isoformat(), "operation": "activity",
+                                 "reason": "scenario setup applied but no controlled activity step succeeded",
+                                 "activity_results": result.get("activity_results"), "problems": result.get("activity_problems"),
+                                 "next_action": "; ".join(dict.fromkeys(p["recovery"] for p in result.get("activity_problems") or []))
+                                 or "reset the lab and re-run"}
                 _set_details(row, d)
                 _move(row, "FAILED")
             else:
+                if status == "ACTIVITY_PARTIAL":
+                    d = _details(row)
+                    d.setdefault("notes", []).append("some controlled activity steps failed; evidence may be incomplete")
+                    d["activity_problems"] = result.get("activity_problems")
+                    _set_details(row, d)
                 attribute(db, row, sc)
                 if row.status == "SETTING_UP":
                     _move(row, "WAITING_FOR_EVIDENCE")
-                if row.status == "DETECTED" and not _latest_snapshot(db, run_id, "attack"):
-                    _capture_attack(rt, db, row, sc)
+                if row.status == "DETECTED":
+                    refresh_attack_snapshot(rt, db, row, sc)
             out_run = run_dict(row)
         return {**result, "run_id": run_id, "run": out_run, "baseline_restoration": restored, "baseline_check": check}
 
@@ -1081,7 +1187,7 @@ def _need_incident(row: ScenarioRunRow) -> int:
 
 def analyze(rt: Runtime, scenario_id: str, run_id: str | None = None) -> dict:
     sc = _scenario(rt, scenario_id)
-    with rt.lock:
+    with rt.exclusive("scenario_workspace.analyze"):
         with session_scope() as db:
             row = _require_active(db, scenario_id, run_id)
             if row.status == "WAITING_FOR_EVIDENCE":
@@ -1145,7 +1251,7 @@ def _strategy_result(r: dict, before_graph: dict | None, services_before: list[d
 
 
 def simulate(rt: Runtime, scenario_id: str, run_id: str | None = None) -> dict:
-    with rt.lock:
+    with rt.exclusive("scenario_workspace.simulate"):
         with session_scope() as db:
             row = _require_active(db, scenario_id, run_id)
             iid = _need_incident(row)
@@ -1208,7 +1314,7 @@ def approve(rt: Runtime, scenario_id: str, body: dict) -> dict:
     for f in ("run_id", "simulation_id", "strategy_id"):
         if not body.get(f):
             raise bad_request("binding_required", f"{f} is required to approve")
-    with rt.lock:
+    with rt.exclusive("scenario_workspace.approve"):
         with session_scope() as db:
             row = _require_active(db, scenario_id, body["run_id"])
             if row.simulation_id != body["simulation_id"]:
@@ -1253,7 +1359,7 @@ def remediate(rt: Runtime, scenario_id: str, body: dict) -> dict:
     binding = body.get("binding") or {}
     if not body.get("approval_token") or not body.get("action_id"):
         raise bad_request("approval_required", "action_id and approval_token are required")
-    with rt.lock:
+    with rt.exclusive("scenario_workspace.remediate"):
         fail = None
         with session_scope() as db:
             row = _require_active(db, scenario_id, binding.get("run_id"))
@@ -1334,7 +1440,7 @@ def run_status(run_id: str) -> str | None:
 # ------------------------------------------------------------------------------------------------- verify / rollback
 def verify(rt: Runtime, scenario_id: str, run_id: str | None = None) -> dict:
     sc = _scenario(rt, scenario_id)
-    with rt.lock:
+    with rt.exclusive("scenario_workspace.verify"):
         with session_scope() as db:
             row = _require_active(db, scenario_id, run_id)
             if row.status not in ("REMEDIATED", "VERIFIED", "PARTIALLY_CONTAINED", "FAILED"):
@@ -1360,7 +1466,7 @@ def verify(rt: Runtime, scenario_id: str, run_id: str | None = None) -> dict:
 
 def rollback(rt: Runtime, scenario_id: str, body: dict, preview_only: bool) -> dict:
     sc = _scenario(rt, scenario_id)
-    with rt.lock:
+    with rt.exclusive("scenario_workspace.rollback"):
         with session_scope() as db:
             row = _require_active(db, scenario_id, body.get("run_id"))
             d = _details(row)

@@ -24,11 +24,14 @@ export function useResetLab() {
       bump()
     } catch (e) { notify(e.message, 'error') } finally { setBusy(false) }
   }
+  const fixture = status?.mode === 'fixture'
+  const dryRun = !fixture && !!(preview?.dry_run ?? status?.dry_run)
   const dialog = (
-    <ConfirmDialog open={!!preview} title="Reset active lab to the approved baseline" confirmLabel="Reset lab" danger busy={busy} icon={RotateCcw}
-      onCancel={() => setPreview(null)} onConfirm={confirm}>
+    <ConfirmDialog open={!!preview} title="Reset active lab to the approved baseline" confirmLabel={dryRun ? 'Preview dry run (no AWS changes)' : 'Reset lab'}
+      danger={!dryRun} busy={busy} icon={RotateCcw} onCancel={() => setPreview(null)} onConfirm={confirm}>
       {preview && <>
-        <Notice tone={status?.mode === 'fixture' ? 'info' : 'bad'} title={status?.mode === 'fixture' ? 'Fixture lab.' : 'AWS lab.'}>
+        {dryRun && <Notice tone="warn" title="AWS dry run.">AEGIS_DRY_RUN=true: this only previews the reset. No AWS configuration is changed and the active run is not archived.</Notice>}
+        <Notice tone={fixture ? 'info' : dryRun ? 'warn' : 'bad'} title={fixture ? 'Fixture lab.' : 'AWS lab.'}>
           Restores baseline policies, removes scenario and containment policies, re-enables designated keys, verifies the baseline and archives the active run. {preview.never_runs}
         </Notice>
         {preview.active_run && <p>Run <span className="mono">{preview.active_run.run_id}</span> ({preview.active_run.scenario_id}) will be archived; its approvals and simulations become invalid.</p>}

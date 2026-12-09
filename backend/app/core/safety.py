@@ -16,7 +16,15 @@ class SafetyError(PermissionError):
 
 
 def validate_account(adapter) -> dict:
+    """Live-mutation gate: the caller must be in the allowed lab account AND (where the adapter resolves the caller
+    through STS) be one of the explicitly authorized operator principals, matched by exact ARN."""
     allowed = adapter.allowed_account()
+    validate_operator = getattr(adapter, "validate_operator", None)
+    if validate_operator is not None:
+        result = validate_operator()
+        if result["status"] != "PASS":
+            raise SafetyError(f"operator identity check failed: {result['detail']}")
+        return {"check": "account", "status": "PASS", "detail": result["detail"]}
     try:
         actual = adapter.caller_account()
     except Exception as exc:  # noqa: BLE001
@@ -44,7 +52,7 @@ def validate_ops(ops: list[ChangeOp], env: Environment, lab: LabMap, kind: str, 
             raise SafetyError(f"{op.target} not present in current environment")
         if ident.protected:
             raise SafetyError(f"{op.target} is protected")
-        if ident.name in lab.operator_names or ident.name.lower() == "root":
+        if ident.name in lab.operator_names or ident.arn in lab.operator_arns or ident.name.lower() == "root":
             raise SafetyError("operator/provisioning/root identities can never be modified")
         if ident.arn != lab.arn(op.target):
             raise SafetyError(f"{op.target} ARN mismatch: {ident.arn}")

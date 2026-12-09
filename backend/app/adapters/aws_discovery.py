@@ -147,13 +147,13 @@ class AwsDiscovery:
                 raise DiscoveryError(f"{logical}: discovered ARN {r.arn} does not match expected {self.lab.arn(logical)}")
             resources.append(r)
 
-        scps, scp_warning = self._scps()
-        if scp_warning:
-            warnings.append(scp_warning)
+        scps, scp_advisory, visibility = self._scps()
         return Environment(mode="aws", account_id=self.lab.account_id, region=self.lab.region, discovered_at=utcnow(),
-                           identities=identities, resources=resources, services=services(), scps=scps, warnings=warnings)
+                           identities=identities, resources=resources, services=services(), scps=scps, warnings=warnings,
+                           discovery_complete=True, guardrail_visibility=visibility,
+                           advisories=[scp_advisory] if scp_advisory else [])
 
-    def _scps(self) -> tuple[list[Policy], str | None]:
+    def _scps(self) -> tuple[list[Policy], str | None, str]:
         """Service control policies attached directly to the lab account (if it is in an Organization).
 
         Only directly attached SCPs are read (OU-inherited ones need management-account access); absence of
@@ -168,9 +168,14 @@ class AwsDiscovery:
                     continue  # allow-all default SCP: no effect
                 content = org.describe_policy(PolicyId=p["Id"])["Policy"]["Content"]
                 out.append(Policy(name=f"scp:{p['Name']}", document=_doc(content), kind="managed", arn=p.get("Arn")))
-            return out, None
+            return out, None, "complete"
         except ClientError as exc:
             code = exc.response.get("Error", {}).get("Code")
             if code == "AWSOrganizationsNotInUseException":
-                return [], None
-            return [], f"SCPs could not be read ({code}); organisation guardrails are not modelled"
+                return [], None, "not_in_organization"
+            # Expected for an Organizations member account: an advisory about guardrail visibility, not a discovery
+            # failure. It is NOT evidence that no SCPs apply.
+            return [], (f"Organization SCPs could not be read ({code}); guardrails are not fully modelled, so reachability "
+                        "may be over-estimated (an SCP can only deny more). Resource discovery is unaffected."), "unavailable"
+        except BotoCoreError as exc:
+            return [], f"Organization SCPs could not be read ({type(exc).__name__}); guardrails are not fully modelled", "unavailable"

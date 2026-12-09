@@ -17,6 +17,8 @@ from .errors import ServiceError
 from .services.event_listener import start_listener, stop_listener
 from .services.runtime import Runtime, set_runtime
 
+log = logging.getLogger("aegistwin")
+
 logging.basicConfig(level=logging.INFO, format='{"ts":"%(asctime)s","level":"%(levelname)s","logger":"%(name)s","msg":"%(message)s"}')
 
 
@@ -48,6 +50,13 @@ def create_app(settings: Settings | None = None, adapter=None) -> FastAPI:
             rt.environment(fresh=True)
         except ServiceError:
             pass  # surfaced honestly through /api/status
+        if hasattr(rt.adapter, "validate_operator"):
+            try:  # read-only STS check; the result (never credentials) is shown in /api/status and gates live mutations
+                result = rt.adapter.validate_operator()
+                if result["status"] != "PASS":
+                    log.warning("operator identity validation %s: %s", result["status"], result["detail"])
+            except Exception as exc:  # noqa: BLE001
+                log.warning("operator identity validation failed: %s", type(exc).__name__)
         start_listener(rt)
         yield
         stop_listener(rt)

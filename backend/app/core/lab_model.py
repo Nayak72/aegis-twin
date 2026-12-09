@@ -57,6 +57,22 @@ class LabMap:
     region: str
     names: dict[str, str]
     operator_names: list[str] = field(default_factory=list)
+    # Exact IAM ARNs of the explicitly authorized operator identities (users or roles). Derived from operator_names in
+    # the lab account plus any configured AEGIS_AUTHORIZED_OPERATOR_ARNS; never extended with whatever STS returns.
+    operator_arns: set[str] = field(default_factory=set)
+
+    def __post_init__(self):
+        if self.account_id:
+            self.operator_arns = set(self.operator_arns) | {f"arn:aws:iam::{self.account_id}:user/{n}" for n in self.operator_names if n}
+
+    def is_operator(self, actor_arn: str | None, actor_name: str | None = None, account_id: str | None = None) -> bool:
+        """Authorized operator recognition. ARN-based whenever an ARN is known (assumed-role session ARNs are reduced to
+        their role ARN); the IAM user-name fallback applies only to records that carry no ARN, in the lab account."""
+        if actor_arn:
+            return principal_arn(actor_arn) in self.operator_arns
+        if account_id and account_id != self.account_id:
+            return False
+        return bool(actor_name and actor_name in self.operator_names)
 
     def arn(self, logical: str) -> str:
         n = self.names[logical]
@@ -115,6 +131,20 @@ class LabMap:
         return None
 
 
+def principal_arn(arn: str | None) -> str | None:
+    """Normalize a caller ARN to the IAM principal it acts as.
+
+    arn:aws:sts::<acct>:assumed-role/<role>/<session> -> arn:aws:iam::<acct>:role/<role>; IAM user/role ARNs are returned
+    unchanged (any IAM path is kept, so matching stays exact)."""
+    if not arn:
+        return arn
+    parts = arn.split(":", 5)
+    if len(parts) == 6 and parts[2] == "sts" and parts[5].startswith("assumed-role/"):
+        role = parts[5].split("/")[1]
+        return f"arn:aws:iam::{parts[4]}:role/{role}"
+    return arn
+
+
 def fixture_lab_map(fixture_dir: Path) -> LabMap:
     data = json.loads((fixture_dir / "baseline.json").read_text(encoding="utf-8"))
     lab = data["lab"]
@@ -123,7 +153,8 @@ def fixture_lab_map(fixture_dir: Path) -> LabMap:
 
 def aws_lab_map(settings) -> LabMap:
     ops = [n for n in [settings.operator_user_name, "aegistwin-provisioner"] if n]
-    return LabMap(settings.allowed_account_id, settings.aws_region, dict(settings.aws_names), ops)
+    extra = {a for a in getattr(settings, "authorized_operator_arns", []) or [] if a}
+    return LabMap(settings.allowed_account_id, settings.aws_region, dict(settings.aws_names), ops, extra)
 
 
 def services() -> list[Service]:

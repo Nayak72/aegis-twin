@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from ..schemas import ChangeOp, Environment, Policy
 from .lab_model import LabMap, approved_policies, approved_resource_policy, approved_trust, containment_prefix
@@ -159,7 +159,13 @@ def deny_policy(statements: list[dict]) -> dict:
 
 
 def revoke_sessions_statement(before: datetime) -> dict:
-    """Same shape as the AWS 'revoke active sessions' policy (AWSRevokeOlderSessions)."""
+    """Same shape as the AWS 'revoke active sessions' policy (AWSRevokeOlderSessions).
+
+    The policy timestamp has whole-second precision. A cutoff with a fractional second is rounded UP: flooring it would
+    leave a known dangerous session issued earlier in that same second unaffected (its issue time would not be
+    DateLessThan the floored value). Rounding up only extends the deny to sessions issued < 1 s after the cutoff."""
+    if before.microsecond:
+        before = before.replace(microsecond=0) + timedelta(seconds=1)
     return {"Sid": "RevokeOlderSessions", "Effect": "Deny", "Action": ["*"], "Resource": ["*"],
             "Condition": {"DateLessThan": {"aws:TokenIssueTime": before.strftime("%Y-%m-%dT%H:%M:%SZ")}}}
 
