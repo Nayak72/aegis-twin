@@ -18,7 +18,8 @@ export function runFeedback(r) {
   const st = r.run?.status
   if (st === 'FAILED') return { kind: 'error', message: `Scenario run ${r.run_id} failed.` }
   if (st === 'WAITING_FOR_EVIDENCE') return { kind: 'info', message: `Scenario configured (run ${r.run_id}); waiting for CloudTrail evidence.` }
-  return { kind: 'success', message: `Scenario started · run ${r.run_id} · ${String(st || '').replaceAll('_', ' ').toLowerCase()}` }
+  if (st === 'DETECTED') return { kind: 'success', message: `Scenario started · run ${r.run_id} · evidence detected` }
+  return { kind: 'warn', message: `Scenario run ${r.run_id || '?'} returned an unexpected status (${st || r.status || 'none'}); check the workspace.` }
 }
 
 export function remediationFeedback(r) {
@@ -50,7 +51,9 @@ export function rollbackFeedback(r) {
 export function resetFeedback(r) {
   if (r?.status === 'SUCCEEDED') return { kind: 'success', message: `Lab reset verified${r.archived_run ? ` · run ${r.archived_run.archived_run} archived` : ''}.` }
   if (r?.status === 'DRY_RUN') return { kind: 'info', message: 'Reset dry run: nothing changed; the active run was not archived.' }
-  return { kind: 'warn', message: `Reset INCOMPLETE — configuration ${r?.configuration_restored}, sessions ${r?.known_sessions_contained}, services ${r?.legitimate_services_verified}.` }
+  if (r?.status === 'RESTORED_UNVERIFIED') return { kind: 'warn', message: 'Configuration restored per the model, but live verification was unavailable — not a verified baseline.' }
+  if (r?.status !== 'INCOMPLETE') return { kind: 'warn', message: `Reset returned an unexpected status (${r?.status || 'none'}).` }
+  return { kind: 'warn', message: `Reset INCOMPLETE — configuration ${r?.configuration_restored}, sessions ${r?.known_sessions_contained}, live services ${r?.actual_service_availability ?? r?.legitimate_services_verified}.` }
 }
 
 // Strategy shown on Remediation: the Simulator's selection always wins; an approval for another strategy is a mismatch.

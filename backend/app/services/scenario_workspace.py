@@ -127,7 +127,7 @@ def run_dict(row: ScenarioRunRow) -> dict:
     d = _details(row)
     return {"run_id": row.run_id, "scenario_id": row.scenario_id, "status": row.status, "active": row.active,
             "archived": row.archived, "mode": row.mode, "incident_id": row.incident_id, "simulation_id": row.simulation_id,
-            "baseline_revision": row.baseline_revision, "outcome_status": d.get("outcome_status") or row.status,
+            "baseline_revision": row.baseline_revision, "outcome_status": outcome_status(row),
             "recovery_required": bool((d.get("recovery") or {}).get("required")), "created_at": inc._iso(row.created_at),
             "updated_at": inc._iso(row.updated_at), "stage_times": d.get("stage_times", {}),
             "related_incident_ids": d.get("related_incident_ids", []), "notes": d.get("notes", [])}
@@ -189,6 +189,11 @@ def _snapshot(db, row: ScenarioRunRow, stage: str, graph: dict, revision: str | 
         incident = db.get(IncidentRow, row.incident_id)
     services = [{"id": n["data"]["id"], "label": n["data"].get("label"), "status": n["data"].get("status")}
                 for n in graph.get("nodes", []) if n["data"].get("type") == "APPLICATION_SERVICE"]
+    env_obj = extra.pop("env", None)
+    if "discovery_complete" not in extra:
+        extra["discovery_complete"] = (not env_obj.warnings) if env_obj is not None else True
+        if env_obj is not None and env_obj.warnings:
+            extra["discovery_warnings"] = list(env_obj.warnings)[:10]
     snap = ScenarioSnapshotRow(run_id=row.run_id, scenario_id=row.scenario_id, stage=stage, environment_revision=revision,
                                simulation_id=extra.pop("simulation_id", None), strategy_id=extra.pop("strategy_id", None),
                                evidence_revision=evidence_revision(incident), threat_context_revision=threat_context_revision(incident),
@@ -245,54 +250,104 @@ def _run_identities(db, row: ScenarioRunRow, sc: dict | None) -> set[str]:
     return ids
 
 
-def _run_event_ids(db, row: ScenarioRunRow, sc: dict | None = None) -> list[int]:
-    """Events reliably belonging to this run.
-
-    * Recorded/fixture events carry an exercise tag: exactly ``run-<run_id>`` belongs here, anything else never does.
-    * Live (untagged) events need BOTH the run's time window AND a relationship to the run: the actor is the run's
-      affected identity, a known session role, or a session issued by the affected identity. Anything else stays
-      unclassified - an event is never attributed just because it happened while a scenario was active.
-    """
-    exercise = f"run-{row.run_id}"
-    d = _details(row)
-    start = as_utc(row.created_at) - timedelta(seconds=5)
-    end = d.get("ended_at")
-    idents = _run_identities(db, row, sc) if row.mode != "fixture" else set()
-    affected = sc["affected_identity"] if sc else None
-    out = []
-    for ev in db.scalars(select(EventRow).where(EventRow.run_id.is_(None))).all():
-        data = json.loads(ev.normalized_data_json)
-        if data.get("exercise"):
-            if data["exercise"] == exercise:
-                out.append(ev.id)
-            continue
-        if row.mode == "fixture":
-            continue
-        t = as_utc(ev.event_time)
-        if t < start or (end is not None and t.isoformat() >= end):
-            continue
-        actor = data.get("actor_identity")
-        if actor in idents or (affected and data.get("session_issuer") == affected) or (affected and data.get("target_identity") == affected
-                                                                                       and data.get("classification") == "setup"):
-            out.append(ev.id)
+def _scenario_scope(sc: dict | None) -> set[str]:
+    """Lab resources/identities a scenario's activity concerns (targets, setup targets, activity resources)."""
+    if not sc:
+        return set()
+    out = {sc["affected_identity"], *(sc.get("critical_targets") or [])}
+    for o in sc.get("setup_operations") or []:
+        if isinstance(o, dict) and o.get("target"):
+            out.add(o["target"])
+    for a in sc.get("aws_activity") if isinstance(sc.get("aws_activity"), list) else []:
+        for k in ("resource", "role"):
+            if a.get(k):
+                out.add(a[k])
+        if a.get("call") == "invoke_lambda":
+            out.add("aegis-document-service")
     return out
 
 
-def attribute(db, row: ScenarioRunRow, sc: dict | None = None) -> dict:
+def _event_candidates(data: dict, t, runs: list[tuple]) -> tuple[list[str], str]:
+    """Runs this event could belong to, and why. runs: (row, sc, identities, scope, start, end)."""
+    if data.get("exercise"):
+        tagged = [r.run_id for r, *_ in runs if data["exercise"] == f"run-{r.run_id}"]
+        return tagged, "exercise tag"
+    hits = []
+    for row, sc, idents, scope, start, end in runs:
+        if row.mode == "fixture" or t < start or (end is not None and t >= end):
+            continue
+        affected = sc["affected_identity"] if sc else None
+        actor = data.get("actor_identity")
+        related = actor in idents or (affected and data.get("session_issuer") == affected) or (
+            affected and data.get("target_identity") == affected and data.get("classification") == "setup")
+        if related:
+            hits.append((row, scope))
+    if len(hits) <= 1:
+        return [h[0].run_id for h in hits], "run window + related identity"
+    # Several runs plausible (e.g. near a switching boundary, same reporting identity): narrow by target/operation scope.
+    targets = set(data.get("target_resources") or []) | ({data["target_identity"]} if data.get("target_identity") else set())
+    narrowed = [r for r, scope in hits if targets & scope]
+    return ([narrowed[0].run_id] if len(narrowed) == 1 else [r.run_id for r, _ in hits]), "target scope"
+
+
+def _assign_events(rt: Runtime, db) -> dict[str, list[int]]:
+    """Attribute unassigned events. An event is assigned only when exactly one run is supported; otherwise it stays
+    unclassified (ambiguity is never resolved by picking the first match)."""
+    rows = db.scalars(select(ScenarioRunRow).where(ScenarioRunRow.run_id.not_like("legacy-%")).order_by(ScenarioRunRow.id)).all()
+    runs = []
+    for row in rows:
+        sc = _registry(rt).get(row.scenario_id)
+        end = _details(row).get("ended_at")
+        runs.append((row, sc, _run_identities(db, row, sc), _scenario_scope(sc), as_utc(row.created_at) - timedelta(seconds=5),
+                     as_utc(inc.parse_time(end)) if end else None))
+    out: dict[str, list[int]] = {}
+    ambiguous = []
+    for ev in db.scalars(select(EventRow).where(EventRow.run_id.is_(None))).all():
+        data = json.loads(ev.normalized_data_json)
+        cands, why = _event_candidates(data, as_utc(ev.event_time), runs)
+        if len(cands) == 1:
+            out.setdefault(cands[0], []).append(ev.id)
+        elif len(cands) > 1:
+            ambiguous.append(ev.event_id)
+    by_id = {r.run_id: r for r, *_ in runs}
+    for rid, ids in out.items():
+        _stamp(db, EventRow, ids, by_id[rid])
+    if ambiguous:
+        log.info("left %d event(s) unclassified: several scenario runs were plausible", len(ambiguous))
+    return out
+
+
+def _run_event_ids(db, row: ScenarioRunRow, sc: dict | None = None) -> list[int]:
+    """Exercise-tagged events of this run (used right after a fixture run); live events go through _assign_events."""
+    exercise = f"run-{row.run_id}"
+    return [ev.id for ev in db.scalars(select(EventRow).where(EventRow.run_id.is_(None))).all()
+            if json.loads(ev.normalized_data_json).get("exercise") == exercise]
+
+
+def attribute(db, row: ScenarioRunRow, sc: dict | None = None, new_event_ids: list[int] | None = None) -> dict:
     """Attach evidence and incidents to the run. Incidents are matched by their evidence events, never by identity.
 
+    A detection whose supporting events belong to several runs is not moved into any of them (kept apart and noted).
     Late evidence for an archived run is recorded as a dated supplement; its frozen report is never rewritten."""
-    ev_ids = _run_event_ids(db, row, sc)
-    _stamp(db, EventRow, ev_ids, row)
+    ev_ids = _run_event_ids(db, row, sc) if new_event_ids is None else new_event_ids
+    if new_event_ids is None:
+        _stamp(db, EventRow, ev_ids, row)
     run_events = set(db.scalars(select(EventRow.event_id).where(EventRow.run_id == row.run_id)).all())
     if not run_events:
         return {"events": 0}
-    candidates = []
+    candidates, split = [], []
     for incident in db.scalars(select(IncidentRow).where((IncidentRow.run_id.is_(None)) | (IncidentRow.run_id == row.run_id))).all():
         held = set(json.loads(incident.evidence_json or "{}").get("supporting_event_ids", []))
-        if held & run_events:
-            candidates.append(incident)
+        if not held & run_events:
+            continue
+        owners = set(db.scalars(select(EventRow.run_id).where(EventRow.event_id.in_(held))).all()) - {None}
+        if owners - {row.run_id}:
+            split.append(incident.id)  # evidence spans several runs: never silently merged into one
+            continue
+        candidates.append(incident)
     d = _details(row)
+    if split:
+        d["cross_run_detections"] = sorted(set(d.get("cross_run_detections", [])) | set(split))
     if ev_ids and row.archived:
         new_ids = list(db.scalars(select(EventRow.event_id).where(EventRow.id.in_(ev_ids))).all())
         d.setdefault("late_evidence", []).append({"recorded_at": utcnow().isoformat(), "event_ids": sorted(new_ids),
@@ -314,20 +369,19 @@ def attribute(db, row: ScenarioRunRow, sc: dict | None = None) -> dict:
 
 
 def on_ingest(rt: Runtime) -> dict:
-    """Called after every ingestion: attribute new events to the run they reliably belong to (active or archived)."""
+    """Called after every ingestion: attribute new events to the single run they reliably belong to (active or archived)."""
     out = {}
     with session_scope() as db:
-        pending = db.scalar(select(EventRow.id).where(EventRow.run_id.is_(None)).limit(1))
-        if pending is None:
+        if db.scalar(select(EventRow.id).where(EventRow.run_id.is_(None)).limit(1)) is None:
             return out
-        rows = db.scalars(select(ScenarioRunRow).where(ScenarioRunRow.run_id.not_like("legacy-%")).order_by(ScenarioRunRow.id)).all()
-        for row in rows:
+        assigned = _assign_events(rt, db)
+        for rid, ids in assigned.items():
+            row = db.scalars(select(ScenarioRunRow).where(ScenarioRunRow.run_id == rid)).one()
             sc = _registry(rt).get(row.scenario_id)
-            res = attribute(db, row, sc)
-            if res.get("events"):
-                out[row.run_id] = res["events"]
-                if row.active and row.status == "DETECTED" and not _latest_snapshot(db, row.run_id, "attack"):
-                    _capture_attack(rt, db, row, sc)
+            attribute(db, row, sc, new_event_ids=ids)
+            out[rid] = len(ids)
+            if row.active and row.status == "DETECTED" and not _latest_snapshot(db, rid, "attack"):
+                _capture_attack(rt, db, row, sc)
     return out
 
 
@@ -436,7 +490,7 @@ def archive(rt: Runtime, db, row: ScenarioRunRow, status: str = "RESET", reason:
     if env is not None:
         sc = _registry(rt).get(row.scenario_id) or {"affected_identity": ""}
         graph, res = _attack_graph(env, _ctx_for(sc, incident))
-        _snapshot(db, row, "reset", graph, environment_revision(env), reason=reason, analysis=_analysis_digest(res))
+        _snapshot(db, row, "reset", graph, environment_revision(env), reason=reason, analysis=_analysis_digest(res), env=env)
     row.active = False
     row.archived = True
     db.flush()
@@ -520,8 +574,16 @@ def run_summary(db, row: ScenarioRunRow | None) -> dict | None:
 
 
 def outcome_status(row: ScenarioRunRow) -> str:
-    """The security outcome reached before archival (an archived run's status is RESET; its outcome is kept apart)."""
-    return _details(row).get("outcome_status") or row.status
+    """The security outcome reached before archival (an archived run's status is RESET; its outcome is kept apart).
+    Runs archived before outcomes were stored fall back to their last recorded non-RESET stage."""
+    d = _details(row)
+    if d.get("outcome_status"):
+        return d["outcome_status"]
+    if row.status == "RESET":
+        stages = [k for k in (d.get("stage_times") or {}) if k != "RESET"]
+        if stages:
+            return stages[-1]
+    return row.status
 
 
 def list_scenarios(rt: Runtime) -> list[dict]:
@@ -580,6 +642,8 @@ def evaluate_simulation_validity(rt: Runtime, db, row: ScenarioRunRow, env=None)
         reasons.append("environment_changed")
     if original["evidence_revision"] != current["evidence_revision"]:
         reasons.append("evidence_changed")
+    if original["threat_context_revision"] != current["threat_context_revision"]:
+        reasons.append("threat_context_changed")
     if original["affected_identity"] != current["affected_identity"]:
         reasons.append("identity_changed")
     if original["sessions"] != current["sessions"]:
@@ -590,7 +654,7 @@ def evaluate_simulation_validity(rt: Runtime, db, row: ScenarioRunRow, env=None)
     nxt = None
     if "run_not_active" in reasons:
         nxt = "run the scenario again to create an active run"
-    elif {"evidence_changed", "identity_changed", "session_context_changed"} & set(reasons):
+    elif {"evidence_changed", "threat_context_changed", "identity_changed", "session_context_changed"} & set(reasons):
         nxt = "re-analyze and re-simulate"
     elif reasons:
         nxt = "re-simulate"
@@ -811,7 +875,9 @@ def graph(rt: Runtime, scenario_id: str, stage: str = "baseline", strategy_id: s
                                     "(inapplicable or not simulated)")
             before = _source_snapshot(db, row, row.simulation_id)
             before_graph = json.loads(before.graph_json) if before else None
-            diff = graph_diff(before_graph, chosen["predicted_graph"], ops=chosen.get("ops"), evidence_quality="predicted")
+            diff = graph_diff(before_graph, chosen["predicted_graph"], ops=chosen.get("ops"), evidence_quality="predicted",
+                              before_analysis=json.loads(before.details_json or "{}").get("analysis") if before else None,
+                              after_analysis={"reachable_critical": chosen.get("critical_after") or [], "unknown_critical": chosen.get("unknown_critical_after") or []})
             return _graph_payload(scenario_id, rid, stage, chosen["predicted_graph"], chosen.get("after_revision"),
                                   simulation_id=row.simulation_id, strategy_id=chosen["strategy_id"], diff=diff,
                                   source_snapshot_id=before.id if before else None, prediction=True,
@@ -827,44 +893,55 @@ def graph(rt: Runtime, scenario_id: str, stage: str = "baseline", strategy_id: s
         approved_sim = (_details(row).get("approval") or {}).get("simulation_id") or row.simulation_id
         ref = _source_snapshot(db, row, approved_sim) or _latest_snapshot(db, rid, "attack")
         ops = _executed_ops(db, row) if stage == "actual" else []
-        diff = graph_diff(json.loads(ref.graph_json), g, ops=ops, evidence_quality="verified" if stage == "actual" else "observed") if ref else None
+        details = json.loads(snap.details_json or "{}")
+        complete = details.get("discovery_complete", True)
+        # An actual discovery snapshot is "observed"; it is "verified" only when the live security verification passed.
+        quality = "verified" if stage == "actual" and details.get("security_status") == "PASS" and complete else "observed"
+        ref_analysis = json.loads(ref.details_json or "{}").get("analysis") if ref else None
+        diff = graph_diff(json.loads(ref.graph_json), g, ops=ops, discovery_complete=complete, evidence_quality=quality,
+                          before_analysis=ref_analysis, after_analysis=details.get("analysis")) if ref else None
         return _graph_payload(scenario_id, rid, stage, g, snap.environment_revision, inc._iso(snap.created_at), diff=diff,
                               reference_snapshot_id=ref.id if ref else None,
                               overlay=diff_overlay(json.loads(ref.graph_json), g, diff) if ref else None, **_snap_meta(snap))
 
 
 # ------------------------------------------------------------------------------------------------- lifecycle: preview / run
-def _switch_plan(rt: Runtime, scenario_id: str, env) -> dict:
+def _switch_plan(rt: Runtime, scenario_id: str, env, cutoff=None) -> dict:
     """Everything a scenario activation will do, in order: restore the previous configuration (keeping known sessions
     contained), verify the baseline, archive the active run, then apply the requested scenario's setup."""
     from .lab_reset import known_sessions, restoration_plan, session_exposure
 
     sc = _scenario(rt, scenario_id)
     sessions = known_sessions()
-    restore, notes = restoration_plan(env, rt.lab, True, sessions)
+    cutoff = cutoff or utcnow()
+    restore, notes = restoration_plan(env, rt.lab, True, sessions, cutoff=cutoff)
     setup = [ChangeOp(**rt.lab.render(o)) for o in sc["setup_operations"]]
     with session_scope() as db:
         prev = _active_row(db)
         prev_id = prev.run_id if prev else None
     digest = _digest({"restore": [o.model_dump(mode="json") for o in restore], "setup": [o.model_dump(mode="json") for o in setup],
                       "previous_run": prev_id, "scenario": scenario_id})
-    return {"restore": restore, "setup": setup, "notes": notes, "sessions": sessions, "previous_run": prev_id,
+    return {"restore": restore, "setup": setup, "notes": notes, "sessions": sessions, "previous_run": prev_id, "cutoff": cutoff,
             "session_exposure": session_exposure(env, sessions), "digest": digest}
 
 
 def preview(rt: Runtime, scenario_id: str) -> dict:
+    from .lab_reset import freeze_plan, ops_digest
+
     out = scenario_service.preview(rt, scenario_id)
-    env = rt.environment()
+    env = rt.environment(fresh=True)
     plan = _switch_plan(rt, scenario_id, env)
     with session_scope() as db:
         other = _active_row(db)
-        # Bind the approval token to the exact combined plan (restore + setup), the active run and the revision.
-        for op in db.scalars(select(OperationRow).where(OperationRow.kind == "scenario_preview", OperationRow.reference == scenario_id,
-                                                        OperationRow.status == "PENDING")).all():
-            d = json.loads(op.details_json)
-            if d.get("token") == out["operation_token"]:
-                d.update(op_digest=plan["digest"], previous_run=plan["previous_run"])
-                op.details_json = json.dumps(d, default=str)
+        # The approval covers exactly these stored operations (restore + setup, with the frozen session-restriction cutoff),
+        # the active run, the environment and the known-session context. Execution never regenerates them.
+        token, frozen = freeze_plan(db, "scenario_activation", scenario_id, plan["restore"] + plan["setup"], env, plan["sessions"],
+                                    rt.settings.approval_ttl_seconds,
+                                    {"previous_run": plan["previous_run"], "scenario": scenario_id, "restore_count": len(plan["restore"]),
+                                     "setup_digest": ops_digest(plan["setup"])}, cutoff=plan["cutoff"], account=rt.lab.account_id)
+    out["operation_token"] = token
+    out["expires_at"] = frozen["expires_at"]
+    plan["digest"] = frozen["op_digest"]
     out["baseline_restoration"] = [describe_op(o, env) for o in plan["restore"]]
     out["active_run"] = run_dict(other) if other else None
     out["previous_run"] = plan["previous_run"]
@@ -890,7 +967,7 @@ def mark_recovery(operation: str, reason: str) -> None:
 
 
 def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest) -> dict:
-    from .lab_reset import apply_restoration, verify_reset
+    from .lab_reset import actual_verification, apply_restoration, verify_reset
 
     sc = _scenario(rt, scenario_id)
     fixture = rt.settings.is_fixture
@@ -898,20 +975,24 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest) -> dict:
         raise bad_request("approval_required", "AWS mode requires a previewed operation token, approved_by and acknowledge")
     with rt.lock:
         env = rt.environment(fresh=True)
-        plan = _switch_plan(rt, scenario_id, env)
+        if fixture:
+            plan = _switch_plan(rt, scenario_id, env)
+        else:
+            from .lab_reset import known_sessions, load_frozen, ops_digest
+
+            with session_scope() as db:
+                prev = _active_row(db)
+                prev_run = prev.run_id if prev else None
+            sessions = known_sessions()
+            ops, frozen = load_frozen("scenario_activation", scenario_id, req.operation_token, env, sessions,
+                                      {"previous_run": prev_run, "scenario": scenario_id, "account": rt.lab.account_id}, req.approved_by)
+            n = frozen["restore_count"]
+            setup_now = [ChangeOp(**rt.lab.render(o)) for o in sc["setup_operations"]]
+            if ops_digest(ops[n:]) != frozen["setup_digest"] or ops_digest(setup_now) != frozen["setup_digest"]:
+                raise conflict("stale_preview", "the scenario setup definition changed since preview; preview again")
+            plan = {"restore": ops[:n], "setup": ops[n:], "sessions": sessions, "previous_run": prev_run, "digest": frozen["op_digest"]}
         prev_id = plan["previous_run"]
         if not fixture:
-            with session_scope() as db:
-                op_row = inc._consume_operation(db, "scenario_preview", scenario_id, req.operation_token, environment_revision(env))
-                bound = json.loads(op_row.details_json)
-                if bound.get("op_digest") != plan["digest"] or bound.get("previous_run") != prev_id:
-                    op_row.status = "STALE"
-                    stale = True
-                else:
-                    op_row.approved_by = req.approved_by
-                    stale = False
-            if stale:
-                raise conflict("stale_preview", "the activation plan changed since preview (active run or operations); preview again")
             if rt.settings.dry_run:
                 # Dry run: nothing is changed, the active run is NOT archived and no run is claimed as activated.
                 return {"scenario_id": scenario_id, "mode": "aws", "status": "DRY_RUN", "run_id": None, "run": None,
@@ -928,8 +1009,15 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest) -> dict:
                 mark_recovery("activation", "baseline restoration failed before activating " + scenario_id)
                 raise conflict("baseline_restoration_failed", "baseline restoration failed; the next scenario was not applied",
                                {"results": restored})
-        env = rt.environment(fresh=True)
-        check = verify_reset(env, rt.lab, True, plan["sessions"])
+        env_before = env
+        try:
+            env = rt.environment(fresh=True)
+            actual = actual_verification(rt, env_before, plan["sessions"])
+        except Exception as exc:  # noqa: BLE001 - restoration ran but could not be checked: never continue to setup
+            mark_recovery("activation", f"post-restoration discovery/verification failed: {type(exc).__name__}: {exc}")
+            raise conflict("baseline_unverifiable", "the restored baseline could not be discovered/verified; the scenario was not applied",
+                           {"error": str(exc)}) from exc
+        check = verify_reset(env, rt.lab, True, plan["sessions"], actual=actual, fixture=fixture)
         if not check["baseline_verified"]:
             mark_recovery("activation", "baseline could not be verified before activating " + scenario_id)
             raise conflict("baseline_required", "the lab could not be verified at the baseline; the scenario was not applied",
@@ -1032,7 +1120,9 @@ def _service_diff(before: list[dict], after: list[dict]) -> list[dict]:
 
 def _strategy_result(r: dict, before_graph: dict | None, services_before: list[dict]) -> dict:
     predicted = r.get("predicted_graph")
-    diff = graph_diff(before_graph, predicted, ops=r.get("ops"), evidence_quality="predicted") if predicted else None
+    diff = graph_diff(before_graph, predicted, ops=r.get("ops"), evidence_quality="predicted",
+                      before_analysis={"reachable_critical": r.get("critical_before") or [], "unknown_critical": []},
+                      after_analysis={"reachable_critical": r.get("critical_after") or [], "unknown_critical": r.get("unknown_critical_after") or []}) if predicted else None
     sim_only = bool(r.get("simulation_only")) or r["strategy_id"] in SIMULATION_ONLY
     eligible = r["applicable"] and not sim_only and not r.get("unsafe") and r.get("score") is not None
     return {
@@ -1102,7 +1192,10 @@ def strategies(rt: Runtime, scenario_id: str, run_id: str | None = None) -> dict
         results = [_strategy_result(r, before_graph, sim.get("services_before")) for r in _strategy_rows(db, row)]
         return {"scenario_id": scenario_id, "run_id": row.run_id, "simulation_id": row.simulation_id,
                 "environment_revision": sim["environment_revision"], "evaluation_timestamp": sim.get("evaluation_timestamp"),
-                "evidence_revision": evidence_revision(incident), "services_before": sim.get("services_before"),
+                "simulation_evidence_revision": (simulation_context(db, row) or {}).get("evidence_revision"),
+                "current_evidence_revision": evidence_revision(incident),
+                "simulation_threat_context_revision": (simulation_context(db, row) or {}).get("threat_context_revision"),
+                "current_threat_context_revision": threat_context_revision(incident), "services_before": sim.get("services_before"),
                 "before_graph": before_graph, "strategy_results": results, "recommendation": sim["recommendation"],
                 "formula": {"R": "(A0 - A1) / A0", "D": "weighted disruption of legitimate services", "S": "0.7(1 - R) + 0.3D"},
                 "validity": (validity := (evaluate_simulation_validity(rt, db, row) if row.active else
@@ -1259,7 +1352,7 @@ def verify(rt: Runtime, scenario_id: str, run_id: str | None = None) -> dict:
                 _move(row, target)
             env = rt.environment()
             g, res = _attack_graph(env, _ctx_for(sc, db.get(IncidentRow, iid)))
-            _snapshot(db, row, "actual", g, environment_revision(env), verification_id=out["id"], analysis=_analysis_digest(res),
+            _snapshot(db, row, "actual", g, environment_revision(env), verification_id=out["id"], analysis=_analysis_digest(res), env=env,
                       security_status=sec, availability_status=out["availability_status"])
             out["run_status"] = row.status
         return out
@@ -1302,12 +1395,12 @@ def rollback(rt: Runtime, scenario_id: str, body: dict, preview_only: bool) -> d
             _move(row, "ROLLED_BACK")
             env = rt.environment()
             g, res = _attack_graph(env, _ctx_for(sc, db.get(IncidentRow, iid)))
-            _snapshot(db, row, "rolled_back", g, environment_revision(env), analysis=_analysis_digest(res))
+            _snapshot(db, row, "rolled_back", g, environment_revision(env), analysis=_analysis_digest(res), env=env)
             out["run_status"] = row.status
         return {**out, "scenario_id": scenario_id, "run_id": rid}
 
 
-def on_reset(rt: Runtime, env_after, baseline_verified: bool) -> dict | None:
+def on_reset(rt: Runtime, env_after, baseline_verified: bool, reason: str = "lab reset") -> dict | None:
     """Called by lab_reset after a verified (non-dry-run) reset: archive the active run."""
     if not baseline_verified:
         return None
@@ -1315,7 +1408,7 @@ def on_reset(rt: Runtime, env_after, baseline_verified: bool) -> dict | None:
         row = _active_row(db)
         if row is None:
             return None
-        archive(rt, db, row, reason="lab reset", env=env_after)
+        archive(rt, db, row, reason=reason, env=env_after)
         d = _details(row)
         return {"archived_run": row.run_id, "scenario_id": row.scenario_id,
                 "downstream_sessions": d.get("downstream_sessions", [])}

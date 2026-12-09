@@ -232,6 +232,9 @@ def run_detection(rt: Runtime, since: datetime, allow_create: bool = True) -> di
                 d["classification"] = labels.get(r.event_id)
                 r.normalized_data_json = json.dumps(d, default=str)
         identities = sorted({d["affected_identity"] for d in drafts})
+        from ..models import ScenarioRunRow
+        # Incidents owned by an archived scenario run are frozen evidence: new drafts never update or extend them.
+        frozen_runs = set(db.scalars(select(ScenarioRunRow.run_id).where(ScenarioRunRow.archived.is_(True))).all())
         if not allow_create:
             # Re-evaluation: untouched incidents whose evidence no current rule supports any more are closed (with reason).
             supported = {i for d in drafts for i in d["supporting_event_ids"]}
@@ -253,17 +256,18 @@ def run_detection(rt: Runtime, since: datetime, allow_create: bool = True) -> di
             related = [(inc, set(json.loads(inc.evidence_json).get("supporting_event_ids", []))) for inc in reversed(existing)
                        if inc.affected_identity == draft["affected_identity"]]
             related = [(inc, held) for inc, held in related if ids & held]
+            mutable = [(inc, held) for inc, held in related if inc.run_id not in frozen_runs]
             covered = set().union(*(held for _, held in related)) if related else set()
             if related and ids <= covered:
                 # Nothing new. If rules were refined since, refresh the classification of the open incident holding it.
-                owner = next((inc for inc, held in related if ids <= held and inc.status not in POST_EXECUTION), None)
+                owner = next((inc for inc, held in mutable if ids <= held and inc.status not in POST_EXECUTION), None)
                 if owner is not None and (owner.scenario_id != draft.get("scenario_id")
                                           or json.loads(owner.evidence_json).get("classification") != draft.get("classification")):
                     _apply_draft(owner, draft)
                     owner.updated_at = utcnow()
                     updated.append(owner.id)
                 continue
-            open_inc = next((inc for inc, _ in related if inc.status not in POST_EXECUTION), None)
+            open_inc = next((inc for inc, _ in mutable if inc.status not in POST_EXECUTION), None)
             if open_inc is not None:
                 if open_inc.title.startswith("Follow-up: "):
                     draft = {**draft, "title": f"Follow-up: {draft['title']}"}
@@ -276,7 +280,7 @@ def run_detection(rt: Runtime, since: datetime, allow_create: bool = True) -> di
             if related:
                 held_all = set().union(*(h for _, h in related))
                 new_items = [e for e in draft["evidence"] if e["event_id"] not in held_all]
-                if new_items and all(e.get("authorized_actor") for e in new_items):
+                if new_items and all(e.get("authorized_actor") for e in new_items) and related[0][0].run_id not in frozen_runs:
                     # Late-arriving records of our OWN authorized changes (setup, remediation, rollback, reset):
                     # add them to the latest incident's audit trail instead of opening a new incident.
                     latest = related[0][0]

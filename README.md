@@ -59,7 +59,7 @@ Fixture lab state lives in `data/runtime/fixture_state.json` (recreated from `da
 
 ## Testing
 ```bash
-cd backend && .venv/Scripts/python -m pytest -q        # 227 tests, no AWS credentials, no network
+cd backend && .venv/Scripts/python -m pytest -q        # 252 tests (fixture + mocked AWS), no credentials, no network
 cd frontend && npm ci && npm test && npm run build     # 27 Vitest/RTL tests + production build (fonts are bundled: works offline)
 python scripts/run_evaluation.py                       # 46 labelled cases (incl. 34 randomized) + R06 sweep
 python scripts/generate_fixtures.py                    # regenerate fixture baseline/scenarios/events (deterministic)
@@ -121,3 +121,24 @@ Lab-only, same-account, dummy data, restricted IAM model, heuristic severity, ma
 - **Live AWS behaviour remains unverified** until the authorised, human-supervised tests are performed.
 
 Local preview without touching AWS: use the `backend-fixture` launch configuration (fixture mode, separate SQLite file).
+
+### Approvals, reset verification and evidence (V3)
+
+- Activation and reset previews store the exact operations, the frozen session-restriction cutoff, the environment
+  revision, the known-session revision, the active run and the account. Execution runs only those stored operations and
+  rejects the preview (persisted as STALE/EXPIRED) if any of them changed - a new role session invalidates it.
+- Reset results separate configuration restoration, modelled containment, known-session containment and actual service
+  availability. Fixture mode uses simulated probes; AWS mode uses the designated lab identities with bounded retries.
+  Missing test credentials/network errors are UNKNOWN: the result is `RESTORED_UNVERIFIED`, never a verified baseline.
+- Graph comparisons use a tri-state exposure model (REACHABLE / NOT_REACHABLE / UNKNOWN). Incomplete discovery is
+  considered before any other cause; a relationship is BLOCKED only when a deny that covers its action and resource
+  (and supported condition) explains it. Actual graphs are "verified" only when security verification passed.
+- Live (untagged) CloudTrail events are assigned to a run only when exactly one run is supported by its window,
+  related identity/sessions and target scope; ambiguous events stay unclassified. Incidents owned by archived runs are
+  never extended by new detections.
+
+| Test layer | Where | Status |
+|---|---|---|
+| Fixture | `backend/tests/*` | automated |
+| Mocked AWS (recording adapter) | `backend/tests/test_v3_safety.py`, `test_safety.py`, `test_aws_adapters.py` | automated |
+| Live AWS | manual, opt-in, human-supervised (`docs/AWS_SETUP.md`) | **not yet performed** |

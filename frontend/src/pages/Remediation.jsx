@@ -65,7 +65,8 @@ export default function Remediation() {
   const times = workspace?.run?.stage_times || {}
   const fixture = status?.mode === 'fixture'
   const live = status?.mode === 'aws' && !status?.dry_run
-  const stale = !!validity?.stale
+  // Staleness matters only before execution: an executed change itself changes the environment revision.
+  const stale = !!validity?.stale && APPROVABLE.has(workspace?.status)
 
   const approve = async (approver) => {
     const r = await action.run('approve', () => api.approve(scenarioId, { run_id: runId, simulation_id: simulationId, strategy_id: strategyId, approved_by: approver, acknowledge: true }),
@@ -120,7 +121,7 @@ export default function Remediation() {
               ['Strategy', chosen?.title || '—'],
               ['Run', <span key="r"><span className="mono">{runId}</span> · {workspace.run.active ? 'active' : 'historical'}</span>],
               ['Simulation', <span key="s" className="mono">{simulationId || '—'}</span>],
-              ['Approval', mismatch ? <StatusDot key="a" tone="warn">For another strategy</StatusDot> : approval ? (approval.valid ? <StatusDot key="a" tone="ok">Valid until {new Date(approval.expiry).toLocaleTimeString()}</StatusDot> : approval.consumed ? <StatusDot key="a" tone="neutral">Consumed by execution</StatusDot> : <StatusDot key="a" tone="warn">{approval.invalidated_reason}</StatusDot>) : <StatusDot key="a" tone="off">Not approved</StatusDot>],
+              ['Approval', mismatch ? <StatusDot key="a" tone="warn">For another strategy</StatusDot> : approval ? (approval.valid ? <StatusDot key="a" tone="ok">Valid until {new Date(approval.expiry).toLocaleTimeString()}</StatusDot> : approval.consumed ? <StatusDot key="a" tone="neutral">Consumed by execution</StatusDot> : <StatusDot key="a" tone="warn">{approval.invalidated_reason}</StatusDot>) : execution ? <StatusDot key="a" tone="neutral">Consumed by execution</StatusDot> : <StatusDot key="a" tone="off">Not approved</StatusDot>],
               ['Risk reduction', <span key="rr" className="num">{pct(chosen?.risk_reduction)}</span>],
               ['Predicted disruption', <span key="d" className="num">{pct(chosen?.disruption)}</span>],
             ]} />

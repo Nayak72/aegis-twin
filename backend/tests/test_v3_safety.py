@@ -1,0 +1,385 @@
+"""V3 corrective regressions (mocked AWS): frozen activation/reset plans, actual-vs-model reset verification,
+operation recovery. No real AWS calls: the adapter is fixture-backed and records mutations."""
+import json
+import time
+from datetime import timedelta
+
+import pytest
+from fakes import RecordingAwsLikeAdapter
+from fastapi.testclient import TestClient
+
+IDS = ["excessive_s3_access", "risky_role_assumption", "unauthorized_lambda_permission", "abnormal_data_collection"]
+
+
+@pytest.fixture
+def aws(settings, monkeypatch):
+    """AWS-mode app with a recording, fixture-backed adapter; scenario activity is stubbed (no boto calls)."""
+    from app.main import create_app
+    from app.services import scenario_service
+
+    settings.mode, settings.dry_run, settings.allowed_account_id = "aws", False, "111122223333"
+    settings.verification_retries, settings.verification_backoff_seconds = 0, 0  # mocked probes: no propagation waits
+    adapter = RecordingAwsLikeAdapter(settings)
+
+    def fake_run(rt, scenario_id, req, run_id=None, preconsumed=False):
+        sc = scenario_service._get(rt, scenario_id)
+        results = rt.adapter.apply_changes(scenario_service._ops(rt, sc), dry_run=False)
+        rt.environment(fresh=True)
+        return {"scenario_id": scenario_id, "mode": "aws", "status": "EXECUTED", "setup_results": results, "activity_results": []}
+    monkeypatch.setattr(scenario_service, "run", fake_run)
+    with TestClient(create_app(settings, adapter=adapter), headers={"X-AegisTwin-Client": "t"}) as c:
+        yield c, adapter
+
+
+def _known_session(role="lab-analytics-role", minutes=60, sid="sess-known-1"):
+    """Record a controlled role session in scenario evidence (metadata only)."""
+    from app.core.lab_model import utcnow
+    from app.database import session_scope
+    from app.models import IncidentRow
+
+    now = utcnow()
+    with session_scope() as db:
+        db.add(IncidentRow(title="t", scenario_id=IDS[1], run_id="evidence-run", affected_identity="lab-reports-user", severity="High",
+                           severity_score=60, status="DETECTED", mode="aws", detected_at=now, mitre_json="[]", analysis_json="{}",
+                           evidence_json=json.dumps({"supporting_event_ids": [], "sessions": [{
+                               "id": sid, "role_id": role, "issued_to": "lab-reports-user", "issued_at": (now - timedelta(minutes=1)).isoformat(),
+                               "expires_at": (now + timedelta(minutes=minutes)).isoformat()}]})))
+
+
+def _run(c, sid, preview=None):
+    p = preview or c.post(f"/api/scenarios/{sid}/preview").json()
+    return c.post(f"/api/scenarios/{sid}/run", json={"operation_token": p["operation_token"], "approved_by": "t", "acknowledge": True}), p
+
+
+# ------------------------------------------------------------------------------------------ frozen activation digest
+def test_activation_plan_digest_is_time_independent():
+    from app.core.changes import apply_ops  # noqa: F401  (import check)
+    from app.core.lab_model import utcnow
+    from app.schemas import RoleSession
+    from app.services.lab_reset import ops_digest, restoration_plan
+    from conftest import ROOT  # noqa: F401
+    import json as _j
+    from app.core.lab_model import fixture_lab_map
+    from app.schemas import Environment
+
+    fx = ROOT / "data" / "fixtures"
+    lab = fixture_lab_map(fx)
+    env = Environment(**_j.loads((fx / "baseline.json").read_text())["environment"])
+    now = utcnow()
+    s = RoleSession(id="x", role_id="lab-analytics-role", issued_to="lab-reports-user", issued_at=now - timedelta(minutes=1),
+                    expires_at=now + timedelta(hours=1))
+    cutoff = now
+    a, _ = restoration_plan(env, lab, True, [s], now=now, cutoff=cutoff)
+    b, _ = restoration_plan(env, lab, True, [s], now=now + timedelta(seconds=5), cutoff=cutoff)
+    assert a and ops_digest(a) == ops_digest(b)  # same frozen cutoff -> same digest, whatever the wall clock
+
+
+def test_preview_and_execution_separated_by_time(aws):
+    c, adapter = aws
+    _known_session()  # forces a session-restriction op with a time-based condition into the plan
+    p = c.post(f"/api/scenarios/{IDS[0]}/preview").json()
+    assert any("revoke" in (o.get("policy_name") or "") for o in p["baseline_restoration"])
+    time.sleep(1.2)  # the revoke statement has 1-second resolution: a regenerated plan would differ
+    r, _ = _run(c, IDS[0], p)
+    assert r.status_code == 200, r.text
+    applied = [m for m in adapter.mutations if "revoke" in (m.policy_name or "")]
+    stored = next(o for o in p["baseline_restoration"] if "revoke" in (o.get("policy_name") or ""))
+    assert applied and applied[0].document == stored["after"]  # exactly the approved document
+
+
+def test_new_session_invalidates_activation_preview(aws):
+    c, _ = aws
+    p = c.post(f"/api/scenarios/{IDS[0]}/preview").json()
+    _known_session(sid="sess-new")  # issued after the preview
+    r, _ = _run(c, IDS[0], p)
+    assert r.status_code == 409 and r.json()["error"]["code"] == "stale_preview" and "session" in r.json()["error"]["message"]
+
+
+def test_active_run_change_invalidates_preview(aws):
+    c, _ = aws
+    p = c.post(f"/api/scenarios/{IDS[2]}/preview").json()
+    assert _run(c, IDS[0])[0].status_code == 200  # another activation changes the active run
+    r, _ = _run(c, IDS[2], p)
+    assert r.status_code == 409 and r.json()["error"]["code"] == "stale_preview"
+
+
+def test_expired_activation_preview(aws):
+    from app.core.lab_model import utcnow
+    from app.database import session_scope
+    from app.models import OperationRow
+
+    c, _ = aws
+    p = c.post(f"/api/scenarios/{IDS[0]}/preview").json()
+    with session_scope() as db:
+        for row in db.query(OperationRow).filter(OperationRow.kind == "scenario_activation").all():
+            d = json.loads(row.details_json)
+            d["expires_at"] = (utcnow() - timedelta(seconds=1)).isoformat()
+            row.details_json = json.dumps(d)
+    r, _ = _run(c, IDS[0], p)
+    assert r.status_code == 403 and r.json()["error"]["code"] == "approval_expired"
+
+
+def test_dry_run_preserves_active_run(aws, settings):
+    c, adapter = aws
+    first, _ = _run(c, IDS[0])
+    assert first.status_code == 200
+    settings.dry_run = True
+    n = len(adapter.mutations)
+    r, _ = _run(c, IDS[1])
+    assert r.json()["status"] == "DRY_RUN" and r.json()["run_id"] is None
+    assert len(adapter.mutations) == n
+    assert c.get("/api/scenarios/active").json()["active"]["run_id"] == first.json()["run_id"]
+
+
+def test_failed_restoration_prevents_setup(aws):
+    c, adapter = aws
+    assert _run(c, IDS[0])[0].status_code == 200
+    p = c.post(f"/api/scenarios/{IDS[2]}/preview").json()
+    assert p["baseline_restoration"]
+    adapter.fail_after = 0  # every mutation fails from now on
+    r, _ = _run(c, IDS[2], p)
+    assert r.status_code == 409 and r.json()["error"]["code"] == "baseline_restoration_failed"
+    assert c.get("/api/scenarios/active").json()["active"]["scenario_id"] == IDS[0]
+    assert c.get(f"/api/scenarios/{IDS[0]}/workspace").json()["recovery"]["required"]
+
+
+# ------------------------------------------------------------------------------------------ reset plan binding
+def test_reset_executes_exactly_the_approved_operations(aws):
+    c, adapter = aws
+    _run(c, IDS[0])
+    _known_session()
+    p = c.post("/api/lab/reset/preview", json={}).json()
+    time.sleep(1.2)
+    n = len(adapter.mutations)
+    r = c.post("/api/lab/reset", json={"operation_token": p["operation_token"], "approved_by": "t", "acknowledge": True}).json()
+    done = adapter.mutations[n:]
+    assert [(m.op, m.target, m.policy_name) for m in done] == [(o["op"], o["target"], o["policy_name"]) for o in p["operations"]]
+    assert r["op_digest"] == p["op_digest"]
+
+
+def test_reset_preview_invalidated_by_new_session_and_active_run(aws):
+    c, _ = aws
+    _run(c, IDS[0])
+    p = c.post("/api/lab/reset/preview", json={}).json()
+    _known_session(sid="late-session")
+    r = c.post("/api/lab/reset", json={"operation_token": p["operation_token"], "approved_by": "t", "acknowledge": True})
+    assert r.status_code == 409 and "session" in r.json()["error"]["message"]
+    p2 = c.post("/api/lab/reset/preview", json={}).json()
+    _run(c, IDS[2])
+    r2 = c.post("/api/lab/reset", json={"operation_token": p2["operation_token"], "approved_by": "t", "acknowledge": True})
+    assert r2.status_code == 409  # active run (and environment) changed since the reset preview
+
+
+# ------------------------------------------------------------------------------------------ actual vs model verification
+def test_reset_without_live_probes_is_restored_unverified(aws, monkeypatch):
+    from app.adapters.fixture import ProbeResult
+
+    c, adapter = aws
+    _run(c, IDS[0])
+    monkeypatch.setattr(adapter, "probe", lambda spec: ProbeResult("NO_TEST_CREDENTIALS", "no designated profile", source="test"))
+    p = c.post("/api/lab/reset/preview", json={}).json()
+    r = c.post("/api/lab/reset", json={"operation_token": p["operation_token"], "approved_by": "t", "acknowledge": True}).json()
+    assert r["configuration_restored"] == "PASS" and r["model_verified"] is True
+    assert r["actual_service_availability"] == "UNKNOWN" and r["baseline_verified"] is False
+    assert r["status"] == "RESTORED_UNVERIFIED"
+    assert any("actual verification is unavailable" in w.lower() for w in r["warnings"])
+    hist = c.get(f"/api/scenarios/{IDS[0]}/history").json()[0]
+    assert hist["archived"]
+    rep = c.get(f"/api/scenarios/{IDS[0]}/report?run_id={hist['run_id']}").json()
+    assert "live verification unavailable" in (rep["sections"]["rollback_reset"]["archive_reason"] or "")
+
+
+def test_reset_live_service_failure_is_not_success(aws, monkeypatch):
+    from app.adapters.fixture import ProbeResult
+
+    c, adapter = aws
+    _run(c, IDS[0])
+    real = adapter.probe
+    monkeypatch.setattr(adapter, "probe", lambda spec: ProbeResult("ACCESS_DENIED", "denied", source="test") if spec.get("service") == "document-service" else real(spec))
+    p = c.post("/api/lab/reset/preview", json={}).json()
+    r = c.post("/api/lab/reset", json={"operation_token": p["operation_token"], "approved_by": "t", "acknowledge": True}).json()
+    assert r["status"] == "INCOMPLETE" and r["actual_service_availability"] == "FAIL" and r["baseline_verified"] is False
+    assert c.get("/api/scenarios/active").json()["active"] is not None
+
+
+# ------------------------------------------------------------------------------------------ recovery during operations
+def test_post_restoration_discovery_failure_blocks_activation(aws, monkeypatch):
+    from app.services import lab_reset
+
+    c, _ = aws
+    _run(c, IDS[0])
+    p = c.post(f"/api/scenarios/{IDS[2]}/preview").json()
+    monkeypatch.setattr(lab_reset, "actual_verification", lambda *a, **k: (_ for _ in ()).throw(ConnectionError("discovery timeout")))
+    r, _ = _run(c, IDS[2], p)
+    assert r.status_code == 409 and r.json()["error"]["code"] == "baseline_unverifiable"
+    w = c.get(f"/api/scenarios/{IDS[0]}/workspace").json()
+    assert w["active"] and w["recovery"]["required"]
+
+
+def test_reset_verification_exception_is_incomplete(client, monkeypatch):
+    from app.services import lab_reset
+    from test_scenario_workspace import flow
+
+    flow(client, IDS[0], execute=False)
+    monkeypatch.setattr(lab_reset, "actual_verification", lambda *a, **k: (_ for _ in ()).throw(TimeoutError("probe timeout")))
+    p = client.post("/api/lab/reset/preview", json={}).json()
+    r = client.post("/api/lab/reset", json={"operation_token": p["operation_token"], "approved_by": "t", "acknowledge": True}).json()
+    assert r["status"] == "INCOMPLETE" and r["archived_run"] is None
+    assert client.get(f"/api/scenarios/{IDS[0]}/workspace").json()["recovery"]["required"]
+
+
+def test_failed_rollback_marks_recovery(client, monkeypatch):
+    from app.services.runtime import get_runtime
+    from test_scenario_workspace import flow
+
+    out = flow(client, IDS[0])
+    pv = client.post(f"/api/scenarios/{IDS[0]}/rollback/preview", json={"run_id": out["run_id"]}).json()
+    rt = get_runtime()
+    monkeypatch.setattr(rt.adapter, "apply_changes", lambda ops, dry_run=False: [{"op": o.op, "target": o.target, "status": "failed"} for o in ops])
+    r = client.post(f"/api/scenarios/{IDS[0]}/rollback", json={"run_id": out["run_id"], "operation_token": pv["operation_token"],
+                                                                "approved_by": "t", "acknowledge": True}).json()
+    assert r["status"] != "SUCCEEDED"
+    w = client.get(f"/api/scenarios/{IDS[0]}/workspace").json()
+    assert w["recovery"]["required"] and w["status"] != "ROLLED_BACK"
+
+
+# ------------------------------------------------------------------------------------------ live-style attribution
+def _runs():
+    from app.database import session_scope
+    from app.models import ScenarioRunRow
+
+    with session_scope() as db:
+        return {r.scenario_id: (r.run_id, r.created_at, json.loads(r.details_json).get("ended_at"))
+                for r in db.query(ScenarioRunRow).order_by(ScenarioRunRow.id).all()}
+
+
+def _event(eid, t, actor="lab-reports-user", targets=None, name="GetObject", **extra):
+    """Synthetic normalized CloudTrail event (untagged, live)."""
+    from app.core.lab_model import as_utc
+    from app.database import session_scope
+    from app.models import EventRow
+
+    t = as_utc(t)
+    data = {"event_id": eid, "event_time": t.isoformat(), "event_name": name, "event_source": "s3.amazonaws.com", "service": "S3",
+            "actor_identity": actor, "target_resources": targets or [], "outcome": "success", "data_source": "live", **extra}
+    with session_scope() as db:
+        db.add(EventRow(event_id=eid, event_time=t, received_at=t, event_source="s3.amazonaws.com", event_name=name, actor_identity=actor,
+                        target_resource=", ".join(targets or []) or None, source_ip=None, outcome="success",
+                        normalized_data_json=json.dumps(data), data_source="live"))
+
+
+def _owner(eid):
+    from app.database import session_scope
+    from app.models import EventRow
+
+    with session_scope() as db:
+        return db.query(EventRow).filter(EventRow.event_id == eid).one().run_id
+
+
+def _two_runs(c):
+    """S1 then S2. S1's start is moved 10 minutes back so its run window has a realistic duration (mocked runs take ms)."""
+    from app.database import session_scope
+    from app.models import ScenarioRunRow
+
+    assert _run(c, IDS[0])[0].status_code == 200
+    with session_scope() as db:
+        row = db.query(ScenarioRunRow).filter(ScenarioRunRow.scenario_id == IDS[0]).one()
+        row.created_at = row.created_at - timedelta(minutes=10)
+    assert _run(c, IDS[1])[0].status_code == 200
+    return _runs()
+
+
+def test_untagged_events_near_switch_boundary_go_to_the_supported_run(aws):
+    from app.core.lab_model import as_utc
+    from app.services.runtime import get_runtime
+    from app.services.scenario_workspace import on_ingest
+
+    c, _ = aws
+    runs = _two_runs(c)
+    s1_id, _, s1_end = runs[IDS[0]]
+    s2_id, s2_start, _ = runs[IDS[1]]
+    from app.core.threat_intelligence import parse_time
+    boundary = parse_time(s1_end)
+    # inside S1's window AND S2's 5-second start slack: same identity, so only the target scope can decide
+    _event("near-s1", boundary - timedelta(seconds=1), targets=["aegis-sensitive-data"])
+    _event("near-both", boundary - timedelta(seconds=1), name="GetUser", targets=[])  # no distinguishing target
+    _event("mid-s2", as_utc(s2_start) + timedelta(seconds=30), name="GetItem", targets=["aegis-customers"])
+    on_ingest(get_runtime())
+    assert _owner("near-s1") == s1_id
+    assert _owner("near-both") is None  # ambiguous: kept unclassified, never the first match
+    assert _owner("mid-s2") == s2_id
+    late = c.get(f"/api/scenarios/{IDS[0]}/evidence?run_id={s1_id}").json()["late_evidence"]
+    assert late and "near-s1" in late[-1]["event_ids"]
+
+
+def test_unknown_session_and_post_reset_events_stay_unclassified(aws):
+    from app.core.lab_model import utcnow
+    from app.services.runtime import get_runtime
+    from app.services.scenario_workspace import on_ingest
+
+    c, _ = aws
+    _two_runs(c)
+    _event("unknown-role", utcnow(), actor="lab-analytics-role", name="GetItem", targets=["aegis-customers"])  # no known session
+    p = c.post("/api/lab/reset/preview", json={}).json()
+    c.post("/api/lab/reset", json={"operation_token": p["operation_token"], "approved_by": "t", "acknowledge": True})
+    _event("after-reset", utcnow() + timedelta(seconds=10), targets=["aegis-sensitive-data"])
+    on_ingest(get_runtime())
+    assert _owner("unknown-role") is None and _owner("after-reset") is None
+    ev = c.get(f"/api/scenarios/{IDS[0]}/evidence").json()
+    assert {"unknown-role", "after-reset"} <= {e["event_id"] for e in ev["unclassified_events"]}
+
+
+def test_late_authorized_setup_activity_attaches_to_its_archived_run(aws):
+    from app.core.threat_intelligence import parse_time
+    from app.services.runtime import get_runtime
+    from app.services.scenario_workspace import on_ingest
+
+    c, _ = aws
+    runs = _two_runs(c)
+    s1_id, s1_start, s1_end = runs[IDS[0]]
+    _event("late-setup", parse_time(s1_end) - timedelta(seconds=20), actor="aegistwin-lab-operator", name="PutUserPolicy",
+           target_identity="lab-reports-user", classification="setup")
+    on_ingest(get_runtime())
+    assert _owner("late-setup") == s1_id
+
+
+def test_cross_run_detection_is_not_merged_into_either_run(aws):
+    from app.core.lab_model import as_utc, utcnow
+    from app.database import session_scope
+    from app.models import IncidentRow
+    from app.services.runtime import get_runtime
+    from app.services.scenario_workspace import on_ingest
+
+    c, _ = aws
+    runs = _two_runs(c)
+    s1_id, _, s1_end = runs[IDS[0]]
+    s2_id, s2_start, _ = runs[IDS[1]]
+    from app.core.threat_intelligence import parse_time
+    _event("x-s1", parse_time(s1_end) - timedelta(seconds=30), targets=["aegis-sensitive-data"])
+    _event("x-s2", as_utc(s2_start) + timedelta(seconds=30), name="GetItem", targets=["aegis-customers"])
+    with session_scope() as db:
+        db.add(IncidentRow(title="mixed", scenario_id=None, affected_identity="lab-reports-user", severity="High", severity_score=60,
+                           status="DETECTED", mode="aws", detected_at=utcnow(), mitre_json="[]", analysis_json="{}",
+                           evidence_json=json.dumps({"supporting_event_ids": ["x-s1", "x-s2"]})))
+    on_ingest(get_runtime())
+    with session_scope() as db:
+        mixed = db.query(IncidentRow).filter(IncidentRow.title == "mixed").one()
+        assert mixed.run_id is None
+    w = c.get(f"/api/scenarios/{IDS[1]}/workspace").json()
+    assert w["run"]["run_id"] == s2_id
+
+
+def test_duplicate_raw_cloudtrail_records_are_ignored(aws):
+    from app.services import incident_service as inc
+    from app.services.runtime import get_runtime
+    from app.services.scenario_service import render_dataset
+
+    c, _ = aws
+    _two_runs(c)
+    rt = get_runtime()
+    records, _ = render_dataset(rt, "scenario_1")
+    for r in records:
+        r.pop("_aegis_exercise", None)  # untagged live-style records
+    first = inc.ingest_records(rt, records, "live")
+    again = inc.ingest_records(rt, records, "live")
+    assert first["stored"] > 0 and again["stored"] == 0 and again["duplicates"] == first["stored"]

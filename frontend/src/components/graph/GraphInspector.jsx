@@ -69,7 +69,13 @@ export default function GraphInspector({ graph, selection, snapshotLabel, snapsh
           {d.issued_to && <Row label="Session">issued to {d.issued_to}<div className="t-meta mono">{d.issued_at}</div></Row>}
           {d.access_keys?.length > 0 && <Row label="Access keys">{d.access_keys.map((k) => <div key={k.id} className="flex gap-2"><Mono>{k.id}</Mono><span className={k.status === 'Active' ? 'text-fg2' : 'text-muted'}>{k.status}</span></div>)}</Row>}
           {d.policies?.length > 0 && <Row label="Policies"><div className="flex flex-wrap gap-1">{d.policies.map((p) => <Tag key={p} mono>{p}</Tag>)}</div></Row>}
-          {(() => { const nc = diff?.node_changes?.find((x) => x.id === d.id); return nc?.exposure ? <Row label="Exposure change">{nc.exposure.replaceAll('_', ' ')}</Row> : null })()}
+          {(() => {
+            const nc = diff?.node_changes?.find((x) => x.id === d.id)
+            if (!nc?.exposure) return null
+            const tone = { REACHABLE: 'bad', NOT_REACHABLE: 'ok', UNKNOWN: 'warn' }[nc.exposure_after] || 'neutral'
+            return <Row label="Exposure">{nc.exposure_before?.toLowerCase().replace('_', ' ')} → <StatusDot tone={tone}>{nc.exposure_after?.toLowerCase().replace('_', ' ')}</StatusDot>
+              <div className="t-meta">{diff.evidence_quality}{diff.discovery_complete === false ? ' · discovery incomplete' : ''}</div></Row>
+          })()}
           {d.diff && d.diff !== 'unchanged' && <Row label="Change">{d.diff}</Row>}
           {related.length > 0 && <Row label="Relationships">
             <ul className="space-y-0.5">{related.map((e) => (

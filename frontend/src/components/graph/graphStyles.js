@@ -97,6 +97,15 @@ export function buildStyles() {
     { selector: 'edge[?tombstone]', style: { 'line-style': 'dashed', 'line-dash-pattern': [3, 4], 'line-color': t['--graph-blocked'], 'target-arrow-shape': 'tee',
       'target-arrow-color': t['--graph-blocked'], opacity: 0.85, width: 1.4, label: '✕ blocked', 'font-size': 8.5, color: t['--graph-blocked'],
       'text-background-color': t['--graph-background'], 'text-background-opacity': 1, 'text-background-padding': 2 } },
+    // Tombstones by established cause: green = restriction established, grey = removed but not attributed/verified,
+    // amber = unknown (incomplete discovery, unknown authorization, unconfirmed absence).
+    { selector: 'edge[?tombstone][change_type = "REMOVED"], edge[?tombstone][change_type = "PERMISSION_CHANGED"], edge[?tombstone][change_type = "SESSION_EXPIRED"]', style: {
+      'line-color': t['--text-tertiary'], 'target-arrow-color': t['--text-tertiary'], color: t['--text-tertiary'], label: '− removed' } },
+    { selector: 'edge[?tombstone][change_type = "UNKNOWN"], edge[?tombstone][change_type = "RESOURCE_UNAVAILABLE"]', style: {
+      'line-color': t['--graph-unknown'], 'target-arrow-color': t['--graph-unknown'], color: t['--graph-unknown'], label: '? unknown' } },
+    { selector: 'edge[?tombstone][change_type = "BLOCKED"][evidence_quality = "predicted"]', style: { label: '✕ blocked (predicted)' } },
+    { selector: 'node[exposure_state = "UNKNOWN"]', style: { 'border-color': t['--warning'], 'border-style': 'dashed', 'border-width': 2 } },
+    { selector: 'node[exposure_state = "REACHABLE"]', style: { 'border-color': t['--danger'], 'border-width': 2 } },
     { selector: '.dim', style: { opacity: 0.14 } },
     { selector: 'node.hl', style: { 'border-color': t['--accent'], 'border-width': 2 } },
     { selector: 'edge.hl', style: { width: 2.6, 'z-index': 20, opacity: 1 } },

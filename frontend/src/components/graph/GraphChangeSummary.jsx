@@ -1,6 +1,6 @@
 import { EDGE_LABEL, displayName } from './graphStyles'
 
-const SIGN = { REMOVED: ['−', 'text-ok'], BLOCKED: ['⊘', 'text-ok'], SESSION_EXPIRED: ['⌛', 'text-muted'], RESOURCE_UNAVAILABLE: ['?', 'text-warn'],
+const SIGN = { REMOVED: ['−', 'text-muted'], BLOCKED: ['⊘', 'text-ok'], SESSION_EXPIRED: ['⌛', 'text-muted'], RESOURCE_UNAVAILABLE: ['?', 'text-warn'],
   UNKNOWN: ['?', 'text-warn'], PERMISSION_CHANGED: ['~', 'text-warn'], ADDED: ['+', 'text-warn'] }
 const ORDER = ['BLOCKED', 'REMOVED', 'SESSION_EXPIRED', 'PERMISSION_CHANGED', 'UNKNOWN', 'RESOURCE_UNAVAILABLE', 'ADDED']
 
@@ -17,6 +17,8 @@ export default function GraphChangeSummary({ diff, before, after, limit = 8, lab
   return (
     <div className="text-xs">
       {!changes.length && <p className="text-fg2 mb-2">The authorization topology is unchanged{services.length ? '; only service state changes:' : '.'}</p>}
+      {diff.exposure?.unknown_after?.length > 0 && <p className="text-warn mb-2">Exposure UNKNOWN for {diff.exposure.unknown_after.map(name).join(', ')} — not counted as contained.</p>}
+      {diff.discovery_complete === false && <p className="text-warn mb-2">The later snapshot's discovery was incomplete; absences are not evidence of containment.</p>}
       <ul>
         {changes.map((r) => {
           const [sign, cls] = SIGN[r.change_type] || ['·', 'text-muted']

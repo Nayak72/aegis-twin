@@ -22,11 +22,11 @@ export default function Header({ onMenu }) {
       <ScenarioSelector />
       <div className="hidden sm:block"><RunScenarioButton scenario={scenario} variant="ghost" /></div>
       <div className="flex-1" />
-      <div className="hidden md:flex items-center gap-4 text-xs">
+      <div className="flex items-center gap-4 text-xs whitespace-nowrap">
         {statusError ? <StatusDot tone="bad">Backend unreachable</StatusDot> : status && <>
           <Tooltip label={status.execution} align="end"><StatusDot tone={status.mode === 'fixture' ? 'info' : live ? 'bad' : 'warn'}>
-            {status.mode === 'fixture' ? 'Fixture mode' : live ? 'AWS · live execution' : 'AWS · dry run'}</StatusDot></Tooltip>
-          <Tooltip label={mon?.note} align="end"><StatusDot tone={mon?.connected ? 'ok' : 'warn'}>{mon?.source === 'fixture-replay' ? 'Replay monitoring' : `Monitoring ${mon?.connected ? 'connected' : 'down'}`}</StatusDot></Tooltip>
+            <span className="hidden sm:inline">{status.mode === 'fixture' ? 'Fixture mode' : live ? 'AWS · live execution' : 'AWS · dry run'}</span><span className="sm:hidden">{status.mode === 'fixture' ? 'Fixture' : live ? 'LIVE' : 'Dry run'}</span></StatusDot></Tooltip>
+          <span className="hidden lg:inline-flex"><Tooltip label={mon?.note} align="end"><StatusDot tone={mon?.connected ? 'ok' : 'warn'}>{mon?.source === 'fixture-replay' ? 'Replay monitoring' : `Monitoring ${mon?.connected ? 'connected' : 'down'}`}</StatusDot></Tooltip></span>
         </>}
       </div>
     </header>

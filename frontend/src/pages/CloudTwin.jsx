@@ -15,7 +15,7 @@ const STAGES = ['baseline', 'attack', 'predicted', 'actual', 'rolled_back', 'res
 const POST_REMEDIATION = new Set(['REMEDIATED', 'VERIFIED', 'PARTIALLY_CONTAINED', 'FAILED'])
 
 export function defaultStage(workspace) {
-  const st = workspace?.status
+  const st = workspace?.active ? workspace?.status : workspace?.last_completed_status || workspace?.status
   if (!workspace?.run) return 'attack'
   if (st === 'ROLLED_BACK') return 'rolled_back'
   if (POST_REMEDIATION.has(st)) return workspace.available_stages?.includes('actual') ? 'actual' : 'attack'
@@ -85,7 +85,7 @@ export default function CloudTwin() {
   const data = g.data
   const display = data?.available ? data.overlay || data.graph : null
   // Paths, exposure and inspector data all come from the displayed snapshot (never from current analysis).
-  const paths = data?.analysis?.paths || []
+  const paths = data?.analysis?.paths || (data?.available && !data?.analysis && shown === 'attack' ? workspace?.analysis?.attack?.paths || [] : [])
   const effective = data?.available ? data.graph : null
   const highlight = useMemo(() => (pathIdx != null && paths[pathIdx] ? pathElementIds(paths[pathIdx]) : null), [pathIdx, paths])
   const available = workspace?.available_stages || ['baseline', 'attack']

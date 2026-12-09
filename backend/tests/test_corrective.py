@@ -252,13 +252,15 @@ def _g(nodes, edges):
 
 
 def _edge(s, t, typ="CAN_READ", status="allow"):
-    return {"id": f"{s}|{typ}|{t}", "source": s, "target": t, "type": typ, "status": status, "attack_edge": True}
+    return {"id": f"{s}|{typ}|{t}", "source": s, "target": t, "type": typ, "status": status, "attack_edge": True, "actions": ["s3:GetObject"]}
 
 
 @pytest.mark.parametrize("ops,after_nodes,discovery,expect", [
     ([{"op": "delete_inline_policy", "target": "u", "policy_name": "scenario-x"}], None, True, "REMOVED"),
     ([{"op": "put_inline_policy", "target": "u", "policy_name": "aegistwin-containment-1",
        "document": {"Statement": [{"Effect": "Deny", "Action": "s3:GetObject", "Resource": "*"}]}}], None, True, "BLOCKED"),
+    ([{"op": "put_inline_policy", "target": "u", "policy_name": "aegistwin-containment-2",  # unrelated deny (other action)
+       "document": {"Statement": [{"Effect": "Deny", "Action": "lambda:InvokeFunction", "Resource": "*"}]}}], None, True, "PERMISSION_CHANGED"),
     ([], [{"id": "u", "type": "ROLE_SESSION", "status": "expired"}, {"id": "b", "type": "S3_BUCKET"}], True, "SESSION_EXPIRED"),
     ([], None, False, "UNKNOWN"),
     ([], [{"id": "u", "type": "IAM_USER"}], True, "RESOURCE_UNAVAILABLE"),
@@ -274,8 +276,11 @@ def test_graph_diff_change_causes(ops, after_nodes, discovery, expect):
     rc = d["relationship_changes"][0]
     assert rc["change_type"] == expect and rc["traversable_before"] is True and rc["traversable_after"] is False
     assert (rc["supporting_operation"] is not None) == (expect in ("REMOVED", "BLOCKED"))
-    if "b" in {n["id"] for n in after_nodes or [{"id": "b"}]}:
-        assert next(n for n in d["node_changes"] if n["id"] == "b")["exposure"] == "no_longer_reachable"
+    if not discovery:
+        assert rc["change_type"] == "UNKNOWN"  # incomplete discovery is considered before any other cause
+    b_change = next(n for n in d["node_changes"] if n["id"] == "b")["exposure"]
+    # Incomplete discovery can never establish that an exposed asset is no longer reachable.
+    assert b_change == ("unknown" if not discovery else "no_longer_reachable")
     ov = diff_overlay(before, after, d)
     assert all(not n["data"].get("exposed") for n in ov["nodes"] if n["data"].get("tombstone"))
 
@@ -314,3 +319,77 @@ def test_approval_for_strategy_a_cannot_authorize_strategy_b(client):
     forged = {**ap["binding"], "strategy_id": b}
     r = client.post(f"/api/scenarios/{IDS[0]}/remediate", json={"action_id": ap["id"], "approval_token": ap["approval_token"], "binding": forged})
     assert r.status_code == 409 and r.json()["error"]["code"] == "binding_mismatch"
+
+
+# ------------------------------------------------------------------------------------------- V3 uncertainty semantics
+def test_incomplete_discovery_missing_resource_is_unknown_not_unavailable():
+    from app.core.graph_diff import graph_diff
+
+    before = _g([{"id": "u", "type": "IAM_USER"}, {"id": "b", "type": "S3_BUCKET", "critical": True, "exposed": True}], [_edge("u", "b")])
+    after = _g([{"id": "u", "type": "IAM_USER"}], [])
+    inc = graph_diff(before, after, discovery_complete=False)
+    assert inc["relationship_changes"][0]["change_type"] == "UNKNOWN"
+    assert next(n for n in inc["node_changes"] if n["id"] == "b")["exposure_after"] == "UNKNOWN"
+    assert inc["exposure"]["unknown_after"] == ["b"] and inc["exposure"]["after"] == []
+    confirmed = graph_diff(before, after, discovery_complete=True)
+    assert confirmed["relationship_changes"][0]["change_type"] == "RESOURCE_UNAVAILABLE"
+
+
+def test_unknown_authorization_after_containment_is_not_contained():
+    from app.core.graph_diff import graph_diff
+
+    nodes = [{"id": "u", "type": "IAM_USER"}, {"id": "b", "type": "S3_BUCKET", "critical": True, "exposed": True}]
+    before = _g(nodes, [_edge("u", "b")])
+    after = _g([nodes[0], {"id": "b", "type": "S3_BUCKET", "critical": True}], [_edge("u", "b", status="unknown")])
+    d = graph_diff(before, after, before_analysis={"reachable_critical": ["b"], "unknown_critical": []},
+                   after_analysis={"reachable_critical": [], "unknown_critical": ["b"]})
+    assert d["relationship_changes"][0]["change_type"] == "UNKNOWN"
+    assert next(n for n in d["node_changes"] if n["id"] == "b")["exposure"] == "unknown"
+
+
+def test_session_restriction_only_blocks_session_edges():
+    from app.core.graph_diff import graph_diff
+
+    revoke = {"op": "put_inline_policy", "target": "r", "policy_name": "aegistwin-containment-revoke-x",
+              "document": {"Statement": [{"Effect": "Deny", "Action": ["*"], "Resource": ["*"],
+                                          "Condition": {"DateLessThan": {"aws:TokenIssueTime": "2030-01-01T00:00:00Z"}}}]}}
+    nodes = [{"id": "r", "type": "IAM_ROLE"}, {"id": "session:1", "type": "ROLE_SESSION", "role": "r"}, {"id": "t", "type": "DYNAMODB_TABLE"}]
+    before = _g(nodes, [_edge("session:1", "t"), _edge("r", "t")])
+    d = graph_diff(before, _g(nodes, []), ops=[revoke])
+    kinds = {r["source"]: (r["change_type"], r["change_reason"]) for r in d["relationship_changes"]}
+    assert kinds["session:1"][0] == "BLOCKED" and "session restriction" in kinds["session:1"][1]
+    assert kinds["r"][0] == "PERMISSION_CHANGED"  # the token-issue-time deny does not explain the role's own edge
+
+
+def test_actual_graph_is_observed_unless_security_verified(client, monkeypatch):
+    from test_scenario_workspace import flow
+
+    out = flow(client, IDS[0])
+    g = client.get(f"/api/scenarios/{IDS[0]}/graph?stage=actual").json()
+    assert out["verification"]["security_status"] == "PASS" and g["diff"]["evidence_quality"] == "verified"
+    from app.database import session_scope
+    from app.models import ScenarioSnapshotRow
+
+    with session_scope() as db:
+        snap = db.query(ScenarioSnapshotRow).filter(ScenarioSnapshotRow.stage == "actual").order_by(ScenarioSnapshotRow.id.desc()).first()
+        d = json.loads(snap.details_json)
+        d["security_status"] = "UNKNOWN"
+        snap.details_json = json.dumps(d)
+    g = client.get(f"/api/scenarios/{IDS[0]}/graph?stage=actual").json()
+    assert g["diff"]["evidence_quality"] == "observed"
+    exposed = [n for n in g["graph"]["nodes"] if n["data"].get("exposed")]
+    assert len(exposed) == len(g["analysis"]["reachable_critical"])  # counts from the effective graph, never the overlay
+
+
+def test_strategies_expose_original_and_current_revisions(client):
+    from test_scenario_workspace import flow
+
+    out = flow(client, IDS[1], execute=False)
+    st = client.get(f"/api/scenarios/{IDS[1]}/strategies").json()
+    assert st["simulation_evidence_revision"] == st["current_evidence_revision"]
+    assert st["simulation_threat_context_revision"] == st["current_threat_context_revision"]
+    iid = client.get(f"/api/scenarios/{IDS[1]}/workspace").json()["incident"]["id"]
+    _inject_followup_evidence(out["run_id"], iid)
+    st = client.get(f"/api/scenarios/{IDS[1]}/strategies").json()
+    assert st["simulation_evidence_revision"] != st["current_evidence_revision"]
+    assert {"evidence_changed", "threat_context_changed"} <= set(st["validity"]["stale_reasons"])

@@ -73,7 +73,11 @@ export default function CloudGraph({ graph, onSelect, selectedId, highlight, foc
     })
     cyRef.current = cy
     fitted.current = false
-    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => cy.resize()) : null
+    // Resize never refits, except to complete a first fit that was deferred because the canvas was hidden (0×0).
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => {
+      cy.resize()
+      if (!fitted.current && cy.width() > 0 && cy.height() > 0 && cy.nodes().length) { cy.fit(undefined, 28); fitted.current = true }
+    }) : null
     ro?.observe(ref.current)
     return () => { ro?.disconnect(); timers.current.forEach(clearTimeout); timers.current = []; cy.stop(true); cy.destroy(); cyRef.current = null }
   }, [])
@@ -92,7 +96,7 @@ export default function CloudGraph({ graph, onSelect, selectedId, highlight, foc
     const cy = cyRef.current
     if (!cy) return
     applyUpdate(cy, filtered, positions)
-    if (!fitted.current && filtered.nodes.length) { cy.fit(undefined, 28); fitted.current = true }
+    if (!fitted.current && filtered.nodes.length && cy.width() > 0 && cy.height() > 0) { cy.fit(undefined, 28); fitted.current = true }
     if (!filtered.nodes.length) fitted.current = false
   }, [filtered, positions])
 

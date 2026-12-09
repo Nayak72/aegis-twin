@@ -39,7 +39,9 @@ export default function Analysis() {
   useEffect(() => setPathIdx(0), [scenarioId, runId])
   const g = useScenarioGraph(scenarioId, runId, 'attack', { enabled: !!workspace?.run })
   // Paths and metrics from the displayed attack snapshot (same source as the graph).
-  const a = g.data?.analysis || null
+  // Snapshots captured before analysis was stored with them fall back to the run's recorded analysis (labelled).
+  const legacyAnalysis = !g.data?.analysis && !!workspace?.analysis?.attack
+  const a = g.data?.analysis || (g.data ? workspace?.analysis?.attack : null) || null
   const paths = a?.paths || []
   const path = paths[pathIdx]
   const highlight = useMemo(() => (path ? pathElementIds(path) : null), [path])
@@ -68,15 +70,16 @@ export default function Analysis() {
           <p className="text-fg2 mt-1">How the affected identity and its sessions can reach sensitive resources.</p>
         </div>
         <div className="flex gap-2">
-          <Button icon={Crosshair} loading={action.busy === 'analyze'} disabled={!canAnalyze} title={mutationsAllowed ? undefined : 'Historical run: read-only'} onClick={run} variant={a ? 'secondary' : 'primary'}>{a ? 'Re-analyze' : 'Run analysis'}</Button>
+          <Button icon={Crosshair} loading={action.busy === 'analyze'} disabled={!canAnalyze} title={mutationsAllowed ? undefined : 'Historical run: read-only'} onClick={run} variant={workspace?.analysis ? 'secondary' : 'primary'}>{workspace?.analysis ? 'Re-analyze' : 'Run analysis'}</Button>
           <Button variant={a ? 'primary' : 'secondary'} icon={ArrowRight} disabled={!a} onClick={() => nav('/simulator')}>Compare containment strategies</Button>
         </div>
       </div>
       <WorkspaceGate what="the analysis">
-        {!a && workspace?.analysis ? <Skeleton className="h-40" /> : !a ? (
+        {!a && g.loading ? <Skeleton className="h-40" /> : !a ? (
           <EmptyState title="Analysis has not been run">{workspace?.incident ? 'Compute attack paths from the affected identity and any known role sessions.' : 'Waiting for detection evidence for this run.'}</EmptyState>
         ) : (
           <>
+            {legacyAnalysis && <p className="t-meta mb-2">This snapshot predates stored snapshot analysis; figures come from the run's recorded analysis.</p>}
             <MetricStrip className="mb-6" items={[
               { label: 'Reachable identities', value: a.reachable_identities.length },
               { label: 'Reachable resources', value: a.summary.resources_reachable },
@@ -139,7 +142,7 @@ export default function Analysis() {
                       <td className="pr-4">{r.agree === false ? <StatusDot tone="bad">Disagrees</StatusDot> : r.agree ? <StatusDot tone="ok">Agrees</StatusDot> : '—'}</td></tr>))}</tbody>
                 </table></div>
               )}
-              <p className="t-meta mt-2">Analyzed {fmtTime(workspace.analysis?.analyzed_at)} · attack snapshot #{g.data?.snapshot_id} · revision <span className="mono">{g.data?.environment_revision}</span></p>
+              <p className="t-meta mt-2">{workspace.analysis ? `Analyzed ${fmtTime(workspace.analysis.analyzed_at)}` : 'Detection-time snapshot (analysis not run yet)'} · attack snapshot #{g.data?.snapshot_id} · revision <span className="mono">{g.data?.environment_revision}</span></p>
             </section>
           </>
         )}

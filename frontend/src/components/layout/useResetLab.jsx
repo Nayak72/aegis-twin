@@ -35,6 +35,8 @@ export function useResetLab() {
         {preview.known_sessions?.length > 0 && <Notice tone="warn" title="Known controlled sessions.">
           {preview.known_sessions.map((k) => `${k.role} session issued to ${k.issued_to} (expires ${k.expires_at || 'unknown'})`).join('; ')}. Deleting local references does not revoke AWS credentials; containment is retained/applied and verified.</Notice>}
         {preview.already_baseline ? <p className="text-ok">Configuration already matches the baseline.</p> : <ChangeList changes={preview.operations} />}
+        <p className="text-xs text-muted">Executes exactly these operations (digest <span className="mono">{preview.op_digest}</span>, valid until {preview.expires_at ? new Date(preview.expires_at).toLocaleTimeString() : '—'}). A new role session, a changed lab or a different active run invalidates this approval.
+          Verification reports the model and the {status?.mode === 'fixture' ? 'simulated probes' : 'live AWS probes'} separately.</p>
         <p className="text-xs text-muted">{preview.preserves}</p>
         {preview.terraform_hint && <p className="text-xs text-muted">{preview.terraform_hint}</p>}
       </>}

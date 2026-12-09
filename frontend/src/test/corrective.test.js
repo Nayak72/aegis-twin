@@ -40,6 +40,11 @@ describe('operation feedback (test 13)', () => {
     expect(runFeedback({ status: 'DRY_RUN' }).kind).toBe('info')
     expect(rollbackFeedback({ status: 'PARTIAL' }).kind).toBe('warn')
     expect(resetFeedback({ status: 'INCOMPLETE' }).kind).toBe('warn')
+    expect(resetFeedback({ status: 'RESTORED_UNVERIFIED' }).kind).toBe('warn')
+    expect(resetFeedback({ status: 'WEIRD' }).kind).toBe('warn')
+    expect(runFeedback({ run_id: 'r', run: { status: 'SOMETHING_NEW' } }).kind).toBe('warn')
+    expect(remediationFeedback({ status: 'SOMETHING_NEW' }).kind).toBe('warn')
+    expect(remediationFeedback({}).kind).toBe('warn')
   })
   it('reports security and availability separately', () => {
     const f = verificationFeedback({ security_status: 'PASS', availability_status: 'FAIL' })
