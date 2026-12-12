@@ -1,0 +1,37 @@
+{
+  "date": "2026-12-09",
+  "mode": "aws",
+  "live_validation": "BLOCKED",
+  "reason": "The user requested and authorized the four live lab scenarios, but the scoped live workflow is not implemented and organizational guardrail visibility is unavailable; exact workflow authorization has not been recorded.",
+  "baseline": "UNKNOWN",
+  "scope_preflight": {
+    "mode": "REVIEW_ONLY",
+    "account": "533011766672",
+    "region": "ap-southeast-2",
+    "operator_check": "PASS",
+    "reporting_profile_check": "PASS",
+    "guardrail_visibility": "unavailable",
+    "organization": "ALL features; lab is not management account; both existing profiles denied parent and direct-policy reads",
+    "active_run_and_known_sessions": "UNKNOWN: isolated in-memory database",
+    "authorized": false
+  },
+  "scenarios": [
+    {"id": "excessive_s3_access", "status": "BLOCKED", "measured_results": null},
+    {"id": "risky_role_assumption", "status": "BLOCKED", "measured_results": null},
+    {"id": "unauthorized_lambda_permission", "status": "BLOCKED", "measured_results": null},
+    {"id": "abnormal_data_collection", "status": "BLOCKED", "measured_results": null}
+  ],
+  "page_checks": "All 28 scenario/page combinations were not executed.",
+  "aws_configuration_mutations_performed": false,
+  "live_service_probes": {
+    "reporting": "PASS: restricted profile read the synthetic report and content matched",
+    "document": "PASS: restricted profile invoked the lab function and synthetic record and document matched"
+  },
+  "probe_cloudtrail_s3_correlation": {
+    "status": "PASS",
+    "reporting_event_id": "362961a9-8944-4a69-94f9-7bfda6f7ab01",
+    "document_event_id": "02084c17-52c4-443f-85bd-79dc94841dd0",
+    "scope": "two successful baseline probes in Sydney CloudTrail S3 logs",
+    "eventbridge_sqs_application_ingestion": "UNKNOWN"
+  }
+}

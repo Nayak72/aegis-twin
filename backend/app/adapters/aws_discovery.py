@@ -161,14 +161,14 @@ class AwsDiscovery:
         """
         org = self._client("organizations")
         try:
-            listed = org.list_policies_for_target(TargetId=self.lab.account_id, Filter="SERVICE_CONTROL_POLICY")["Policies"]
             out = []
-            for p in listed:
-                if p.get("AwsManaged") and p["Name"] == "FullAWSAccess":
-                    continue  # allow-all default SCP: no effect
-                content = org.describe_policy(PolicyId=p["Id"])["Policy"]["Content"]
-                out.append(Policy(name=f"scp:{p['Name']}", document=_doc(content), kind="managed", arn=p.get("Arn")))
-            return out, None, "complete"
+            pages = org.get_paginator("list_policies_for_target").paginate(TargetId=self.lab.account_id, Filter="SERVICE_CONTROL_POLICY")
+            for page in pages:
+                for p in page.get("Policies", []):
+                    content = org.describe_policy(PolicyId=p["Id"])["Policy"]["Content"]
+                    out.append(Policy(name=f"scp:{p['Name']}", document=_doc(content), kind="managed", arn=p.get("Arn")))
+            return out, ("Only account-attached SCPs were inspected; root and organizational-unit policies were not read, "
+                         "so effective organizational guardrails remain unknown."), "observed_only"
         except ClientError as exc:
             code = exc.response.get("Error", {}).get("Code")
             if code == "AWSOrganizationsNotInUseException":

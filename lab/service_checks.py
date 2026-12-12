@@ -46,8 +46,10 @@ def classify_error(exc: Exception) -> tuple[str, str]:
 
 def s3_get(s3, bucket: str, key: str) -> dict:
     try:
-        body = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
-        return {"outcome": "ALLOWED", "detail": f"GetObject {key} succeeded", "response": {"bytes": len(body)}}
+        result = s3.get_object(Bucket=bucket, Key=key)
+        body = result["Body"].read()
+        return {"outcome": "ALLOWED", "detail": f"GetObject {key} succeeded", "response": {"bytes": len(body)},
+                "request_id": result.get("ResponseMetadata", {}).get("RequestId")}
     except Exception as exc:  # noqa: BLE001 - classified below
         outcome, detail = classify_error(exc)
         return {"outcome": outcome, "detail": detail}
@@ -55,8 +57,9 @@ def s3_get(s3, bucket: str, key: str) -> dict:
 
 def dynamodb_get(dynamodb, table: str, customer_id: str = "CUST001") -> dict:
     try:
-        item = dynamodb.get_item(TableName=table, Key={"customer_id": {"S": customer_id}}).get("Item")
-        return {"outcome": "ALLOWED", "detail": "GetItem succeeded", "response": {"found": bool(item)}}
+        result = dynamodb.get_item(TableName=table, Key={"customer_id": {"S": customer_id}})
+        return {"outcome": "ALLOWED", "detail": "GetItem succeeded", "response": {"found": bool(result.get("Item"))},
+                "request_id": result.get("ResponseMetadata", {}).get("RequestId")}
     except Exception as exc:  # noqa: BLE001
         outcome, detail = classify_error(exc)
         return {"outcome": outcome, "detail": detail}
@@ -88,4 +91,5 @@ def invoke_document_service(lambda_client, function_name: str, customer_id: str 
         return {"outcome": "FUNCTION_ERROR", "detail": f"invalid response: {payload.get('error')}"}
     return {"outcome": "ALLOWED", "detail": "Invoke succeeded and returned the expected structured response",
             "response": {"success": True, "customer_id": customer_id, "has_record": bool(payload.get("customer_record")),
-                         "has_document": payload.get("document") is not None}}
+                         "has_document": payload.get("document") is not None},
+            "request_id": resp.get("ResponseMetadata", {}).get("RequestId")}

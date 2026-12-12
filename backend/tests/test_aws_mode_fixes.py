@@ -221,6 +221,31 @@ def test_event_candidates_accept_persisted_controlled_setup_label():
 
 
 # ------------------------------------------------------------------------------------------ attribution + snapshots
+def test_attribution_prefers_original_matching_classification_before_stamping(client):
+    from app.database import session_scope
+    from app.models import EventRow, IncidentRow, ScenarioRunRow
+    from app.services import scenario_workspace
+    from app.services.runtime import get_runtime
+
+    now = utcnow()
+    with session_scope() as db:
+        run = ScenarioRunRow(run_id="classification-test", scenario_id=IDS[0], status="WAITING_FOR_EVIDENCE",
+                             active=True, archived=False, mode="aws")
+        db.add(run)
+        db.add(EventRow(event_id="classification-event", run_id=run.run_id, scenario_id=IDS[0], event_time=now,
+                        received_at=now, event_source="s3.amazonaws.com", event_name="GetObject", outcome="success",
+                        normalized_data_json="{}", data_source="live"))
+        for scenario, score in [(IDS[1], 90), (IDS[0], 50)]:
+            db.add(IncidentRow(title="test", scenario_id=scenario, affected_identity="lab-reports-user", severity="High",
+                               severity_score=score, status="DETECTED", mode="aws", detected_at=now,
+                               evidence_json=json.dumps({"scenario_id": scenario, "supporting_event_ids": ["classification-event"]}),
+                               mitre_json="[]"))
+        db.flush()
+        scenario_workspace.attribute(db, run, scenario_workspace._scenario(get_runtime(), IDS[0]), new_event_ids=[])
+        primary = db.get(IncidentRow, run.incident_id)
+        assert json.loads(primary.evidence_json)["scenario_id"] == IDS[0]
+
+
 def _scenario2_records(rt):
     from app.services.scenario_service import render_dataset
 
@@ -265,22 +290,48 @@ def test_attack_snapshot_is_refreshed_immutably_when_material_evidence_arrives(a
     c, _ = aws
     run_id = _activate_s2_in_past(c)
     rt = get_runtime()
+    with session_scope() as db:
+        configured = db.query(ScenarioSnapshotRow).filter_by(run_id=run_id, stage="attack").one()
+        configured_id, configured_graph = configured.id, configured.graph_json
+        assert configured.evidence_revision is None
+    w = c.get(f"/api/scenarios/{IDS[1]}/workspace").json()
+    assert w["status"] == "WAITING_FOR_EVIDENCE" and w["incident"] is None
+    assert "attack" in w["available_stages"]
+    assert c.get(f"/api/scenarios/{IDS[1]}/graph?stage=attack&run_id={run_id}").json()["available"]
     records = _scenario2_records(rt)
     inc.ingest_records(rt, records[:2], "live")  # setup + AssumeRole: first detection
     with session_scope() as db:
         first = db.query(ScenarioSnapshotRow).filter_by(run_id=run_id, stage="attack").all()
-        assert len(first) == 1
-        first_id, first_rev, first_graph = first[0].id, first[0].evidence_revision, first[0].graph_json
+        assert len(first) == 2
+        assert first[0].id == configured_id and first[0].graph_json == configured_graph
+        first_id, first_rev, first_graph = first[1].id, first[1].evidence_revision, first[1].graph_json
     inc.ingest_records(rt, records[2:], "live")  # downstream role-session reads arrive later
     with session_scope() as db:
         snaps = db.query(ScenarioSnapshotRow).filter_by(run_id=run_id, stage="attack").order_by(ScenarioSnapshotRow.id).all()
-        assert len(snaps) == 2 and snaps[0].id == first_id
-        assert snaps[0].evidence_revision == first_rev and snaps[0].graph_json == first_graph  # never overwritten
-        assert snaps[1].evidence_revision != first_rev
-        assert json.loads(snaps[1].details_json)["supersedes_snapshot_id"] == first_id
+        assert len(snaps) == 3 and snaps[1].id == first_id
+        assert snaps[1].evidence_revision == first_rev and snaps[1].graph_json == first_graph  # never overwritten
+        assert snaps[2].evidence_revision != first_rev
+        assert json.loads(snaps[2].details_json)["supersedes_snapshot_id"] == first_id
     on_ingest(rt)  # nothing new: no extra snapshot
     with session_scope() as db:
-        assert db.query(ScenarioSnapshotRow).filter_by(run_id=run_id, stage="attack").count() == 2
+        assert db.query(ScenarioSnapshotRow).filter_by(run_id=run_id, stage="attack").count() == 3
+
+
+def test_configured_snapshot_failure_keeps_the_applied_run_visible(aws, monkeypatch):  # noqa: F811
+    from app.services import scenario_workspace
+
+    c, adapter = aws
+    def fail_capture(*args, **kwargs):
+        raise RuntimeError("discovery snapshot failed")
+    monkeypatch.setattr(scenario_workspace, "_capture_attack", fail_capture)
+    response, _ = _run(c, IDS[0])
+    assert response.status_code == 200, response.text
+    run = response.json()["run"]
+    assert run["status"] == "WAITING_FOR_EVIDENCE"
+    assert any("snapshot unavailable" in note for note in run["notes"])
+    assert adapter.mutations
+    workspace = c.get(f"/api/scenarios/{IDS[0]}/workspace").json()
+    assert workspace["run_id"] == run["run_id"] and "attack" not in workspace["available_stages"]
 
 
 # ------------------------------------------------------------------------------------------ lifecycle / activity / locking
@@ -293,6 +344,97 @@ def test_failed_controlled_activity_is_not_reported_as_executed():
     assert all(p["recovery"] for p in problems)
     assert classify_activity([{"step": "a", "outcome": "ALLOWED"}, {"step": "b", "outcome": "INVALID_CREDENTIAL"}])[0] == "ACTIVITY_PARTIAL"
     assert classify_activity([])[0] == "ACTIVITY_FAILED"
+
+
+def test_activity_completion_requires_all_and_only_predefined_steps():
+    from app.services.scenario_service import classify_activity, expected_activity_specs, expected_activity_steps
+
+    sc = {"aws_activity": [{"identity": "reports", "call": "assume_role_then_get_item", "role": "lab-analytics-role", "customer_ids": ["CUST001", "CUST002"]}]}
+    expected = expected_activity_steps(sc)
+    assert expected == ["AssumeRole", "GetItem CUST001 (role session)", "GetItem CUST002 (role session)"]
+    specs = expected_activity_specs(sc)
+    assert specs[0]["actor_identity"] == "lab-reports-user" and specs[0]["event_source"] == "sts.amazonaws.com"
+    assert specs[1]["actor_identity"] == "lab-analytics-role" and specs[1]["event_source"] == "dynamodb.amazonaws.com"
+    complete = [{"step": step, "outcome": "ALLOWED"} for step in expected]
+    assert classify_activity(complete, expected)[0] == "EXECUTED"
+    status, problems = classify_activity(complete[:1], expected)
+    assert status == "ACTIVITY_PARTIAL" and set(problems[0]["steps"]) == set(expected[1:])
+    status, problems = classify_activity(complete + [complete[0]], expected)
+    assert status == "ACTIVITY_PARTIAL" and problems[0]["unexpected_steps"] == ["AssumeRole"]
+    sc["aws_activity"][0]["call"] = "unknown"
+    with pytest.raises(ValueError, match="unsupported"):
+        expected_activity_steps(sc)
+
+
+def test_all_canonical_scenarios_have_explicit_activity_steps(settings):
+    from app.core.scenario_registry import get_registry
+    from app.services.scenario_service import expected_activity_steps
+
+    for sc in get_registry(settings.fixture_dir).all():
+        assert expected_activity_steps(sc)
+
+
+def test_invalid_activity_definition_stops_before_setup_mutation(client, settings, monkeypatch):
+    from fakes import RecordingAwsLikeAdapter
+    from app.schemas import ScenarioRunRequest
+    from app.services import scenario_service
+    from app.services.runtime import Runtime
+
+    settings.mode, settings.dry_run, settings.allowed_account_id = "aws", False, "111122223333"
+    adapter = RecordingAwsLikeAdapter(settings)
+    rt = Runtime(settings, adapter)
+    original = scenario_service._get(rt, IDS[0]).copy()
+    original["aws_activity"] = [{"identity": "reports", "call": "not_supported"}]
+    monkeypatch.setattr(scenario_service, "_get", lambda *_: original)
+    result = scenario_service.run(rt, IDS[0], ScenarioRunRequest(approved_by="test", acknowledge=True),
+                                  run_id="invalid-activity", preconsumed=True)
+    assert result["status"] == "SETUP_FAILED" and result["partially_applied"] is False
+    assert not adapter.mutations
+
+
+def test_missing_setup_results_do_not_start_controlled_activity(client, settings, monkeypatch):
+    from fakes import RecordingAwsLikeAdapter
+    from app.schemas import ScenarioRunRequest
+    from app.services import scenario_service
+    from app.services.runtime import Runtime
+
+    settings.mode, settings.dry_run, settings.allowed_account_id = "aws", False, "111122223333"
+    adapter = RecordingAwsLikeAdapter(settings)
+    monkeypatch.setattr(adapter, "apply_changes", lambda *_args, **_kwargs: [])
+    result = scenario_service.run(Runtime(settings, adapter), IDS[0], ScenarioRunRequest(approved_by="test", acknowledge=True),
+                                  run_id="missing-setup-results", preconsumed=True)
+    assert result["status"] == "SETUP_FAILED" and result["partially_applied"] == "unknown"
+    assert not result.get("activity_results")
+
+
+def test_live_setup_captures_configured_snapshot_before_activity(client, settings, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from app.database import session_scope
+    from app.models import ScenarioRunRow, ScenarioSnapshotRow
+    from app.schemas import ScenarioRunRequest
+    from app.services import scenario_service
+    from app.services.runtime import get_runtime
+
+    rt = get_runtime()
+    settings.mode, settings.dry_run = "aws", False
+    monkeypatch.setattr(rt.adapter, "test_session", lambda *_: object(), raising=False)
+    with session_scope() as db:
+        db.add(ScenarioRunRow(run_id="snapshot-before-activity", scenario_id=IDS[0], status="SETTING_UP", active=True,
+                              archived=False, mode="aws"))
+    def activity(*_args):
+        with session_scope() as db:
+            snapshot = db.query(ScenarioSnapshotRow).filter_by(run_id="snapshot-before-activity", stage="attack").first()
+            assert snapshot is not None
+            assert db.query(ScenarioRunRow).filter_by(run_id="snapshot-before-activity").one().incident_id is None
+        return {"results": [{"step": f"GetObject documents/customer00{i}.json", "outcome": "ALLOWED",
+                             "request_id": f"request-{i}"} for i in (1, 2)], "issued_sessions": []}
+    monkeypatch.setitem(sys.modules, "scenarios", SimpleNamespace(run_activity=activity))
+    result = scenario_service.run(rt, IDS[0], ScenarioRunRequest(approved_by="test", acknowledge=True),
+                                  run_id="snapshot-before-activity", preconsumed=True)
+    assert result["status"] == "EXECUTED"
+    assert all(r["event_source"] == "s3.amazonaws.com" and r["actor_identity"] == "lab-reports-user"
+               for r in result["activity_results"])
 
 
 def test_activity_failure_moves_run_to_failed_with_recovery(aws, monkeypatch):  # noqa: F811

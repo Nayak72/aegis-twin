@@ -333,7 +333,7 @@ class Principal:
 
     kind: "user" | "role" | "session". For a session, arn/policies/boundary are the role's, session_arn is the
     assumed-role ARN and session_policy (if the AssumeRole call passed one) further limits the session.
-    scps: service control policies that apply to the account (every one must allow).
+    scps: service control policies observed at one account level; inherited levels are not represented here.
     """
     arn: str
     policies: list[Policy]
@@ -435,7 +435,7 @@ def authorize(principal: Principal, action: str, resource: str, resource_policy:
     """Same-account AWS policy evaluation for the supported model.
 
     1. Explicit Deny in any SCP, identity policy, boundary, session policy or resource policy -> DENY.
-    2. SCPs (if any) must allow.
+    2. Observed same-level SCPs (if any) must collectively allow. Missing inherited levels remain uncertain.
     3. Allowed by an identity-policy Allow that the boundary and (for sessions) the session policy also allow, OR by a
        resource-policy grant. Grants naming a user ARN or a role-session ARN are not limited by the boundary / session
        policy; grants naming a ROLE ARN are, for its sessions (AWS documented behaviour).
@@ -448,11 +448,6 @@ def authorize(principal: Principal, action: str, resource: str, resource_policy:
     bnd = evaluate([principal.boundary], action, resource, ctx) if principal.boundary else None
     sess = evaluate([principal.session_policy], action, resource, ctx) if principal.session_policy else None
     scp = evaluate(principal.scps, action, resource, ctx) if principal.scps else None
-    if principal.scps:  # every SCP must allow (flat model of the organisation hierarchy)
-        per_scp = [evaluate([p], action, resource, ctx) for p in principal.scps]
-        scp.result = (DENY if any(x.result == DENY for x in per_scp) else
-                      UNKNOWN if any(x.result == UNKNOWN for x in per_scp) else
-                      ALLOW if all(x.result == ALLOW for x in per_scp) else IMPLICIT_DENY)
     res = evaluate_resource_policy(resource_policy, resource_label, principal, account_id, action, resource, ctx) \
         if resource_policy else Decision(IMPLICIT_DENY)
     parts = [x for x in (ident, bnd, sess, scp, res) if x is not None]

@@ -19,7 +19,9 @@ export function defaultStage(workspace) {
   if (!workspace?.run) return 'attack'
   if (st === 'ROLLED_BACK') return 'rolled_back'
   if (POST_REMEDIATION.has(st)) return workspace.available_stages?.includes('actual') ? 'actual' : 'attack'
-  if (st === 'SETTING_UP' || st === 'WAITING_FOR_EVIDENCE') return 'baseline'
+  if (st === 'SETTING_UP' || st === 'WAITING_FOR_EVIDENCE') {
+    return workspace.available_stages?.includes('attack') ? 'attack' : 'baseline'
+  }
   return 'attack'
 }
 

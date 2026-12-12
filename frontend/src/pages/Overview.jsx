@@ -1,9 +1,10 @@
 import { ArrowRight } from 'lucide-react'
-import { useMemo } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api } from '../api/client'
 import { scenarioNumber, scenarioServices, shortTitle } from '../components/scenarios/meta'
 import { RunScenarioButton } from '../components/scenarios/ScenarioSelector'
+import LiveScopeReview from '../components/scenarios/LiveScopeReview'
 import { executionMode, healthLabel, healthTone } from '../lib/outcomes'
 import { ErrorState, LifecycleStatus, MetricStrip, PageHeader, SectionTitle, SkeletonRows, StatusDot, cx, fmtClock, fmtTime, lifecycleLabel, lifecycleTone } from '../components/ui'
 import { useApp } from '../context/AppContext'
@@ -11,7 +12,7 @@ import { useApi } from '../hooks/usePolling'
 
 const SEV_TONE = { Critical: 'bad', High: 'bad', Medium: 'warn', Low: 'neutral' }
 
-function ScenarioRow({ s, environment, selected, onOpen }) {
+function ScenarioRow({ s, environment, selected, onOpen, workflowMode, liveMode, startFixtureWorkflow, startRehearsal, workflowBusy, reviewLiveScope, reviewingScope }) {
   const sum = s.summary
   return (
     <li className={cx('group grid grid-cols-[32px_1fr_auto] md:grid-cols-[40px_minmax(0,2.2fr)_minmax(0,1.2fr)_minmax(0,1fr)_150px_auto] items-center gap-x-4 gap-y-1 px-4 py-3 border-b border-line-subtle last:border-0 hover:bg-hover/50 transition-colors transition-std',
@@ -35,7 +36,9 @@ function ScenarioRow({ s, environment, selected, onOpen }) {
         <div className="t-meta">{s.workspace_state === 'active' ? 'active run' : s.workspace_state === 'historical' ? 'archived · read-only' : 'never executed'}</div>
       </div>
       <div className="flex items-center gap-1.5 justify-self-end">
-        <RunScenarioButton scenario={s} variant="ghost" />
+        {workflowMode ? <button type="button" disabled={workflowBusy} onClick={() => workflowMode === 'fixture' ? startFixtureWorkflow(s.id) : startRehearsal(s.id)}
+          className="text-xs text-accent hover:underline disabled:opacity-50 disabled:no-underline">{workflowMode === 'fixture' ? 'Run full fixture scenario' : 'Run AWS rehearsal'}</button>
+          : liveMode ? <><button type="button" disabled={reviewingScope} onClick={() => reviewLiveScope(s)} className="text-xs text-accent hover:underline disabled:opacity-50">Review activation scope</button><RunScenarioButton scenario={s} variant="ghost" /></> : null}
         <button type="button" onClick={onOpen} aria-label={`Open ${shortTitle(s)} workspace`} className="w-7 h-7 inline-flex items-center justify-center rounded-md text-muted hover:text-fg hover:bg-hover"><ArrowRight size={15} /></button>
       </div>
       <div className="col-start-2 col-span-2 md:hidden flex items-center gap-2"><LifecycleStatus status={s.active ? s.status : s.last_completed_status || 'READY'} />
@@ -45,8 +48,10 @@ function ScenarioRow({ s, environment, selected, onOpen }) {
 }
 
 export default function Overview() {
-  const { scenarios, registryError, selectScenario, scenarioId, environment, status, activeRun } = useApp()
+  const { scenarios, registryError, selectScenario, scenarioId, environment, status, activeRun, workflow, workflowMode, workflowReady, startingWorkflow, startFixtureWorkflow, startRehearsal } = useApp()
   const nav = useNavigate()
+  const [scopeReview, setScopeReview] = useState(null)
+  const scopeRequest = useRef(0)
   const health = useApi((s) => api.monitoringHealth(s), ['health'], 30000)
   const activeSc = activeRun && scenarios.find((s) => s.id === activeRun.scenario_id)
   const mon = status?.monitoring
@@ -61,6 +66,16 @@ export default function Overview() {
   const activity = useMemo(() => scenarios.flatMap((s) => Object.entries(s.last_run?.stage_times || {}).map(([stage, at]) => ({ s, stage, at, run: s.last_run.run_id })))
     .sort((a, b) => String(b.at).localeCompare(String(a.at))).slice(0, 12), [scenarios])
   const open = (id) => { selectScenario(id); nav('/cloud-twin') }
+  const reviewLiveScope = async (scenario) => {
+    const request = ++scopeRequest.current
+    setScopeReview({ scenarioId: scenario.id, name: shortTitle(scenario), loading: true })
+    try {
+      const scope = await api.previewLiveScope(scenario.id)
+      if (scopeRequest.current === request) setScopeReview({ scenarioId: scenario.id, name: shortTitle(scenario), scope })
+    } catch (error) {
+      if (scopeRequest.current === request) setScopeReview({ scenarioId: scenario.id, name: shortTitle(scenario), error })
+    }
+  }
   return (
     <div>
       <PageHeader title="Overview" subtitle="Cloud security experiments and containment workspaces">
@@ -70,14 +85,18 @@ export default function Overview() {
       <ErrorState error={registryError} title="Scenario registry unavailable" />
       <section aria-labelledby="sc-title" className="mb-8">
         <SectionTitle meta={`${scenarios.length} workspaces`}><span id="sc-title">Security scenarios</span></SectionTitle>
+        {status?.mode === 'fixture' && <p className="text-xs text-muted mb-3">Fixture execution restores the simulated baseline, runs the selected scenario, applies the recommended eligible simulated containment and verifies the result. No AWS resources are changed.</p>}
+        {workflowMode === 'aws_rehearsal' && <p className="text-xs text-muted mb-3">AWS rehearsal copies discovered lab configuration, uses synthetic evidence and models containment and service effects. It makes no AWS configuration changes or scenario API calls. The selected rehearsal appears across the workspace; other scenarios show their live or historical runs.</p>}
         <div className="rounded-lg border border-line bg-panel">
           <div className="hidden md:grid grid-cols-[40px_minmax(0,2.2fr)_minmax(0,1.2fr)_minmax(0,1fr)_150px_auto] gap-x-4 px-4 h-8 items-center t-label border-b border-line-subtle">
             <span>#</span><span>Scenario</span><span>Identity · severity</span><span>Critical exposure</span><span>Status</span><span className="w-7" />
           </div>
           {!scenarios.length ? <div className="p-4"><SkeletonRows rows={4} /></div> : (
-            <ul>{scenarios.map((s) => <ScenarioRow key={s.id} s={s} environment={environment} selected={s.id === scenarioId} onOpen={() => open(s.id)} />)}</ul>
+            <ul>{scenarios.map((s) => <ScenarioRow key={s.id} s={s} environment={environment} selected={s.id === scenarioId} onOpen={() => open(s.id)}
+              workflowMode={workflowMode} liveMode={status?.mode === 'aws' && status?.dry_run === false} startFixtureWorkflow={startFixtureWorkflow} startRehearsal={startRehearsal} workflowBusy={!workflowReady || startingWorkflow || workflow?.status === 'RUNNING'} reviewLiveScope={reviewLiveScope} reviewingScope={scopeReview?.loading} />)}</ul>
           )}
         </div>
+        {status?.mode === 'aws' && status?.dry_run === false && scopeReview && <LiveScopeReview scenarioName={scopeReview.name} scope={scopeReview.scope} loading={scopeReview.loading} error={scopeReview.error} />}
       </section>
       <div className="grid lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)] gap-8">
         <section aria-labelledby="act-title">

@@ -1,11 +1,17 @@
 import { AlertTriangle, Archive, PlayCircle } from 'lucide-react'
 import { useCallback, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { useApp } from '../../context/AppContext'
 import { EmptyState, ErrorState, Notice, SkeletonRows, fmtTime, lifecycleLabel } from '../ui'
 import { RunScenarioButton } from './ScenarioSelector'
 
 export const STAGE_LABELS = { baseline: 'Baseline', attack: 'Attack', predicted: 'Predicted', actual: 'Actual', rolled_back: 'Rolled back', reset: 'Reset' }
 export const STAGE_KIND = { baseline: 'approved baseline', attack: 'observed attack state', predicted: 'simulation prediction', actual: 'verified after remediation', rolled_back: 'after rollback', reset: 'after reset' }
+
+export function isAutomatedWorkspace(status, workflow, scenarioId, runId) {
+  return status?.mode === 'fixture' && workflow?.scenario_id === scenarioId &&
+    (!runId || !workflow.run_id || workflow.run_id === runId) && ['RUNNING', 'COMPLETED'].includes(workflow.status)
+}
 
 export function useScenario() {
   const app = useApp()
@@ -23,13 +29,15 @@ export function workspaceState({ workspace, workspaceError, workspaceLoading }) 
 }
 
 function StateBanner({ state, workspace, scenario }) {
+  const { status } = useApp()
+  const automaticMode = status?.mode === 'fixture' || (status?.mode === 'aws' && status?.dry_run)
   if (state === 'historical') {
     const run = workspace.run
     return (
       <Notice tone="info" title="Historical run — read-only." className="mb-4">
         Run <span className="mono">{run.run_id}</span> ({lifecycleLabel(workspace.last_completed_status)} before it was {String(run.status).toLowerCase()}
         {run.updated_at ? `, ${fmtTime(run.updated_at)}` : ''}). This is saved evidence, not the current lab configuration.
-        <span className="inline-flex ml-2 align-middle"><RunScenarioButton scenario={scenario} variant="ghost" /></span>
+        {!automaticMode && <span className="inline-flex ml-2 align-middle"><RunScenarioButton scenario={scenario} variant="ghost" /></span>}
       </Notice>
     )
   }
@@ -53,8 +61,9 @@ export function WorkspaceBanner() {
 
 // One gate for every workspace page: distinct loading / never-executed / active / historical / failed / unavailable views.
 export function WorkspaceGate({ children, what = 'this view' }) {
-  const { workspace, workspaceError, workspaceLoading, scenario, workspaceStale, reloadWorkspace } = useScenario()
+  const { workspace, workspaceError, workspaceLoading, scenario, workspaceStale, reloadWorkspace, status } = useScenario()
   const state = workspaceState({ workspace, workspaceError, workspaceLoading })
+  const automaticMode = status?.mode === 'fixture' || (status?.mode === 'aws' && status?.dry_run)
   if (state === 'loading') return <SkeletonRows rows={5} />
   if (state === 'unavailable') {
     return <ErrorState error={workspaceError} title="Scenario workspace unavailable"
@@ -62,8 +71,8 @@ export function WorkspaceGate({ children, what = 'this view' }) {
   }
   if (state === 'never_executed') {
     return (
-      <EmptyState icon={PlayCircle} title="This scenario has not been executed" action={<RunScenarioButton scenario={scenario} variant="primary" size="md" />}>
-        Run it to populate {what}. Until then only the approved baseline and a labelled attack preview exist. Selecting a scenario never runs it.
+      <EmptyState icon={PlayCircle} title="This scenario has not been executed" action={automaticMode ? <Link className="text-accent underline" to="/">Go to Overview</Link> : <RunScenarioButton scenario={scenario} variant="primary" size="md" />}>
+        {status?.mode === 'fixture' ? `Start the full scenario from Overview to populate ${what}.` : automaticMode ? 'Start an AWS rehearsal from Overview to see simulated results for this scenario.' : `Run it to populate ${what}. Until then only the approved baseline and a labelled attack preview exist. Selecting a scenario never runs it.`}
       </EmptyState>
     )
   }

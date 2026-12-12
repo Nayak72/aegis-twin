@@ -309,3 +309,4 @@ def test_report_html_has_fifteen_sections(client):
     flow(client, IDS[1])
     html = client.get(f"/api/scenarios/{IDS[1]}/report?format=html").text
     assert html.count("<h2>") == 15 and "SIMULATED" in html and "<table>" in html
+    assert "ACTIVE · run active" in html and "LIVE · run active" not in html

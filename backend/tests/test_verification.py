@@ -23,6 +23,7 @@ def test_expected_denial_and_services_preserved(fixture_env):
     r = verify(a, baseline, ctx, before, predicted, 0, 0, "fixture")
     assert r["security_objective"] == "PASS" and r["document_service"] == "PASS" and r["reporting_service"] == "PASS"
     assert r["actual_disruption"] == 0 and r["prediction_matched"] == "PASS"
+    assert "simulated" in r["note"] and "real outage" not in r["note"]
 
 
 def test_unexpected_remaining_access(fixture_env):
@@ -56,6 +57,15 @@ def test_network_failure_not_containment(fixture_env):
     r = verify(a, baseline, ctx, before, predicted, 2, 0, "aws")
     assert r["security_objective"] == "UNKNOWN"
     assert r["security_checks"][0]["attempts"] == 3  # bounded retries
+
+
+def test_lambda_function_error_is_not_successful_invocation_containment(fixture_env):
+    baseline, _, ctx, before, predicted = _setup(fixture_env)
+    a = ScriptedProbeAdapter({"invoke": "FUNCTION_ERROR", "reporting-service": "ALLOWED", "document-service": "ALLOWED"})
+    r = verify(a, baseline, ctx, before, predicted, 0, 0, "aws")
+    assert r["security_checks"][0]["outcome"] == "FUNCTION_ERROR"
+    assert r["security_checks"][0]["status"] == "FAIL"
+    assert r["security_objective"] == "FAIL"
 
 
 def test_credential_rejection_counts_as_prevention(fixture_env):

@@ -42,10 +42,14 @@ def create_app(settings: Settings | None = None, adapter=None) -> FastAPI:
         set_runtime(rt)
         from .core.scenario_registry import get_registry
         from .services.scenario_workspace import migrate_legacy, reconcile_unfinished
+        from .services.scenario_executor import reconcile_interrupted
+        from .services.live_evidence_observation import reconcile_interrupted as reconcile_evidence_observations
 
         get_registry(settings.fixture_dir)  # validates the 4 canonical scenarios at startup (fails fast)
         migrate_legacy(rt)
         reconcile_unfinished(rt)  # interrupted operations -> FAILED + recovery required (never retried automatically)
+        reconcile_interrupted()
+        reconcile_evidence_observations()
         try:
             rt.environment(fresh=True)
         except ServiceError:

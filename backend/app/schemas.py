@@ -183,6 +183,14 @@ class ScenarioRunRequest(BaseModel):
     acknowledge: bool = False
 
 
+class ScenarioWorkflowRequest(BaseModel):
+    idempotency_key: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+
+
+class EvidenceObservationRequest(ScenarioWorkflowRequest):
+    run_id: str = Field(min_length=1, max_length=32)
+
+
 class ScenarioApproveRequest(BaseModel):
     run_id: str
     simulation_id: str

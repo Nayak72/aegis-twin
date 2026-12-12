@@ -44,7 +44,8 @@ def run_activity(activity: list[dict], sessions: dict, names: dict, role_arns: d
             def _assume():
                 try:
                     r = sts.assume_role(RoleArn=role_arn, RoleSessionName="reports-session", DurationSeconds=3600)
-                    return {"outcome": "ALLOWED", "detail": "AssumeRole succeeded", "_creds": r["Credentials"]}
+                    return {"outcome": "ALLOWED", "detail": "AssumeRole succeeded", "_creds": r["Credentials"],
+                            "request_id": r.get("ResponseMetadata", {}).get("RequestId")}
                 except Exception as exc:  # noqa: BLE001 - classify once, never call AssumeRole a second time
                     outcome, detail = classify_error(exc)
                     return {"outcome": outcome, "detail": detail}

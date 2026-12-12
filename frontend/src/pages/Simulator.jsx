@@ -8,7 +8,7 @@ import GraphInspector from '../components/graph/GraphInspector'
 import GraphLegend from '../components/graph/GraphLegend'
 import { displayName } from '../components/graph/graphStyles'
 import { scenarioNumber, shortTitle } from '../components/scenarios/meta'
-import { WorkspaceGate, useScenario, useScopedAction } from '../components/scenarios/workspace'
+import { isAutomatedWorkspace, WorkspaceGate, useScenario, useScopedAction } from '../components/scenarios/workspace'
 import { Bar, Button, EmptyState, ErrorState, LifecycleStatus, Notice, SectionTitle, SkeletonRows, StatusDot, cx, pct } from '../components/ui'
 import { useApi } from '../hooks/usePolling'
 
@@ -51,7 +51,8 @@ export function StrategyTable({ results, selected, onSelect }) {
 }
 
 export default function Simulator() {
-  const { scenario, scenarioId, workspace, runId, simulationId, selectedStrategyId, setSelectedStrategyId, mutationsAllowed, validity } = useScenario()
+  const { scenario, scenarioId, workspace, runId, simulationId, selectedStrategyId, setSelectedStrategyId, mutationsAllowed, validity, status, workflow } = useScenario()
+  const automated = isAutomatedWorkspace(status, workflow, scenarioId, runId)
   const nav = useNavigate()
   const action = useScopedAction()
   const [selection, setSelection] = useState(null)
@@ -65,6 +66,7 @@ export default function Simulator() {
   // One canonical layout for the whole simulation: before graph + every strategy's predicted graph.
   const layoutGraphs = useMemo(() => (data ? [data.before_graph, ...data.strategy_results.map((r) => r.predicted_graph).filter(Boolean)] : []), [data])
   const v = validity || data?.validity
+  const completedExecution = workspace?.execution?.status === 'SUCCEEDED' && ['REMEDIATED', 'VERIFIED', 'PARTIALLY_CONTAINED'].includes(workspace?.status)
   const STALE_TEXT = { environment_changed: 'environment changed', evidence_changed: 'evidence changed', session_context_changed: 'role-session context changed',
     identity_changed: 'affected identity changed', dependencies_changed: 'service dependencies changed', run_not_active: 'scenario no longer active' }
   const after = chosen?.diff_overlay || chosen?.predicted_graph
@@ -78,13 +80,13 @@ export default function Simulator() {
           <h1 className="t-title">Containment Simulator</h1>
           <p className="text-fg2 mt-1">Security gained versus legitimate service disrupted, computed on an immutable copy of the environment.</p>
         </div>
-        <Button variant={simulationId ? 'secondary' : 'primary'} icon={FlaskConical} loading={action.busy === 'simulate'} disabled={!canSim} onClick={run}
-          title={mutationsAllowed ? undefined : 'Historical run: read-only'}>{simulationId ? 'Re-simulate' : 'Run simulation'}</Button>
+        {!automated && <Button variant={simulationId ? 'secondary' : 'primary'} icon={FlaskConical} loading={action.busy === 'simulate'} disabled={!canSim} onClick={run}
+          title={mutationsAllowed ? undefined : 'Historical run: read-only'}>{simulationId ? 'Re-simulate' : 'Run simulation'}</Button>}
       </div>
       <WorkspaceGate what="the simulator">
         {!simulationId ? (
           <EmptyState title={workspace?.analysis ? 'No simulation for this run' : 'Analysis is required before simulation'}>
-            {workspace?.analysis ? 'Run the simulation to compare containment strategies.' : 'Analyze the scenario on the Attack Analysis page first.'}
+            {automated ? 'Strategy comparisons will appear as the workflow progresses.' : workspace?.analysis ? 'Run the simulation to compare containment strategies.' : 'Analyze the scenario on the Attack Analysis page first.'}
           </EmptyState>
         ) : (
           <>
@@ -99,8 +101,9 @@ export default function Simulator() {
                   <span>evaluated <span className="mono text-fg2">{data.evaluation_timestamp}</span></span>
                   <span className="mono">S = 0.7(1 − R) + 0.3D</span>
                 </div>
-                {v?.stale && <Notice tone="warn" title="Stale simulation." className="mb-4">
+                {v?.stale && !completedExecution && <Notice tone="warn" title="Stale simulation." className="mb-4">
                   {v.stale_reasons.map((r) => STALE_TEXT[r] || r).join(', ')} since this simulation. Approval is refused — {v.next_action}.</Notice>}
+                {v?.stale && completedExecution && <Notice tone="info" title="Earlier simulation." className="mb-4">These predictions use the configuration captured before containment. The environment has since changed; inspect the actual result in Remediation.</Notice>}
                 <div className="grid 2xl:grid-cols-[minmax(0,1fr)_380px] gap-4 mb-6">
                   <StrategyTable results={data.strategy_results} selected={chosenId} onSelect={setSelectedStrategyId} />
                   <section aria-labelledby="rec-title" className="text-xs">

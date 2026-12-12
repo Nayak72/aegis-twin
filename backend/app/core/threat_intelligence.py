@@ -136,6 +136,7 @@ def normalize(record: dict, lab: LabMap, received: datetime, data_source: str) -
     event_time = parse_time(record["eventTime"])
     return {
         "event_id": record["eventID"],
+        "request_id": record.get("requestID"),
         "event_time": event_time.isoformat(),
         "received_time": received.isoformat(),
         "delay_seconds": round((received - event_time).total_seconds(), 1),

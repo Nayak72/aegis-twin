@@ -110,6 +110,35 @@ def test_discovery_access_denied_is_failure_not_success():
             AwsDiscovery(FakeSession({"iam": c}), lab(), {}).discover()
 
 
+def test_account_scps_are_paginated_and_do_not_claim_inherited_visibility():
+    org = client("organizations")
+    with Stubber(org) as stub:
+        stub.add_response("list_policies_for_target", {"Policies": [], "NextToken": "next"},
+                          {"TargetId": ACCT, "Filter": "SERVICE_CONTROL_POLICY"})
+        stub.add_response("list_policies_for_target", {"Policies": []},
+                          {"TargetId": ACCT, "Filter": "SERVICE_CONTROL_POLICY", "NextToken": "next"})
+        policies, advisory, visibility = AwsDiscovery(FakeSession({"organizations": org}), lab(), {})._scps()
+        stub.assert_no_pending_responses()
+    assert policies == [] and visibility == "observed_only"
+    assert "organizational-unit" in advisory and "unknown" in advisory
+
+
+def test_discovery_keeps_aws_managed_full_access_policy():
+    class Paginator:
+        def paginate(self, **_kwargs):
+            return [{"Policies": [{"Id": "p-FullAWSAccess", "Name": "FullAWSAccess", "AwsManaged": True}]}]
+    class Org:
+        def get_paginator(self, name):
+            assert name == "list_policies_for_target"
+            return Paginator()
+        def describe_policy(self, PolicyId):
+            assert PolicyId == "p-FullAWSAccess"
+            return {"Policy": {"Content": json.dumps({"Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]})}}
+    policies, advisory, visibility = AwsDiscovery(FakeSession({"organizations": Org()}), lab(), {})._scps()
+    assert len(policies) == 1 and policies[0].name == "scp:FullAWSAccess"
+    assert advisory and visibility == "observed_only"
+
+
 # ---------------------------------------------------------------- remediation
 def test_apply_changes_live_calls():
     iam = client("iam")
@@ -189,6 +218,25 @@ def test_document_service_invoke_validation():
         ok = service_checks.invoke_document_service(lam, "doc-fn")
         bad = service_checks.invoke_document_service(lam, "doc-fn")
     assert ok["outcome"] == "ALLOWED" and bad["outcome"] == "FUNCTION_ERROR"
+
+
+def test_controlled_service_probes_preserve_aws_request_ids():
+    from botocore.response import StreamingBody
+
+    s3, ddb, lam = client("s3"), client("dynamodb"), client("lambda")
+    body = b"sample"
+    payload = json.dumps({"success": True, "customer_id": "CUST001", "customer_record": {}, "document": {}}).encode()
+    with Stubber(s3) as stub:
+        stub.add_response("get_object", {"Body": StreamingBody(io.BytesIO(body), len(body)),
+                                         "ResponseMetadata": {"RequestId": "s3-request"}})
+        assert service_checks.s3_get(s3, "bucket", "key")["request_id"] == "s3-request"
+    with Stubber(ddb) as stub:
+        stub.add_response("get_item", {"Item": {}, "ResponseMetadata": {"RequestId": "ddb-request"}})
+        assert service_checks.dynamodb_get(ddb, "table")["request_id"] == "ddb-request"
+    with Stubber(lam) as stub:
+        stub.add_response("invoke", {"StatusCode": 200, "Payload": StreamingBody(io.BytesIO(payload), len(payload)),
+                                     "ResponseMetadata": {"RequestId": "lambda-request"}})
+        assert service_checks.invoke_document_service(lam, "doc-fn")["request_id"] == "lambda-request"
 
 
 # ---------------------------------------------------------------- events

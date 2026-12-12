@@ -1,0 +1,126 @@
+{
+  "started_at_utc": "2026-12-09T17:32:47.911044+00:00",
+  "mode": "actual_aws_service_probes",
+  "account": "533011766672",
+  "region": "ap-southeast-2",
+  "configuration_changes": false,
+  "probes": [
+    {
+      "identity": "lab-reports-user",
+      "probe": "reporting_get_object",
+      "started_at_utc": "2026-12-09T17:32:50.088464+00:00",
+      "completed_at_utc": "2026-12-09T17:32:51.556251+00:00",
+      "status": "FAIL_OR_UNKNOWN",
+      "outcome": "MISSING_RESOURCE",
+      "request_id": null,
+      "response_summary": null
+    },
+    {
+      "identity": "lab-document-user",
+      "probe": "document_invoke",
+      "started_at_utc": "2026-12-09T17:32:53.039585+00:00",
+      "completed_at_utc": "2026-12-09T17:33:01.249145+00:00",
+      "status": "PASS",
+      "outcome": "ALLOWED",
+      "request_id": "a3e7e3d9-b627-4beb-a737-cd3e73927a3f",
+      "response_summary": {
+        "success": true,
+        "customer_id": "CUST001",
+        "has_record": true,
+        "has_document": true
+      }
+    },
+    {
+      "identity": "lab-reports-user",
+      "probe": "reporting_get_designated_object",
+      "started_at_utc": "2026-12-09T17:33:30.856132+00:00",
+      "key": "reports/report-2026-01.csv",
+      "status": "PASS",
+      "request_id": "6KGJYH4TVAGTVZAY",
+      "bytes": 56,
+      "matches_sample": true,
+      "completed_at_utc": "2026-12-09T17:33:33.918835+00:00"
+    }
+  ],
+  "completed_at_utc": "2026-12-09T17:33:33.918835+00:00",
+  "cloudtrail_checks": [
+    {
+      "checked_at_utc": "2026-12-09T17:34:14.411715+00:00",
+      "source": "CloudTrail S3 logs in ap-southeast-2",
+      "expected_requests": 2,
+      "matching_events": [],
+      "status": "INVALID_FOR_CORRELATION",
+      "candidate_files": 0,
+      "files_inspected": 0,
+      "criteria": "request ID only; not sufficient for a match"
+    },
+    {
+      "checked_at_utc": "2026-12-09T17:35:10.325922+00:00",
+      "source": "CloudTrail S3 logs in ap-southeast-2",
+      "expected_requests": 2,
+      "matching_events": [
+        {
+          "probe": "document_invoke",
+          "request_id": "a3e7e3d9-b627-4beb-a737-cd3e73927a3f",
+          "event_id": "de7db0fb-6259-3742-8701-e44922d584f5",
+          "event_time": "2026-12-09T17:32:54Z",
+          "event_source": "sts.amazonaws.com",
+          "event_name": "AssumeRole",
+          "error_code": null
+        },
+        {
+          "probe": "document_invoke",
+          "request_id": "a3e7e3d9-b627-4beb-a737-cd3e73927a3f",
+          "event_id": "ce034f68-1e49-3d7b-9006-b78525842067",
+          "event_time": "2026-12-09T17:32:54Z",
+          "event_source": "sts.amazonaws.com",
+          "event_name": "AssumeRole",
+          "error_code": null
+        }
+      ],
+      "status": "INVALID_FOR_CORRELATION",
+      "candidate_files": 1,
+      "files_inspected": 1,
+      "criteria": "request ID only; not sufficient for a match"
+    },
+    {
+      "checked_at_utc": "2026-12-09T17:37:46.083721+00:00",
+      "source": "CloudTrail S3 logs in ap-southeast-2",
+      "criteria": "request ID, service, operation, caller and successful outcome",
+      "expected_requests": 2,
+      "matching_events": [],
+      "status": "PENDING",
+      "candidate_files": 1,
+      "files_inspected": 1
+    },
+    {
+      "checked_at_utc": "2026-12-09T17:38:48.481327+00:00",
+      "source": "CloudTrail S3 logs in ap-southeast-2",
+      "criteria": "request ID, service, operation, caller and successful outcome",
+      "expected_requests": 2,
+      "matching_events": [
+        {
+          "probe": "document_invoke",
+          "request_id": "a3e7e3d9-b627-4beb-a737-cd3e73927a3f",
+          "event_id": "02084c17-52c4-443f-85bd-79dc94841dd0",
+          "event_time": "2026-12-09T17:33:01Z",
+          "event_source": "lambda.amazonaws.com",
+          "event_name": "Invoke",
+          "error_code": null
+        },
+        {
+          "probe": "reporting_get_designated_object",
+          "request_id": "6KGJYH4TVAGTVZAY",
+          "event_id": "362961a9-8944-4a69-94f9-7bfda6f7ab01",
+          "event_time": "2026-12-09T17:33:33Z",
+          "event_source": "s3.amazonaws.com",
+          "event_name": "GetObject",
+          "error_code": null
+        }
+      ],
+      "status": "PASS",
+      "candidate_files": 2,
+      "files_inspected": 2
+    }
+  ]
+}

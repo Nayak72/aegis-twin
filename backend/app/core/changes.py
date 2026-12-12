@@ -18,6 +18,15 @@ class ChangeError(ValueError):
     pass
 
 
+def results_match_operations(ops: list[ChangeOp], results, expected_status: str = "applied") -> bool:
+    """Every ordered operation must have one matching adapter result with the expected status."""
+    return (isinstance(results, list) and len(results) == len(ops)
+            and all(isinstance(result, dict) and result.get("status") == expected_status
+                    and result.get("op") == op.op and result.get("target") == op.target
+                    and result.get("policy_name") == op.policy_name
+                    for op, result in zip(ops, results)))
+
+
 REVISION_EXCLUDE_IDENTITY = {"last_used"}  # discovery/usage timestamps are not authorization state
 
 

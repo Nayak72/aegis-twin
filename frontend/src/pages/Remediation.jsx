@@ -6,7 +6,7 @@ import GraphComparison from '../components/graph/GraphComparison'
 import GraphLegend from '../components/graph/GraphLegend'
 import { useResetLab } from '../components/layout/useResetLab'
 import { scenarioNumber, shortTitle } from '../components/scenarios/meta'
-import { WorkspaceGate, useScenario, useScopedAction } from '../components/scenarios/workspace'
+import { isAutomatedWorkspace, WorkspaceGate, useScenario, useScopedAction } from '../components/scenarios/workspace'
 import { remediationFeedback, resolveRemediationStrategy, rollbackFeedback, verificationFeedback } from '../lib/outcomes'
 import { Button, ChangeList, ConfirmDialog, EmptyState, JsonBlock, LifecycleStatus, Notice, ResultBadge, SectionTitle, SkeletonRows, StatusDot, cx, fmtTime, pct } from '../components/ui'
 import { useApi } from '../hooks/usePolling'
@@ -39,7 +39,8 @@ function Timeline({ steps }) {
 }
 
 export default function Remediation() {
-  const { scenario, scenarioId, workspace, runId, simulationId, selectedStrategyId, status, mutationsAllowed, validity } = useScenario()
+  const { scenario, scenarioId, workspace, runId, simulationId, selectedStrategyId, status, mutationsAllowed, validity, workflow } = useScenario()
+  const automated = isAutomatedWorkspace(status, workflow, scenarioId, runId)
   const reset = useResetLab()
   const action = useScopedAction()
   const busy = action.busy
@@ -59,7 +60,7 @@ export default function Remediation() {
   const tokenValid = grant && approvalApplies && grant.action_id === approval.action_id && grant.binding.simulation_id === simulationId && grant.binding.strategy_id === strategyId
   // Execution and verification belong to the exact action that produced them.
   const executedStrategy = workspace?.execution?.strategy_id
-  const execution = workspace?.execution && (!executedStrategy || executedStrategy === strategyId) ? workspace.execution : null
+  const execution = workspace?.execution || null
   const otherExecution = workspace?.execution && executedStrategy && executedStrategy !== strategyId ? workspace.execution : null
   const v = execution ? workspace?.verification : null
   const times = workspace?.run?.stage_times || {}
@@ -100,7 +101,7 @@ export default function Remediation() {
         <div className="min-w-0">
           <div className="t-meta mb-1">Scenario {scenarioNumber(scenario)} · {shortTitle(scenario)}</div>
           <h1 className="t-title">Remediation</h1>
-          <p className="text-fg2 mt-1">Review the exact configuration change, approve it, execute it, then verify the result.</p>
+          <p className="text-fg2 mt-1">{automated ? 'Review the workflow’s containment and verification results.' : 'Review the exact configuration change, approve it, execute it, then verify the result.'}</p>
         </div>
         <LifecycleStatus status={workspace?.status} />
       </div>
@@ -116,7 +117,7 @@ export default function Remediation() {
               It cannot authorize this strategy; execution is disabled until this strategy is approved.</Notice>}
             {stale && <Notice tone="warn" title="Stale simulation." className="mb-4">{validity.stale_reasons.join(', ').replaceAll('_', ' ')} — {validity.next_action}. Approval and execution are disabled.</Notice>}
             {approval?.expired && <Notice tone="warn" title="Approval expired." className="mb-4">Approve again to execute.</Notice>}
-            {otherExecution && <Notice tone="info" title="Earlier execution." className="mb-4">This run already executed <span className="mono">{otherExecution.strategy_id}</span> ({otherExecution.status.toLowerCase()}); its results are not shown as this strategy's outcome.</Notice>}
+            {otherExecution && <Notice tone="info" title="Executed strategy differs from the selection." className="mb-4">This run executed <span className="mono">{otherExecution.strategy_id}</span> ({otherExecution.status.toLowerCase()}). The timeline and verification below describe that execution; the selected strategy's configuration and prediction are for inspection only.</Notice>}
             <Facts items={[
               ['Strategy', chosen?.title || '—'],
               ['Run', <span key="r"><span className="mono">{runId}</span> · {workspace.run.active ? 'active' : 'historical'}</span>],
@@ -129,7 +130,7 @@ export default function Remediation() {
               <section aria-labelledby="diff-title" className="min-w-0">
                 <SectionTitle meta={chosen ? `op digest ${chosen.op_digest}` : undefined}><span id="diff-title">Configuration changes</span></SectionTitle>
                 {chosen && !chosen.execution_eligibility.eligible && <Notice tone="warn" title="Not executable." className="mb-3">{chosen.execution_eligibility.reason}</Notice>}
-                {data?.stale && <Notice tone="warn" title="Stale simulation." className="mb-3">The environment changed since simulation. Re-simulate before approving.</Notice>}
+                {stale && <Notice tone="warn" title="Stale simulation." className="mb-3">The environment changed since simulation. Re-simulate before approving.</Notice>}
                 <PolicyDiffViewer changes={chosen?.planned_changes} />
               </section>
               <aside className="space-y-6 min-w-0">
@@ -141,14 +142,14 @@ export default function Remediation() {
                 </section>
                 <section aria-labelledby="ap-title">
                   <SectionTitle><span id="ap-title">Approval & execution</span></SectionTitle>
-                  <div className="flex flex-wrap gap-2">
+                  {!automated && <div className="flex flex-wrap gap-2">
                     <Button variant="primary" icon={CheckCircle2} loading={busy === 'approve'} disabled={!mutationsAllowed || !!busy || !chosen?.execution_eligibility.eligible || !APPROVABLE.has(workspace.status) || stale} onClick={() => setDialog('approve')}>
                       {approvalApplies ? 'Re-approve' : 'Approve this strategy'}</Button>
                     <Button variant={live ? 'danger' : 'secondary'} icon={Zap} loading={busy === 'execute'} disabled={!mutationsAllowed || !!busy || !tokenValid || stale || workspace.status !== 'APPROVED'} onClick={execute}>
                       {fixture ? 'Execute in fixture lab' : live ? 'Execute in AWS' : 'Execute dry run'}</Button>
                     <Button icon={ShieldCheck} loading={busy === 'verify'} disabled={!mutationsAllowed || !!busy || !EXECUTED.has(workspace.status) || !execution} onClick={verify}>Verify</Button>
-                  </div>
-                  {approvalApplies && !tokenValid && workspace.status === 'APPROVED' && <p className="t-meta mt-2">The one-time approval token lives only in this page. Approve again to execute after a reload.</p>}
+                  </div>}
+                  {!automated && approvalApplies && !tokenValid && workspace.status === 'APPROVED' && <p className="t-meta mt-2">The one-time approval token lives only in this page. Approve again to execute after a reload.</p>}
                   {approval && <details className="mt-3"><summary className="text-xs text-muted cursor-pointer hover:text-fg2">Approval binding</summary>
                     <div className="mt-2"><JsonBlock value={Object.fromEntries(['scenario_id', 'run_id', 'simulation_id', 'strategy_id', 'environment_revision', 'evidence_revision', 'expiry', 'op_digest'].map((k) => [k, approval[k]]))} maxHeight={200} /></div></details>}
                 </section>

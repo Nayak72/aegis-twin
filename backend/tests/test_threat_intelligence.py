@@ -13,6 +13,14 @@ def ids(drafts):
     return {d["affected_identity"]: d for d in drafts}
 
 
+def test_normalization_preserves_distinct_cloudtrail_request_id(fixture_env):
+    _, lab = fixture_env
+    record = {"eventID": "event-123", "requestID": "request-456", "eventTime": utcnow().isoformat(),
+              "eventSource": "s3.amazonaws.com", "eventName": "GetObject", "userIdentity": {}, "requestParameters": {}}
+    event = normalize(record, lab, utcnow(), "live")
+    assert event["event_id"] == "event-123" and event["request_id"] == "request-456"
+
+
 def test_normal_activity_no_incident(fixture_env):
     _, lab = fixture_env
     drafts, _ = detect(normalized_dataset(lab, "normal"), ctx(lab))

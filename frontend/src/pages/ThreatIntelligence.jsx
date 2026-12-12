@@ -2,6 +2,8 @@ import { ChevronRight, ExternalLink } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { api } from '../api/client'
 import EvidenceTimeline from '../components/intelligence/EvidenceTimeline'
+import LiveEvidenceReadiness from '../components/intelligence/LiveEvidenceReadiness'
+import LiveEvidenceObservation from '../components/intelligence/LiveEvidenceObservation'
 import { scenarioNumber, scenarioServices, shortTitle } from '../components/scenarios/meta'
 import { WorkspaceGate, useScenario } from '../components/scenarios/workspace'
 import { healthLabel, healthTone } from '../lib/outcomes'
@@ -15,6 +17,9 @@ function Th({ children, className }) { return <th scope="col" className={cx('py-
 export default function ThreatIntelligence() {
   const { scenario, scenarioId, workspace, runId, status, environment } = useScenario()
   const ev = useApi((s) => api.evidence(scenarioId, runId, s), [scenarioId, runId], 6000, { enabled: !!scenarioId })
+  const liveEvidence = useApi((s) => api.liveEvidenceReadiness(scenarioId, ev.data.run_id, s),
+    [scenarioId, ev.data?.run_id], 6000,
+    { enabled: status?.mode === 'aws' && !!ev.data?.run_id && !ev.data.historical })
   const rules = useApi((s) => api.threatRules(s), ['rules'])
   const health = useApi((s) => api.monitoringHealth(s), ['health'], 20000)
   const [tab, setTab] = useState('evidence')
@@ -42,6 +47,8 @@ export default function ThreatIntelligence() {
         <LifecycleStatus status={workspace?.status} />
       </div>
       <ErrorState error={ev.error} title="Evidence request failed" stale={!!ev.data} />
+      {status?.mode === 'aws' && ev.data?.run_id && !ev.data.historical && <LiveEvidenceReadiness result={liveEvidence.data} error={liveEvidence.error} stale={liveEvidence.stale} />}
+      {status?.mode === 'aws' && status?.dry_run === false && ev.data?.run_id && !ev.data.historical && <LiveEvidenceObservation key={`${scenarioId}:${ev.data.run_id}`} scenarioId={scenarioId} runId={ev.data.run_id} />}
       <WorkspaceGate what="detection evidence">
         {ev.loading && !ev.data ? <SkeletonRows rows={5} /> : !inc ? (
           <EmptyState title="No threat evidence has been received">

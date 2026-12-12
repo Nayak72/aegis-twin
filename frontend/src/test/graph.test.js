@@ -64,4 +64,8 @@ describe('paths and stages', () => {
     expect(defaultStage({ run: null, status: 'READY' })).toBe('attack')
     expect(defaultStage({ run: {}, status: 'ROLLED_BACK' })).toBe('rolled_back')
   })
+  it('follows an available attack snapshot while evidence is pending', () => {
+    expect(defaultStage({ active: true, run: {}, status: 'WAITING_FOR_EVIDENCE', available_stages: ['baseline'] })).toBe('baseline')
+    expect(defaultStage({ active: true, run: {}, status: 'WAITING_FOR_EVIDENCE', available_stages: ['baseline', 'attack'] })).toBe('attack')
+  })
 })

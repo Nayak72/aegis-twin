@@ -189,7 +189,10 @@ class AwsLab:
                 backlog = int(attrs.get("ApproximateNumberOfMessages", 0))
                 return backlog < 500, f"backlog {backlog} message(s)"
             run("SQS queue backlog", queue)
-        identity_checks = self.identity_checks(refresh=True)
+        # Operator re-checked every call (its own reads are skipped as operator activity); test-profile bindings use the
+        # 5-minute cache: each check is a GetCallerIdentity BY the lab user, and polling would add CloudTrail noise that
+        # counts toward that identity's R06 rate limit.
+        identity_checks = self.identity_checks(refresh=False)
         for c in checks + identity_checks:  # boolean mirror of the authoritative status (UNKNOWN is never ok)
             c["ok"] = c["status"] == "PASS"
         return {"mode": "aws", "status": _overall(checks), "checks": checks,
@@ -197,7 +200,7 @@ class AwsLab:
 
     def identity_checks(self, refresh: bool = False) -> list[dict]:
         """Operator identity + controlled test-profile bindings (ARNs and masked key ids only)."""
-        op = self.validate_operator(max_age=0 if refresh else IDENTITY_CACHE_SECONDS)
+        op = self.validate_operator()
         out = [{"check": "Operator identity", "status": op["status"], "detail": op["detail"], "caller_arn": op.get("caller_arn")}]
         for principal in ("lab-reports-user", "lab-document-user"):
             b = self.test_profile_binding(principal, refresh=refresh)

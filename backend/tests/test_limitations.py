@@ -89,6 +89,16 @@ def test_scp_guardrails(fixture_env):
     assert not edge_types(build_graph(e), "lab-reports-user", "aegis-sensitive-data")  # SCP does not allow -> implicit deny
 
 
+def test_same_level_scp_allow_and_separate_deny_are_combined(fixture_env):
+    env, lab = fixture_env
+    e = scenario_env(env, lab, 1)
+    e.scps = [Policy(name="scp:allow-all", document={"Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]}),
+              Policy(name="scp:deny-unrelated", document={"Statement": [{"Effect": "Deny", "Action": "dynamodb:GetItem", "Resource": "*"}]})]
+    assert "CAN_READ" in edge_types(build_graph(e), "lab-reports-user", "aegis-sensitive-data")
+    principal = principal_for(e.identity("lab-reports-user"), env=e)
+    assert authorize(principal, "dynamodb:GetItem", lab.arn("aegis-customers"), account_id=e.account_id).result == DENY
+
+
 def test_role_arn_grant_limited_by_boundary_for_sessions_but_session_arn_grant_is_not(fixture_env):
     env, lab = fixture_env
     e = env.model_copy(deep=True)

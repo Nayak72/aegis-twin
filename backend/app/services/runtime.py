@@ -34,6 +34,12 @@ class Runtime:
         self._op_owner: int | None = None
         self._op_depth = 0
         self.current_operation: dict | None = None
+        # Process-local workflow lease: prevents another thread's mutations between stages without holding the
+        # operation lock during evidence waits. Evidence ingestion and read-only discovery do not use this lease.
+        self._workflow_owner: int | None = None
+        self._workflow_depth = 0
+        self._workflow_reserved = False
+        self.current_workflow: dict | None = None
         self.operation_wait_seconds = 2.0
         self._disc_seq = 0  # discovery start order
         self._cached_seq = 0  # start order of the cached environment
@@ -70,8 +76,15 @@ class Runtime:
                                    f"another operation is in progress ({cur.get('operation', 'unknown')} since {cur.get('since')}); "
                                    "wait for it to finish, then retry", {"current_operation": cur})
             with self._op_meta:
-                self._op_owner, self._op_depth = me, 1
-                self.current_operation = {"operation": operation, "since": utcnow().isoformat()}
+                blocked = self._workflow_owner is not None and (self._workflow_reserved or self._workflow_owner != me)
+                current = dict(self.current_workflow or {}) if blocked else None
+                if not blocked:
+                    self._op_owner, self._op_depth = me, 1
+                    self.current_operation = {"operation": operation, "since": utcnow().isoformat()}
+            if blocked:
+                self._op_lock.release()
+                raise ServiceError(409, "workflow_in_progress", "Another workflow owns the lab; wait for it to finish.",
+                                   {"current_workflow": current})
         try:
             yield
         finally:
@@ -82,6 +95,61 @@ class Runtime:
                     self._op_owner, self.current_operation = None, None
             if release:
                 self._op_lock.release()
+
+    @contextmanager
+    def workflow_ownership(self, workflow_id: str, *, adopt_reserved: bool = False):
+        """Reserve mutation ownership across stages without locking ingestion or discovery.
+
+        This lease is process-local. A multi-process deployment needs a shared lease before using it for live work.
+        The worker must persist interruption state and release ownership on every exit.
+        """
+        if not workflow_id:
+            raise ValueError("workflow_id is required")
+        me = threading.get_ident()
+        if adopt_reserved:
+            if not self._op_lock.acquire(timeout=self.operation_wait_seconds):
+                raise ServiceError(409, "operation_in_progress", "The workflow could not acquire its reserved ownership.")
+            try:
+                with self._op_meta:
+                    if not self._workflow_reserved or not self.current_workflow or self.current_workflow["workflow_id"] != workflow_id:
+                        raise ServiceError(409, "workflow_reservation_invalid", "The workflow reservation is not available.")
+                    self._workflow_owner, self._workflow_depth, self._workflow_reserved = me, 1, False
+            finally:
+                self._op_lock.release()
+        else:
+            with self.exclusive("workflow.acquire"):
+                with self._op_meta:
+                    if self._workflow_owner == me:
+                        if self.current_workflow["workflow_id"] != workflow_id:
+                            raise ServiceError(409, "workflow_in_progress", "A different workflow already owns the lab.")
+                        self._workflow_depth += 1
+                    else:
+                        self._workflow_owner, self._workflow_depth = me, 1
+                        self.current_workflow = {"workflow_id": workflow_id, "since": utcnow().isoformat()}
+        try:
+            yield
+        finally:
+            with self._op_meta:
+                if self._workflow_owner != me:
+                    raise RuntimeError("workflow ownership lost")
+                self._workflow_depth -= 1
+                if self._workflow_depth == 0:
+                    self._workflow_owner, self.current_workflow = None, None
+
+    def reserve_workflow(self, workflow_id: str) -> None:
+        """Reserve ownership while the calling thread holds an exclusive start operation."""
+        with self._op_meta:
+            if not workflow_id or self._op_owner != threading.get_ident() or self._workflow_owner is not None:
+                raise ServiceError(409, "workflow_reservation_invalid", "Workflow ownership cannot be reserved.")
+            self._workflow_owner, self._workflow_depth, self._workflow_reserved = threading.get_ident(), 0, True
+            self.current_workflow = {"workflow_id": workflow_id, "since": utcnow().isoformat()}
+
+    def cancel_workflow_reservation(self, workflow_id: str) -> None:
+        """Drop only an unclaimed reservation; never revoke a running worker's lease."""
+        with self._op_meta:
+            if self._workflow_reserved and self.current_workflow and self.current_workflow["workflow_id"] == workflow_id:
+                self._workflow_owner, self._workflow_depth, self._workflow_reserved = None, 0, False
+                self.current_workflow = None
 
     def _discover(self) -> tuple[int, Environment]:
         with self.lock:
@@ -170,7 +238,7 @@ class Runtime:
                     "detail": ident.get("detail") or "operator identity validation failed; live operations are blocked"}
         if self.settings.dry_run:
             return {"id": "aws_dry_run", "label": "AWS connected · dry run", "changes_aws": False,
-                    "detail": "AEGIS_DRY_RUN=true: operations are previewed only; no AWS configuration is changed."}
+                    "detail": "AEGIS_DRY_RUN=true: live operations are previewed only; rehearsals use a separate simulated model. No AWS configuration is changed."}
         return {"id": "aws_live", "label": "AWS connected · live execution", "changes_aws": True,
                 "detail": "Approved operations change real lab configuration in the allowlisted AWS account."}
 

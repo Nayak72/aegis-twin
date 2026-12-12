@@ -10,7 +10,7 @@ from sqlalchemy import func, select, update
 
 from ..core import reporting
 from ..core.attack_analysis import path_elements
-from ..core.changes import describe_op, environment_revision, inverse_ops, snapshot_targets
+from ..core.changes import describe_op, environment_revision, inverse_ops, results_match_operations, snapshot_targets
 from ..core.lab_model import approved_policies, approved_resource_policy, approved_trust, as_utc, utcnow
 from ..core.safety import SafetyError, approval_expiry, new_token, tokens_match, validate_account, validate_ops
 from ..core.simulator import IncidentContext, analyze_environment, run_simulation
@@ -758,12 +758,14 @@ def remediate(rt: Runtime, incident_id: int, req: RemediateRequest) -> dict:
             results = rt.adapter.apply_changes(ops, dry_run=dry)
             if dry:
                 status = "DRY_RUN"
-            elif results and all(r["status"] == "applied" for r in results) and len(results) == len(ops):
+            elif ops and results_match_operations(ops, results):
                 status = "SUCCEEDED"
-            elif any(r["status"] == "applied" for r in results):
+            elif isinstance(results, list) and any(isinstance(r, dict) and r.get("status") == "applied" for r in results):
                 status = "PARTIAL"
             else:
                 status = "FAILED"
+            if not dry and status != "SUCCEEDED":
+                error = "Operation results are incomplete, failed, or do not match the approved plan; re-discover and verify."
         except ServiceError as exc:
             error = exc.message
             status = "ABORTED"
@@ -779,7 +781,7 @@ def remediate(rt: Runtime, incident_id: int, req: RemediateRequest) -> dict:
                 error = f"{'snapshot failed' if isinstance(exc, OSError) else type(exc).__name__}: {exc}"
                 status = "ABORTED"
             log.warning("incident %s action %s: %s", incident_id, req.action_id, error)
-        completed = [r for r in results if r["status"] == "applied"]
+        completed = [r for r in results if isinstance(r, dict) and r.get("status") == "applied"] if isinstance(results, list) else []
         exec_result = {
             "execution_id": f"exec-{incident_id}-{req.action_id}", "incident_id": incident_id, "strategy_id": planned["strategy_id"],
             "status": status, "affected_targets": planned["targets"], "planned_changes": planned["described"],
@@ -941,7 +943,7 @@ def rollback(rt: Runtime, incident_id: int, req: RollbackRequest) -> dict:
             raise ServiceError(403, "safety_rejected", str(exc)) from exc
         dry = rt.settings.dry_run and not rt.settings.is_fixture
         results = rt.adapter.apply_changes(ops, dry_run=dry)
-        ok = all(r["status"] in ("applied", "dry_run") for r in results) and len(results) == len(ops)
+        ok = results_match_operations(ops, results, "dry_run" if dry else "applied")
         with session_scope() as db:
             record_operation(db, "rollback", f"action-{req.action_id}", {
                 "results": results, "match": ops_match_entries(ops), "window_start": (utcnow() - timedelta(minutes=1)).isoformat(),

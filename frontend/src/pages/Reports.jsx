@@ -1,6 +1,7 @@
 import { ChevronRight, Download, FileJson } from 'lucide-react'
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
+import GraphComparison from '../components/graph/GraphComparison'
 import { scenarioNumber, shortTitle } from '../components/scenarios/meta'
 import { Button, EmptyState, ErrorState, JsonBlock, LifecycleStatus, PageHeader, ResultBadge, SkeletonRows, StatusDot, cx, fmtTime, humanize, pct } from '../components/ui'
 import { useApp } from '../context/AppContext'
@@ -79,7 +80,7 @@ function ReportViewer({ scenarioId, runId }) {
           <div>
             <div className="t-meta">{r.report_type} report · run <span className="mono">{r.run_id}</span></div>
             <h2 className="t-h2 mt-1">{s.scenario?.title}</h2>
-            <div className="t-meta mt-1">{r.immutable ? 'Final — frozen when the run was archived' : 'Live — the run is still active; contents may change'} · generated {fmtTime(r.generated_at)} · digest <span className="mono">{r.content_digest}</span></div>
+            <div className="t-meta mt-1">{r.immutable ? 'Final — frozen when the run was archived' : 'Active run — contents may change'} · generated {fmtTime(r.generated_at)} · digest <span className="mono">{r.content_digest}</span></div>
             {r.freeze_failed && <p className="text-xs text-warn mt-1">{r.warning}</p>}
           </div>
           <div className="flex gap-2">
@@ -159,16 +160,84 @@ function History({ scenarioId, selected, onSelect }) {
   )
 }
 
+function RehearsalHistory({ scenarioId, selected, onSelect }) {
+  const h = useApi((s) => api.rehearsalHistory(scenarioId, s), ['rehearsal-history', scenarioId])
+  if (h.error) return <ErrorState error={h.error} title="Rehearsals could not be loaded" />
+  if (!h.data) return <div className="px-4 py-2"><SkeletonRows rows={2} /></div>
+  if (!h.data.length) return <p className="pl-12 py-2 text-xs text-muted">No rehearsal for this scenario.</p>
+  return <ul className="pl-12 pr-4 pb-2">{h.data.map((r) => <li key={r.rehearsal_id}>
+    <button type="button" onClick={() => onSelect({ scenarioId, rehearsalId: r.rehearsal_id })}
+      aria-pressed={selected?.rehearsalId === r.rehearsal_id} className="text-xs py-1 text-accent hover:underline">
+      Simulated rehearsal · {r.rehearsal_id} · {fmtTime(r.created_at)}
+    </button></li>)}</ul>
+}
+
+function RehearsalViewer({ rehearsalId }) {
+  const { viewedWorkflow, selectedRehearsalStrategyId, setSelectedRehearsalStrategyId } = useApp()
+  const report = useApi((s) => api.rehearsal(rehearsalId, s), ['rehearsal', rehearsalId])
+  const [localStrategyId, setLocalStrategyId] = useState(null)
+  useEffect(() => setLocalStrategyId(null), [rehearsalId])
+  if (report.error) return <ErrorState error={report.error} title="Rehearsal report could not be loaded" />
+  const r = report.data
+  if (!r) return <SkeletonRows rows={6} />
+  const download = () => {
+    const blob = new Blob([JSON.stringify(r, null, 2)], { type: 'application/json' })
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(blob)
+    a.download = `aegistwin-rehearsal-${r.rehearsal_id}.json`
+    a.click()
+    URL.revokeObjectURL(a.href)
+  }
+  const current = viewedWorkflow?.rehearsal_id === rehearsalId
+  const strategyId = current ? selectedRehearsalStrategyId : localStrategyId
+  const selectStrategy = current ? setSelectedRehearsalStrategyId : setLocalStrategyId
+  const chosen = r.simulation.strategies.find((s) => s.strategy_id === (strategyId || r.containment.strategy_id))
+  return <article className="max-w-5xl">
+    <div className="text-xs text-warn font-medium">SIMULATED AWS REHEARSAL · {r.rehearsal_id}</div>
+    <h2 className="t-h2 mt-2">{r.scenario_id.replaceAll('_', ' ')}</h2>
+    <div className="flex gap-2 mt-3"><Button size="sm" icon={FileJson} onClick={download}>JSON</Button><a href={api.rehearsalHtmlUrl(rehearsalId)} className="inline-flex"><Button size="sm" icon={Download}>HTML</Button></a></div>
+    <p className="text-xs text-muted my-3">{r.warning}</p>
+    <p className="text-xs text-muted mb-4">Model security: {r.verification.security_status} · AWS verification: not performed · Evidence: synthetic rehearsal</p>
+    <section className="mb-6"><h3 className="t-h3 mb-2">Detection and evidence</h3>
+      <p className="text-xs mb-2">{r.detection.classification} · {r.detection.severity} · {r.detection.rules.join(', ')}</p>
+      <Table head={['Time', 'Operation', 'Actor', 'Outcome', 'Source']} rows={r.detection.timeline.map((e) => [fmtTime(e.time), `${e.service}:${e.event_name}`, e.actor, e.outcome, 'rehearsal'])} />
+    </section>
+    <section className="mb-6"><h3 className="t-h3 mb-2">Strategy comparison</h3>
+      <Table head={['Strategy', 'Risk reduction', 'Predicted disruption', 'Executed in model']} rows={r.simulation.strategies.map((s) => [<button key={s.strategy_id} type="button" disabled={!s.predicted_graph} aria-pressed={chosen?.strategy_id === s.strategy_id} className="text-left text-accent hover:underline disabled:text-muted" onClick={() => selectStrategy(s.strategy_id)}>{s.title}</button>, pct(s.risk_reduction), pct(s.disruption), s.strategy_id === r.containment.strategy_id ? 'Yes' : 'No'])} />
+      <p className="text-xs text-muted mt-2">{r.simulation.recommendation.explanation}</p>
+    </section>
+    <section className="mb-6"><h3 className="t-h3 mb-2">Modelled service outcomes</h3>
+      <Table head={['Service', 'Model result', 'Reason']} rows={r.verification.services.map((s) => [s.name, s.status, s.reason])} />
+      {r.verification.authorization_uncertainty?.length > 0 && <p className="text-xs text-warn mt-2">{r.verification.authorization_uncertainty.join(' · ')}</p>}
+    </section>
+    <section className="mb-6"><h3 className="t-h3 mb-2">Configured and simulated resulting graphs</h3>
+      <GraphComparison height={350} diff={chosen?.graph_diff} layoutKey={`rehearsal-${r.rehearsal_id}`} panels={[
+        { graph: r.configured.graph, label: 'Configured', side: 'before', kind: 'simulated' },
+        { graph: chosen?.diff_overlay || chosen?.predicted_graph, label: 'Selected prediction', side: 'predicted', kind: 'simulated' },
+        { graph: r.resulting_overlay || r.resulting_graph, label: 'Executed strategy result', side: 'after', kind: 'model only; not AWS verification' },
+      ]} />
+    </section>
+  </article>
+}
+
 export default function Reports() {
-  const { scenarios } = useApp()
+  const { scenarios, workflowMode, workflow } = useApp()
   const [sel, setSel] = useState(null)
   const [expanded, setExpanded] = useState(() => new Set())
+  const [rehearsals, setRehearsals] = useState(() => new Set())
+  useEffect(() => {
+    if (!sel && workflowMode === 'aws_rehearsal' && workflow?.status === 'COMPLETED' && workflow.rehearsal_id) {
+      setSel({ scenarioId: workflow.scenario_id, rehearsalId: workflow.rehearsal_id })
+    }
+  }, [sel, workflowMode, workflow?.status, workflow?.rehearsal_id, workflow?.scenario_id])
   const toggle = (id) => setExpanded((s) => { const n = new Set(s); n.has(id) ? n.delete(id) : n.add(id); return n })
+  const toggleRehearsals = (id) => setRehearsals((s) => { const n = new Set(s); n.has(id) ? n.delete(id) : n.add(id); return n })
   return (
     <div>
       <PageHeader title="Reports" subtitle="One analytical report per scenario run. Archived runs keep an immutable report.">
         <a href={api.evaluationCsvUrl()} className="text-xs text-fg2 hover:text-fg">Evaluation CSV</a>
       </PageHeader>
+      {workflowMode === 'aws_rehearsal' && workflow?.status === 'COMPLETED' && workflow.rehearsal_id && <button type="button" className="text-xs text-accent underline mb-4" onClick={() => setSel({ scenarioId: workflow.scenario_id, rehearsalId: workflow.rehearsal_id })}>Open latest simulated rehearsal</button>}
       <div className="rounded-lg border border-line bg-panel overflow-x-auto mb-8">
         <table className="w-full text-xs min-w-[760px]">
           <thead className="text-muted text-left border-b border-line-subtle"><tr>
@@ -189,16 +258,17 @@ export default function Reports() {
                     <td className="px-4 num">{sum?.critical_before ? <>{sum.critical_before.length} → {sum.critical_after ? <span className={sum.critical_after.length ? 'text-bad' : 'text-fg'}>{sum.critical_after.length}</span> : '—'}</> : <span className="text-muted">—</span>}</td>
                     <td className="px-4 num">{sum?.actual_disruption != null ? pct(sum.actual_disruption) : <span className="text-muted">—</span>}</td>
                     <td className="px-4">{sum?.security_status ? <ResultBadge status={sum.security_status} /> : <span className="text-muted">Not verified</span>}</td>
-                    <td className="px-4 text-right"><Button size="sm" variant="ghost" disabled={!sum} onClick={() => setSel({ scenarioId: s.id, runId: sum.run_id })}>Open report</Button></td>
+                    <td className="px-4 text-right"><Button size="sm" variant="ghost" disabled={!sum} onClick={() => setSel({ scenarioId: s.id, runId: sum.run_id })}>Open report</Button><Button size="sm" variant="ghost" onClick={() => toggleRehearsals(s.id)}>Rehearsals</Button></td>
                   </tr>
                   {isOpen && <tr className="border-b border-line-subtle bg-bg"><td colSpan={7}><History scenarioId={s.id} selected={sel} onSelect={setSel} /></td></tr>}
+                  {rehearsals.has(s.id) && <tr className="border-b border-line-subtle bg-bg"><td colSpan={7}><RehearsalHistory scenarioId={s.id} selected={sel} onSelect={setSel} /></td></tr>}
                 </Fragment>
               )
             })}
           </tbody>
         </table>
       </div>
-      {sel ? <ReportViewer scenarioId={sel.scenarioId} runId={sel.runId} /> : <EmptyState title="No report open">Open the latest report of a scenario, or expand a scenario to choose an earlier run.</EmptyState>}
+      {sel?.rehearsalId ? <RehearsalViewer rehearsalId={sel.rehearsalId} /> : sel ? <ReportViewer scenarioId={sel.scenarioId} runId={sel.runId} /> : <EmptyState title="No report open">Open the latest report of a scenario, or expand a scenario to choose an earlier run.</EmptyState>}
     </div>
   )
 }

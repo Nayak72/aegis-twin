@@ -82,6 +82,11 @@ def test_preview_and_execution_separated_by_time(aws):
     time.sleep(1.2)  # the revoke statement has 1-second resolution: a regenerated plan would differ
     r, _ = _run(c, IDS[0], p)
     assert r.status_code == 200, r.text
+    from app.database import session_scope
+    from app.models import ScenarioRunRow
+    with session_scope() as db:
+        run = db.query(ScenarioRunRow).filter_by(run_id=r.json()["run_id"]).one()
+        assert json.loads(run.details_json)["activity_status"] == "EXECUTED"
     applied = [m for m in adapter.mutations if "revoke" in (m.policy_name or "")]
     stored = next(o for o in p["baseline_restoration"] if "revoke" in (o.get("policy_name") or ""))
     assert applied and applied[0].document == stored["after"]  # exactly the approved document
@@ -101,6 +106,22 @@ def test_active_run_change_invalidates_preview(aws):
     assert _run(c, IDS[0])[0].status_code == 200  # another activation changes the active run
     r, _ = _run(c, IDS[2], p)
     assert r.status_code == 409 and r.json()["error"]["code"] == "stale_preview"
+
+
+def test_unknown_guardrails_block_activation_before_any_mutation(aws, monkeypatch):
+    c, adapter = aws
+    discover = adapter.discover
+    def uncertain():
+        env = discover()
+        env.guardrail_visibility = "unavailable"
+        env.advisories = ["Organization guardrails unavailable"]
+        return env
+    monkeypatch.setattr(adapter, "discover", uncertain)
+    preview = c.post(f"/api/scenarios/{IDS[0]}/preview").json()
+    response, _ = _run(c, IDS[0], preview)
+    assert response.status_code == 412 and response.json()["error"]["code"] == "authorization_guardrails_unknown"
+    assert response.json()["error"]["details"]["changes_made"] is False
+    assert not adapter.mutations and c.get("/api/scenarios/active").json()["active"] is None
 
 
 def test_expired_activation_preview(aws):
@@ -141,6 +162,17 @@ def test_failed_restoration_prevents_setup(aws):
     assert r.status_code == 409 and r.json()["error"]["code"] == "baseline_restoration_failed"
     assert c.get("/api/scenarios/active").json()["active"]["scenario_id"] == IDS[0]
     assert c.get(f"/api/scenarios/{IDS[0]}/workspace").json()["recovery"]["required"]
+
+
+def test_missing_restoration_results_block_next_scenario(aws, monkeypatch):
+    c, adapter = aws
+    assert _run(c, IDS[0])[0].status_code == 200
+    preview = c.post(f"/api/scenarios/{IDS[2]}/preview").json()
+    assert preview["baseline_restoration"]
+    monkeypatch.setattr(adapter, "apply_changes", lambda *_args, **_kwargs: [])
+    response, _ = _run(c, IDS[2], preview)
+    assert response.status_code == 409 and response.json()["error"]["code"] == "baseline_restoration_failed"
+    assert c.get("/api/scenarios/active").json()["active"]["scenario_id"] == IDS[0]
 
 
 # ------------------------------------------------------------------------------------------ reset plan binding
@@ -189,6 +221,20 @@ def test_reset_without_live_probes_is_restored_unverified(aws, monkeypatch):
     assert "live verification unavailable" in (rep["sections"]["rollback_reset"]["archive_reason"] or "")
 
 
+def test_baseline_cannot_be_verified_with_unknown_organization_guardrails(fixture_env):
+    from app.services.lab_reset import verify_reset
+
+    env, lab = fixture_env
+    env.mode = "aws"
+    env.guardrail_visibility = "unavailable"
+    env.advisories = ["Organization policies are not visible"]
+    actual = {"service_status": "PASS", "session_status": "NOT_APPLICABLE", "method": "live test probes"}
+    result = verify_reset(env, lab, True, [], actual=actual, fixture=False)
+    assert result["configuration_restored"] == "PASS" and result["actual_service_availability"] == "PASS"
+    assert result["guardrail_status"] == "UNKNOWN" and result["baseline_verified"] is False
+    assert result["authorization_uncertainty"] and any("guardrails" in w for w in result["warnings"])
+
+
 def test_reset_live_service_failure_is_not_success(aws, monkeypatch):
     from app.adapters.fixture import ProbeResult
 
@@ -200,6 +246,21 @@ def test_reset_live_service_failure_is_not_success(aws, monkeypatch):
     r = c.post("/api/lab/reset", json={"operation_token": p["operation_token"], "approved_by": "t", "acknowledge": True}).json()
     assert r["status"] == "INCOMPLETE" and r["actual_service_availability"] == "FAIL" and r["baseline_verified"] is False
     assert c.get("/api/scenarios/active").json()["active"] is not None
+
+
+def test_reset_missing_results_does_not_claim_success_even_if_discovery_matches(aws, monkeypatch):
+    c, adapter = aws
+    _run(c, IDS[0])
+    preview = c.post("/api/lab/reset/preview", json={}).json()
+    original = adapter.apply_changes
+    def apply_but_omit_results(ops, dry_run=False):
+        original(ops, dry_run=dry_run)
+        return []
+    monkeypatch.setattr(adapter, "apply_changes", apply_but_omit_results)
+    result = c.post("/api/lab/reset", json={"operation_token": preview["operation_token"], "approved_by": "t", "acknowledge": True}).json()
+    assert result["configuration_restored"] == "PASS"
+    assert result["status"] == "INCOMPLETE" and result["baseline_verified"] is False
+    assert result["active_scenario_cleared"] is False
 
 
 # ------------------------------------------------------------------------------------------ recovery during operations

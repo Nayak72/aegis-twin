@@ -4,10 +4,11 @@ from __future__ import annotations
 import json
 import sys
 import uuid
+from collections import Counter
 from datetime import datetime, timedelta
 
 from ..config import DATA_DIR, REPO_ROOT
-from ..core.changes import describe_op, environment_revision
+from ..core.changes import describe_op, environment_revision, results_match_operations
 from ..core.lab_model import utcnow
 from ..core.safety import SafetyError, approval_expiry, validate_account, validate_ops
 from ..core.threat_intelligence import credential_ref
@@ -63,20 +64,70 @@ def live_preconditions(rt: Runtime, sc: dict) -> list[dict]:
     return checks
 
 
-def classify_activity(results: list[dict]) -> tuple[str, list[dict]]:
+def expected_activity_specs(sc: dict) -> list[dict]:
+    """Expand predefined activity into result labels and expected live event metadata."""
+    activity = sc.get("aws_activity")
+    if not isinstance(activity, list) or not activity:
+        raise ValueError("scenario must specify controlled activity")
+    expected = []
+    for step in activity:
+        if not isinstance(step, dict) or step.get("identity") not in ACTIVITY_IDENTITIES:
+            raise ValueError("controlled activity has an unknown identity")
+        call = step.get("call")
+        actor = ACTIVITY_IDENTITIES[step["identity"]]
+        if call == "s3_get_object":
+            values, label = step.get("keys"), "GetObject {}"
+            source, event_name, event_actor = "s3.amazonaws.com", "GetObject", actor
+        elif call == "invoke_lambda":
+            values, label = step.get("customer_ids"), "Invoke {}"
+            source, event_name, event_actor = "lambda.amazonaws.com", "Invoke", actor
+        elif call == "assume_role_then_get_item":
+            if step.get("role") != "lab-analytics-role":
+                raise ValueError("controlled role is not the designated analytics role")
+            values, label = step.get("customer_ids"), "GetItem {} (role session)"
+            expected.append({"step": "AssumeRole", "event_source": "sts.amazonaws.com", "event_name": "AssumeRole",
+                             "actor_identity": actor})
+            source, event_name, event_actor = "dynamodb.amazonaws.com", "GetItem", step["role"]
+        else:
+            raise ValueError("scenario contains an unsupported controlled activity")
+        if not isinstance(values, list) or not values or any(not isinstance(x, str) or not x for x in values):
+            raise ValueError("controlled activity has no valid targets")
+        expected.extend({"step": label.format(value), "event_source": source, "event_name": event_name,
+                         "actor_identity": event_actor} for value in values)
+    by_label = {}
+    for item in expected:
+        prior = by_label.setdefault(item["step"], item)
+        if prior != item:
+            raise ValueError("controlled activity contains ambiguous duplicate result labels")
+    return expected
+
+
+def expected_activity_steps(sc: dict) -> list[str]:
+    return [item["step"] for item in expected_activity_specs(sc)]
+
+
+def classify_activity(results: list[dict], expected_steps: list[str] | None = None) -> tuple[str, list[dict]]:
     """EXECUTED only when every activity step was ALLOWED (the scenario setup grants it). Otherwise ACTIVITY_PARTIAL /
     ACTIVITY_FAILED with one actionable recovery step per failure class (never reported as a successful execution)."""
     if not results:
         return "ACTIVITY_FAILED", [{"outcome": "NO_ACTIVITY", "steps": [], "recovery": "No activity step ran; check the scenario definition."}]
     failed = [r for r in results if r.get("outcome") != "ALLOWED"]
-    if not failed:
+    actual = Counter(r.get("step") for r in results)
+    expected = Counter(expected_steps) if expected_steps is not None else actual
+    missing, unexpected = list((expected - actual).elements()), list((actual - expected).elements())
+    if not failed and not missing and not unexpected:
         return "EXECUTED", []
     by: dict[str, list[str]] = {}
     for r in failed:
         by.setdefault(r.get("outcome") or "UNEXPECTED_ERROR", []).append(r.get("step"))
     problems = [{"outcome": o, "steps": steps, "recovery": ACTIVITY_RECOVERY.get(o, "Inspect the step detail, reset the lab and re-run.")}
                 for o, steps in sorted(by.items())]
-    return ("ACTIVITY_PARTIAL" if len(failed) < len(results) else "ACTIVITY_FAILED"), problems
+    if missing or unexpected:
+        problems.append({"outcome": "ACTIVITY_INCOMPLETE", "steps": missing,
+                         "unexpected_steps": unexpected,
+                         "recovery": "Inspect the controlled activity results, reset the lab and re-run."})
+    successful = any(r.get("outcome") == "ALLOWED" and r.get("step") in expected for r in results)
+    return ("ACTIVITY_PARTIAL" if successful else "ACTIVITY_FAILED"), problems
 
 
 def _scenario_files(rt: Runtime) -> dict[str, dict]:
@@ -191,6 +242,9 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest, run_id: str | No
 
         if rt.settings.is_fixture:
             results = rt.adapter.apply_changes(ops)
+            if not results_match_operations(ops, results):
+                return {"scenario_id": scenario_id, "mode": "fixture", "status": "SETUP_FAILED", "setup_results": results,
+                        "partially_applied": "unknown", "recovery_steps": ["Inspect the fixture state and reset the lab."]}
             rt.environment(fresh=True)
             ingest = inc.ingest_records(rt, records, "fixture")
             return {"scenario_id": scenario_id, "mode": "fixture", "setup_results": results, "events": meta, **ingest,
@@ -202,17 +256,27 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest, run_id: str | No
                     "note": "AEGIS_DRY_RUN=true: no AWS configuration was changed and no activity was executed."}
 
         try:
+            expected_specs = expected_activity_specs(sc)
+            expected_steps = [item["step"] for item in expected_specs]
+        except ValueError as exc:
+            return {"scenario_id": scenario_id, "mode": "aws", "status": "SETUP_FAILED", "setup_results": [],
+                    "error": f"invalid controlled activity: {exc}", "partially_applied": False,
+                    "recovery_steps": ["Correct the scenario definition before re-running."]}
+        try:
             results = rt.adapter.apply_changes(ops, dry_run=False)
         except Exception as exc:  # noqa: BLE001 - changes may have started: never reported as success
             return {"scenario_id": scenario_id, "mode": "aws", "status": "SETUP_FAILED", "setup_results": [],
                     "error": f"{type(exc).__name__}: {exc}"[:300], "partially_applied": "unknown",
                     "recovery_steps": ["Refresh discovery to see which setup changes exist, then run Lab Reset."]}
-        if any(r["status"] != "applied" for r in results):
-            applied = [r for r in results if r["status"] == "applied"]
+        if not results_match_operations(ops, results):
+            applied = [r for r in results if isinstance(r, dict) and r.get("status") == "applied"] if isinstance(results, list) else []
             return {"scenario_id": scenario_id, "mode": "aws", "status": "SETUP_FAILED", "setup_results": results,
-                    "partially_applied": bool(applied),
-                    "recovery_steps": ["Run Lab Reset to remove the partially applied scenario configuration."] if applied else
-                    ["No setup change was applied; fix the reported error and re-run."]}
+                    "partially_applied": True if applied else "unknown",
+                    "recovery_steps": ["Refresh discovery and run Lab Reset; the setup outcome may be incomplete or unknown."]}
+        if run_id and preconsumed:
+            # Capture actual configuration before controlled activity can spend minutes waiting for IAM propagation.
+            from .scenario_workspace import capture_configured_attack
+            capture_configured_attack(rt, scenario_id, run_id)
         if str(REPO_ROOT / "lab") not in sys.path:
             sys.path.insert(0, str(REPO_ROOT / "lab"))
         import scenarios as lab_scenarios  # lab/scenarios.py
@@ -225,7 +289,11 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest, run_id: str | No
             activity = {"results": [{"step": "activity", "outcome": "UNEXPECTED_ERROR", "detail": f"{type(exc).__name__}: {exc}"[:300]}]}
         for issued in activity.pop("issued_sessions", []):
             rt.adapter.role_sessions[credential_ref(issued["access_key_id"])] = issued["session"]  # memory only
-        status, problems = classify_activity(activity["results"])
+        status, problems = classify_activity(activity["results"], expected_steps)
+        if status == "EXECUTED":
+            metadata = {item["step"]: item for item in expected_specs}
+            for result in activity["results"]:
+                result.update({k: v for k, v in metadata[result["step"]].items() if k != "step"})
         try:
             rt.environment(fresh=True)
         except ServiceError:

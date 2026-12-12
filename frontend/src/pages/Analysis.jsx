@@ -5,7 +5,7 @@ import { api } from '../api/client'
 import CloudGraph from '../components/graph/CloudGraph'
 import { TYPE_LABEL, displayName } from '../components/graph/graphStyles'
 import { scenarioNumber, shortTitle } from '../components/scenarios/meta'
-import { WorkspaceGate, useScenario, useScopedAction } from '../components/scenarios/workspace'
+import { isAutomatedWorkspace, WorkspaceGate, useScenario, useScopedAction } from '../components/scenarios/workspace'
 import { Button, EmptyState, ErrorState, Mono, MetricStrip, SectionTitle, Skeleton, StatusDot, Tag, cx, fmtTime } from '../components/ui'
 import { useScenarioGraph } from '../hooks/useScenarioGraph'
 import { pathElementIds } from './CloudTwin'
@@ -32,7 +32,8 @@ function Reasoning({ path, graph }) {
 }
 
 export default function Analysis() {
-  const { scenario, scenarioId, workspace, runId, mutationsAllowed } = useScenario()
+  const { scenario, scenarioId, workspace, runId, mutationsAllowed, status, workflow } = useScenario()
+  const automated = isAutomatedWorkspace(status, workflow, scenarioId, runId)
   const action = useScopedAction()
   const nav = useNavigate()
   const [pathIdx, setPathIdx] = useState(0)
@@ -70,13 +71,13 @@ export default function Analysis() {
           <p className="text-fg2 mt-1">How the affected identity and its sessions can reach sensitive resources.</p>
         </div>
         <div className="flex gap-2">
-          <Button icon={Crosshair} loading={action.busy === 'analyze'} disabled={!canAnalyze} title={mutationsAllowed ? undefined : 'Historical run: read-only'} onClick={run} variant={workspace?.analysis ? 'secondary' : 'primary'}>{workspace?.analysis ? 'Re-analyze' : 'Run analysis'}</Button>
+          {!automated && <Button icon={Crosshair} loading={action.busy === 'analyze'} disabled={!canAnalyze} title={mutationsAllowed ? undefined : 'Historical run: read-only'} onClick={run} variant={workspace?.analysis ? 'secondary' : 'primary'}>{workspace?.analysis ? 'Re-analyze' : 'Run analysis'}</Button>}
           <Button variant={a ? 'primary' : 'secondary'} icon={ArrowRight} disabled={!a} onClick={() => nav('/simulator')}>Compare containment strategies</Button>
         </div>
       </div>
       <WorkspaceGate what="the analysis">
         {!a && g.loading ? <Skeleton className="h-40" /> : !a ? (
-          <EmptyState title="Analysis has not been run">{workspace?.incident ? 'Compute attack paths from the affected identity and any known role sessions.' : 'Waiting for detection evidence for this run.'}</EmptyState>
+          <EmptyState title="Analysis has not been run">{automated ? 'Analysis will appear as the workflow progresses.' : workspace?.incident ? 'Compute attack paths from the affected identity and any known role sessions.' : 'Waiting for detection evidence for this run.'}</EmptyState>
         ) : (
           <>
             {legacyAnalysis && <p className="t-meta mb-2">This snapshot predates stored snapshot analysis; figures come from the run's recorded analysis.</p>}

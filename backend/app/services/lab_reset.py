@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import select
 
 from ..core.attack_analysis import analyze
-from ..core.changes import deny_policy, describe_op, environment_revision, restore_policy_ops, restore_resource_policy_ops, \
+from ..core.changes import deny_policy, describe_op, environment_revision, results_match_operations, restore_policy_ops, restore_resource_policy_ops, \
     revoke_sessions_statement
 from ..core.dependencies import evaluate_services
 from ..core.lab_model import REMEDIABLE_IDENTITIES, REMEDIABLE_RESOURCES, containment_prefix, utcnow
@@ -262,17 +262,22 @@ def verify_reset(env, lab, reactivate_keys: bool, sessions, now=None, actual: di
         actual_status = actual["session_status"]
         level = actual["method"]
     actual_ok = actual is not None and actual_avail == "PASS" and actual_status in ("PASS", "NOT_APPLICABLE")
+    uncertainty = env.authorization_uncertainty()
+    guardrails_known = env.guardrail_visibility in ("complete", "not_in_organization") and not uncertainty
     if actual is not None and actual_avail == "FAIL":
         warnings.append("Live check: a legitimate service is not working through its designated identity.")
     if actual is not None and actual_status == "FAIL":
         warnings.append("Live check: a known controlled session can still perform its previously dangerous access.")
     if actual is None or "UNKNOWN" in (actual_avail, actual_status):
         warnings.append("Actual verification is unavailable or inconclusive; only the model verifies this baseline.")
+    if not guardrails_known:
+        warnings.append("Authorization guardrails are not fully known; the baseline cannot be reported as verified.")
     return {"configuration_restored": config, "known_sessions_contained": contained,
             "modelled_containment": contained, "legitimate_services_verified": svc if actual is None else actual_avail,
             "modelled_services": svc, "actual_service_availability": actual_avail, "actual_session_containment": actual_status,
             "actual_verification": actual, "verification_level": level,
-            "model_verified": model_ok, "baseline_verified": model_ok and actual_ok,
+            "model_verified": model_ok, "baseline_verified": model_ok and actual_ok and guardrails_known,
+            "guardrail_status": "PASS" if guardrails_known else "UNKNOWN", "authorization_uncertainty": uncertainty,
             "residual_differences": [describe_op(o, env) for o in remaining], "known_sessions": exposure, "warnings": warnings,
             "session_check_method": "model (permission engine) — AWS-issued credentials are not revoked by deleting local references"}
 
@@ -363,11 +368,12 @@ def execute(rt: Runtime, req: ResetRequest) -> dict:
                     "remaining_differences": [], "warnings": [f"Restoration ran but the result could not be checked: {exc}"],
                     "archived_run": None, "active_scenario_cleared": False, "op_digest": frozen["op_digest"]}
         check = verify_reset(after, rt.lab, reactivate, sessions, actual=actual, fixture=rt.settings.is_fixture)
-        failed_ops = [r for r in results if r.get("status") not in ("applied",)]
-        if failed_ops:
-            check["warnings"].insert(0, f"{len(failed_ops)} restoration operation(s) did not apply")
-        ok = check["baseline_verified"] and not failed_ops
-        restored_unverified = (not ok and not failed_ops and check["model_verified"]
+        results_complete = results_match_operations(ops, results)
+        if not results_complete:
+            check["warnings"].insert(0, "Restoration results are incomplete, failed, or do not match the approved operations.")
+            check["baseline_verified"] = False
+        ok = check["baseline_verified"] and results_complete
+        restored_unverified = (not ok and results_complete and check["model_verified"]
                                and "FAIL" not in (check["actual_service_availability"], check["actual_session_containment"]))
         status = "SUCCEEDED" if ok else ("RESTORED_UNVERIFIED" if restored_unverified else "INCOMPLETE")
         archived = None

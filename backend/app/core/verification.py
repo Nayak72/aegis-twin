@@ -80,9 +80,10 @@ def run_probe(adapter, spec: dict, retries: int, backoff: float, settle_on: str 
         if backoff:
             time.sleep(min(backoff * (2 ** (attempts - 1)), MAX_BACKOFF_SECONDS))
     if spec["expect"] == "contained":
-        status = "PASS" if res.outcome in CONTAINED else ("FAIL" if res.outcome in ("ALLOWED", "FUNCTION_ERROR") else "UNKNOWN")
-        if res.outcome == "FUNCTION_ERROR":
-            status = "PASS"  # invocation reached Lambda but data retrieval failed -> no data returned
+        # A Lambda function error means the invocation reached the function: it is not evidence that invocation
+        # permission was blocked. For any other unexpected function error, preserve uncertainty rather than pass.
+        status = "PASS" if res.outcome in CONTAINED else (
+            "FAIL" if res.outcome == "ALLOWED" or (res.outcome == "FUNCTION_ERROR" and spec["kind"] == "invoke") else "UNKNOWN")
     else:
         status = "PASS" if res.outcome == "ALLOWED" else ("UNKNOWN" if res.outcome in INCONCLUSIVE else "FAIL")
     return {"label": spec["label"], "kind": spec["kind"], "start": spec.get("start") or spec.get("principal"),
@@ -157,5 +158,6 @@ def verify(adapter, env_after: Environment, ctx: IncidentContext, before: dict, 
         "service_checks": svc,
         "graph_after": after,
         "mode": mode,
-        "note": "A predicted outage that occurs is consistent with the simulation but is still a real outage.",
+        "note": ("A predicted outage observed in the fixture is simulated." if mode == "fixture" else
+                 "A predicted outage that occurs is consistent with the simulation but is still a real outage."),
     }

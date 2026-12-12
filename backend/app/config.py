@@ -70,6 +70,8 @@ class Settings:
     correlation_window_seconds: int = 60
     abnormal_request_threshold: int = 10
     incident_merge_window_seconds: int = 900
+    live_evidence_timeout_seconds: int = 1800
+    live_evidence_poll_seconds: int = 5
     aws_names: dict[str, str] = field(default_factory=dict)
     operator_user_name: str = ""
     # Additional explicitly authorized operator principals (exact IAM user/role ARNs in the lab account), optional.
@@ -97,6 +99,8 @@ class Settings:
     def validate(self) -> None:
         if self.mode not in {"fixture", "aws"}:
             raise ConfigError(f"AEGIS_MODE must be 'fixture' or 'aws', got {self.mode!r}")
+        if self.live_evidence_timeout_seconds <= 0 or self.live_evidence_poll_seconds <= 0:
+            raise ConfigError("LIVE_EVIDENCE_TIMEOUT_SECONDS and LIVE_EVIDENCE_POLL_SECONDS must be positive")
         if self.mode == "aws":
             missing = []
             if not self.allowed_account_id or not self.allowed_account_id.isdigit() or len(self.allowed_account_id) != 12:
@@ -160,6 +164,8 @@ def load_settings(env_file: Path | None = None) -> Settings:
         correlation_window_seconds=int(e("THREAT_CORRELATION_WINDOW_SECONDS", "60")),
         abnormal_request_threshold=int(e("ABNORMAL_REQUEST_THRESHOLD", "10")),
         incident_merge_window_seconds=int(e("INCIDENT_MERGE_WINDOW_SECONDS", "900")),
+        live_evidence_timeout_seconds=int(e("LIVE_EVIDENCE_TIMEOUT_SECONDS", "1800")),
+        live_evidence_poll_seconds=int(e("LIVE_EVIDENCE_POLL_SECONDS", "5")),
         aws_names={k: e(v, "") for k, v in AWS_NAME_VARS.items() if e(v, "")},
         operator_user_name=e("OPERATOR_USER_NAME", ""),
         authorized_operator_arns=[x.strip() for x in (e("AEGIS_AUTHORIZED_OPERATOR_ARNS", "") or "").split(",") if x.strip()],

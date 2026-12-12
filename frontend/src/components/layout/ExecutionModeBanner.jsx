@@ -13,7 +13,7 @@ export default function ExecutionModeBanner() {
     <div role="status" aria-live="polite" data-testid="execution-mode-banner"
       className={`shrink-0 border-b px-3 md:px-5 py-1.5 text-xs ${dry ? 'border-warn/35 bg-warn-muted' : 'border-bad/35 bg-bad-muted'}`}>
       <span className={`font-medium mr-1 ${dry ? 'text-warn' : 'text-bad'}`}>{mode.label}.</span>
-      <span className="text-fg2">{dry ? 'Scenario activation, remediation and lab reset are previewed only — no AWS configuration is changed and no run is activated.' : mode.detail}</span>
+      <span className="text-fg2">{dry ? 'Scenario activation, remediation and lab reset are previewed only. Rehearsals use a separate model and synthetic evidence; no AWS configuration is changed and no live run is activated.' : mode.detail}</span>
     </div>
   )
 }
