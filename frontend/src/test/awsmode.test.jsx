@@ -42,13 +42,13 @@ describe('dry-run and activity feedback', () => {
 vi.mock('../context/AppContext', () => ({ useApp: () => globalThis.__appState }))
 
 describe('execution mode banner', () => {
-  it('is shown persistently in AWS dry-run mode and hidden in live mode', async () => {
+  it('flags a disconnected AWS lab; the dry-run guard is shown by the lab control bar instead', async () => {
     const { default: Banner } = await import('../components/layout/ExecutionModeBanner')
-    globalThis.__appState = { status: { mode: 'aws', dry_run: true, aws_connection: 'connected' } }
+    globalThis.__appState = { status: { mode: 'aws', dry_run: false, aws_connection: 'disconnected' } }
     const { unmount } = render(<Banner />)
-    expect(screen.getByTestId('execution-mode-banner').textContent).toMatch(/previewed only/)
+    expect(screen.getByTestId('execution-mode-banner')).toBeInTheDocument()
     unmount()
-    globalThis.__appState = { status: { mode: 'aws', dry_run: false, aws_connection: 'connected' } }
+    globalThis.__appState = { status: { mode: 'aws', dry_run: true, aws_connection: 'connected' } }
     render(<Banner />)
     expect(screen.queryByTestId('execution-mode-banner')).toBeNull()
   })

@@ -48,10 +48,23 @@ def make_session(profile: str | None, region: str, **kwargs):
 class AwsLab:
     mode = "aws"
 
-    def __init__(self, settings: Settings, session=None, test_sessions: dict | None = None):
+    def __init__(self, settings: Settings, session=None, test_sessions: dict | None = None, org_session=None):
         self.settings = settings
         self.lab: LabMap = aws_lab_map(settings)
         self.session = session or make_session(settings.aws_profile, settings.aws_region)
+        self._org_profile_error: str | None = None
+        if org_session is not None:
+            self.org_session = org_session
+        elif settings.org_read_profile and session is None:
+            try:
+                self.org_session = make_session(settings.org_read_profile, settings.aws_region)
+            except Exception as exc:  # noqa: BLE001
+                self.org_session = None
+                self._org_profile_error = (
+                    f"AEGIS_ORG_READ_PROFILE '{settings.org_read_profile}' could not be loaded ({type(exc).__name__})."
+                )
+        else:
+            self.org_session = None
         self._test_sessions = test_sessions  # injected in tests
         self.role_sessions: dict[str, object] = {}  # credential_ref -> boto3.Session (memory only, never persisted)
         self.designated_keys = dict(settings.designated_keys)
@@ -106,7 +119,12 @@ class AwsLab:
         return self.settings.allowed_account_id
 
     def discover(self) -> Environment:
-        return AwsDiscovery(self.session, self.lab, self.designated_keys).discover()
+        env = AwsDiscovery(self.session, self.lab, self.designated_keys, org_session=self.org_session,
+                           expected_org_id=self.settings.expected_org_id).discover()
+        if self._org_profile_error:
+            env.guardrail_visibility = "unavailable"
+            env.advisories = [*env.advisories, self._org_profile_error]
+        return env
 
     def baseline_environment(self) -> Environment:
         return build_baseline_environment(self.lab, self.designated_keys, "aws")
@@ -158,45 +176,139 @@ class AwsLab:
         return results
 
     # ---- monitoring health / independent oracle ---------------------------------------------
-    def monitoring_health(self) -> dict:
-        """Read-only checks that the event pipeline can deliver: trail logging, rules enabled, queue backlog."""
+    def monitoring_health(self, detailed: bool = False) -> dict:
+        """Read-only checks that the event pipeline can deliver: trail logging, rules enabled, queue backlog.
+
+        When ``detailed=True``, also audits CloudTrail trail multi-region/global delivery, event selectors,
+        EventBridge SQS targets, global IAM log region configuration, log bucket readability, and org profile health.
+        """
         checks = []
 
-        def run(name, fn):
+        def _append_run(target_list, name, fn):
             try:
                 ok, detail = fn()
-                checks.append({"check": name, "status": "PASS" if ok else "FAIL", "detail": detail})
+                target_list.append({"check": name, "status": "PASS" if ok else "FAIL", "detail": detail})
             except (ClientError, BotoCoreError) as exc:
                 code = exc.response["Error"]["Code"] if isinstance(exc, ClientError) else type(exc).__name__
-                checks.append({"check": name, "status": "UNKNOWN", "detail": code})
-
+                target_list.append({"check": name, "status": "UNKNOWN", "detail": code})
 
         if self.settings.cloudtrail_name:
             def trail():
                 st = self.client("cloudtrail").get_trail_status(Name=self.settings.cloudtrail_name)
                 err = st.get("LatestDeliveryError")
                 return bool(st.get("IsLogging")) and not err, f"IsLogging={st.get('IsLogging')}" + (f", delivery error {err}" if err else "")
-            run("CloudTrail logging", trail)
+            _append_run(checks, "CloudTrail logging", trail)
         for rule in self.settings.eventbridge_rules:
             def rule_state(rule=rule):
                 state = self.client("events").describe_rule(Name=rule)["State"]
                 return state.startswith("ENABLED"), f"{rule}: {state}"
-            run(f"EventBridge rule {rule}", rule_state)
+            _append_run(checks, f"EventBridge rule {rule}", rule_state)
         if self.settings.sqs_queue_url:
             def queue():
                 attrs = self.client("sqs").get_queue_attributes(
                     QueueUrl=self.settings.sqs_queue_url, AttributeNames=["ApproximateNumberOfMessages"])["Attributes"]
                 backlog = int(attrs.get("ApproximateNumberOfMessages", 0))
                 return backlog < 500, f"backlog {backlog} message(s)"
-            run("SQS queue backlog", queue)
+            _append_run(checks, "SQS queue backlog", queue)
+
+        extended_checks: list[dict] = []
+        if detailed:
+            if self.settings.cloudtrail_name:
+                def trail_topology():
+                    trails = self.client("cloudtrail").describe_trails(
+                        trailNameList=[self.settings.cloudtrail_name], includeShadowTrails=True
+                    ).get("trailList", [])
+                    if not trails:
+                        return False, f"Trail {self.settings.cloudtrail_name} not found"
+                    t = trails[0]
+                    multi = bool(t.get("IsMultiRegionTrail"))
+                    glob = bool(t.get("IncludeGlobalServiceEvents"))
+                    return multi and glob, f"IsMultiRegionTrail={multi}, IncludeGlobalServiceEvents={glob}"
+                _append_run(extended_checks, "CloudTrail topology", trail_topology)
+
+                def event_selectors():
+                    sel = self.client("cloudtrail").get_event_selectors(TrailName=self.settings.cloudtrail_name)
+                    classic = sel.get("EventSelectors") or []
+                    adv = sel.get("AdvancedEventSelectors") or []
+                    has_mgmt = any(s.get("IncludeManagementEvents") for s in classic) or any(
+                        any(fs.get("Field") == "eventCategory" and "Management" in (fs.get("Equals") or []) for fs in a.get("FieldSelectors", []))
+                        for a in adv
+                    )
+                    has_data = any(bool(s.get("DataResources")) for s in classic) or any(
+                        any(fs.get("Field") == "eventCategory" and "Data" in (fs.get("Equals") or []) for fs in a.get("FieldSelectors", []))
+                        for a in adv
+                    )
+                    return has_mgmt and has_data, f"management_events={has_mgmt}, data_events={has_data}"
+                _append_run(extended_checks, "CloudTrail event selectors", event_selectors)
+
+            for rule in self.settings.eventbridge_rules:
+                def rule_targets(rule=rule):
+                    targets = self.client("events").list_targets_by_rule(Rule=rule).get("Targets", [])
+                    q_name = self.settings.sqs_queue_url.rsplit("/", 1)[-1] if self.settings.sqs_queue_url else ""
+                    matched = [t.get("Arn", "") for t in targets if ":sqs:" in (t.get("Arn") or "") and (not q_name or t.get("Arn", "").endswith(f":{q_name}"))]
+                    return bool(matched), f"{rule}: {len(matched)} SQS target(s) matched (total {len(targets)})"
+                _append_run(extended_checks, f"EventBridge targets {rule}", rule_targets)
+
+            if self.settings.sqs_queue_url:
+                def queue_inflight():
+                    attrs = self.client("sqs").get_queue_attributes(
+                        QueueUrl=self.settings.sqs_queue_url,
+                        AttributeNames=["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"],
+                    )["Attributes"]
+                    vis = int(attrs.get("ApproximateNumberOfMessages", 0))
+                    inv = int(attrs.get("ApproximateNumberOfMessagesNotVisible", 0))
+                    return True, f"visible={vis}, in_flight={inv}"
+                _append_run(extended_checks, "SQS in-flight delivery", queue_inflight)
+
+            log_bucket = self.lab.names.get("aegis-cloudtrail-logs")
+            if log_bucket:
+                has_us_east_1 = "us-east-1" in (self.settings.cloudtrail_global_regions or [])
+                extended_checks.append({
+                    "check": "CloudTrail global IAM log regions",
+                    "status": "PASS" if has_us_east_1 else "FAIL",
+                    "detail": (
+                        f"regions={self.settings.cloudtrail_global_regions}"
+                        if has_us_east_1
+                        else f"CLOUDTRAIL_GLOBAL_REGIONS={self.settings.cloudtrail_global_regions} omits us-east-1 (global IAM events may be missed)"
+                    ),
+                })
+
+                def log_bucket_access():
+                    resp = self.client("s3").list_objects_v2(
+                        Bucket=log_bucket, Prefix=f"AWSLogs/{self.lab.account_id}/CloudTrail/", MaxKeys=1
+                    )
+                    return True, f"bucket {log_bucket} readable (KeyCount={resp.get('KeyCount', 0)})"
+                _append_run(extended_checks, "CloudTrail log S3 fallback", log_bucket_access)
+
+            if self._org_profile_error:
+                extended_checks.append({
+                    "check": "Organizations read profile",
+                    "status": "FAIL",
+                    "detail": self._org_profile_error,
+                })
+            elif self.org_session is not None:
+                def org_profile_ok():
+                    ident = self.client("sts", self.org_session).get_caller_identity()
+                    return True, f"profile {self.settings.org_read_profile} resolved to {ident.get('Arn')}"
+                _append_run(extended_checks, "Organizations read profile", org_profile_ok)
+
         # Operator re-checked every call (its own reads are skipped as operator activity); test-profile bindings use the
         # 5-minute cache: each check is a GetCallerIdentity BY the lab user, and polling would add CloudTrail noise that
         # counts toward that identity's R06 rate limit.
         identity_checks = self.identity_checks(refresh=False)
-        for c in checks + identity_checks:  # boolean mirror of the authoritative status (UNKNOWN is never ok)
+        for c in checks + extended_checks + identity_checks:  # boolean mirror of the authoritative status (UNKNOWN is never ok)
             c["ok"] = c["status"] == "PASS"
-        return {"mode": "aws", "status": _overall(checks), "checks": checks,
-                "identity_status": _overall(identity_checks), "identity_checks": identity_checks}
+        out = {
+            "mode": "aws",
+            "status": _overall(checks),
+            "checks": checks,
+            "identity_status": _overall(identity_checks),
+            "identity_checks": identity_checks,
+        }
+        if detailed:
+            out["extended_status"] = _overall(extended_checks) if extended_checks else "NOT_APPLICABLE"
+            out["extended_checks"] = extended_checks
+        return out
 
     def identity_checks(self, refresh: bool = False) -> list[dict]:
         """Operator identity + controlled test-profile bindings (ARNs and masked key ids only)."""

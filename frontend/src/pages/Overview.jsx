@@ -12,7 +12,7 @@ import { useApi } from '../hooks/usePolling'
 
 const SEV_TONE = { Critical: 'bad', High: 'bad', Medium: 'warn', Low: 'neutral' }
 
-function ScenarioRow({ s, environment, selected, onOpen, workflowMode, liveMode, startFixtureWorkflow, startRehearsal, workflowBusy, reviewLiveScope, reviewingScope }) {
+function ScenarioRow({ s, environment, selected, onOpen, liveMode, reviewLiveScope, reviewingScope }) {
   const sum = s.summary
   return (
     <li className={cx('group grid grid-cols-[32px_1fr_auto] md:grid-cols-[40px_minmax(0,2.2fr)_minmax(0,1.2fr)_minmax(0,1fr)_150px_auto] items-center gap-x-4 gap-y-1 px-4 py-3 border-b border-line-subtle last:border-0 hover:bg-hover/50 transition-colors transition-std',
@@ -36,9 +36,8 @@ function ScenarioRow({ s, environment, selected, onOpen, workflowMode, liveMode,
         <div className="t-meta">{s.workspace_state === 'active' ? 'active run' : s.workspace_state === 'historical' ? 'archived · read-only' : 'never executed'}</div>
       </div>
       <div className="flex items-center gap-1.5 justify-self-end">
-        {workflowMode ? <button type="button" disabled={workflowBusy} onClick={() => workflowMode === 'fixture' ? startFixtureWorkflow(s.id) : startRehearsal(s.id)}
-          className="text-xs text-accent hover:underline disabled:opacity-50 disabled:no-underline">{workflowMode === 'fixture' ? 'Run full fixture scenario' : 'Run AWS rehearsal'}</button>
-          : liveMode ? <><button type="button" disabled={reviewingScope} onClick={() => reviewLiveScope(s)} className="text-xs text-accent hover:underline disabled:opacity-50">Review activation scope</button><RunScenarioButton scenario={s} variant="ghost" /></> : null}
+        {liveMode && <button type="button" disabled={reviewingScope} onClick={() => reviewLiveScope(s)} className="text-xs text-accent hover:underline disabled:opacity-50">Review activation scope</button>}
+        <RunScenarioButton scenario={s} variant="ghost" />
         <button type="button" onClick={onOpen} aria-label={`Open ${shortTitle(s)} workspace`} className="w-7 h-7 inline-flex items-center justify-center rounded-md text-muted hover:text-fg hover:bg-hover"><ArrowRight size={15} /></button>
       </div>
       <div className="col-start-2 col-span-2 md:hidden flex items-center gap-2"><LifecycleStatus status={s.active ? s.status : s.last_completed_status || 'READY'} />
@@ -48,7 +47,7 @@ function ScenarioRow({ s, environment, selected, onOpen, workflowMode, liveMode,
 }
 
 export default function Overview() {
-  const { scenarios, registryError, selectScenario, scenarioId, environment, status, activeRun, workflow, workflowMode, workflowReady, startingWorkflow, startFixtureWorkflow, startRehearsal } = useApp()
+  const { scenarios, registryError, selectScenario, scenarioId, environment, status, activeRun, fixture, mode } = useApp()
   const nav = useNavigate()
   const [scopeReview, setScopeReview] = useState(null)
   const scopeRequest = useRef(0)
@@ -85,15 +84,16 @@ export default function Overview() {
       <ErrorState error={registryError} title="Scenario registry unavailable" />
       <section aria-labelledby="sc-title" className="mb-8">
         <SectionTitle meta={`${scenarios.length} workspaces`}><span id="sc-title">Security scenarios</span></SectionTitle>
-        {status?.mode === 'fixture' && <p className="text-xs text-muted mb-3">Fixture execution restores the simulated baseline, runs the selected scenario, applies the recommended eligible simulated containment and verifies the result. No AWS resources are changed.</p>}
-        {workflowMode === 'aws_rehearsal' && <p className="text-xs text-muted mb-3">AWS rehearsal copies discovered lab configuration, uses synthetic evidence and models containment and service effects. It makes no AWS configuration changes or scenario API calls. The selected rehearsal appears across the workspace; other scenarios show their live or historical runs.</p>}
+        <p className="text-xs text-muted mb-3">{fixture
+          ? 'One action runs the universal workflow: restore and verify the simulated baseline, activate the scenario, detect, analyze, simulate, apply the selected eligible containment and verify it. No AWS resources are changed.'
+          : 'One action runs the same universal workflow against the allowlisted Live AWS lab after you sign in and authorize it. It waits for real CloudTrail evidence and pauses for authorization only when a containment falls outside the envelope you approved.'}</p>
         <div className="rounded-lg border border-line bg-panel">
           <div className="hidden md:grid grid-cols-[40px_minmax(0,2.2fr)_minmax(0,1.2fr)_minmax(0,1fr)_150px_auto] gap-x-4 px-4 h-8 items-center t-label border-b border-line-subtle">
             <span>#</span><span>Scenario</span><span>Identity · severity</span><span>Critical exposure</span><span>Status</span><span className="w-7" />
           </div>
           {!scenarios.length ? <div className="p-4"><SkeletonRows rows={4} /></div> : (
             <ul>{scenarios.map((s) => <ScenarioRow key={s.id} s={s} environment={environment} selected={s.id === scenarioId} onOpen={() => open(s.id)}
-              workflowMode={workflowMode} liveMode={status?.mode === 'aws' && status?.dry_run === false} startFixtureWorkflow={startFixtureWorkflow} startRehearsal={startRehearsal} workflowBusy={!workflowReady || startingWorkflow || workflow?.status === 'RUNNING'} reviewLiveScope={reviewLiveScope} reviewingScope={scopeReview?.loading} />)}</ul>
+              liveMode={mode === 'aws' && status?.dry_run === false} reviewLiveScope={reviewLiveScope} reviewingScope={scopeReview?.loading} />)}</ul>
           )}
         </div>
         {status?.mode === 'aws' && status?.dry_run === false && scopeReview && <LiveScopeReview scenarioName={scopeReview.name} scope={scopeReview.scope} loading={scopeReview.loading} error={scopeReview.error} />}

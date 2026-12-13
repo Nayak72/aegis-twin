@@ -420,7 +420,7 @@ def test_live_setup_captures_configured_snapshot_before_activity(client, setting
     settings.mode, settings.dry_run = "aws", False
     monkeypatch.setattr(rt.adapter, "test_session", lambda *_: object(), raising=False)
     with session_scope() as db:
-        db.add(ScenarioRunRow(run_id="snapshot-before-activity", scenario_id=IDS[0], status="SETTING_UP", active=True,
+        db.add(ScenarioRunRow(environment_id=rt.settings.environment_id, run_id="snapshot-before-activity", scenario_id=IDS[0], status="SETTING_UP", active=True,
                               archived=False, mode="aws"))
     def activity(*_args):
         with session_scope() as db:
@@ -554,16 +554,20 @@ def test_reset_verification_records_a_window_for_its_probes(client):
 def test_dry_run_records_no_operation_match_window(aws):  # noqa: F811
     from app.database import session_scope
     from app.models import OperationRow
+    from app.services.lab_reset import apply_restoration
     from app.services.runtime import get_runtime
 
     c, _ = aws
-    get_runtime().settings.dry_run = True
+    rt = get_runtime()
+    rt.settings.dry_run = True
     p = c.post("/api/lab/reset/preview", json={}).json()
     r = c.post("/api/lab/reset", json={"operation_token": p["operation_token"], "approved_by": "t", "acknowledge": True})
-    assert r.json()["status"] == "DRY_RUN"
+    assert r.status_code == 409 and r.json()["error"]["code"] == "dry_run_blocked"
+    # Even direct dry restoration records no match window
+    apply_restoration(rt, rt.environment(), [], "t", dry=True)
     with session_scope() as db:
         row = db.query(OperationRow).filter(OperationRow.kind == "reset").order_by(OperationRow.id.desc()).first()
-        assert json.loads(row.details_json)["match"] == []
+        assert row is None or json.loads(row.details_json)["match"] == []
 
 
 # ------------------------------------------------------------------------------------------ CloudTrail S3 poller

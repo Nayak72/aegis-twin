@@ -53,7 +53,19 @@ Put only the **access key IDs** (not secrets) of the two lab users into `.env` a
 cd terraform && terraform output -json > ../data/runtime/tf_outputs.json && cd ..
 python scripts/configure_aws.py data/runtime/tf_outputs.json --verify
 ```
-Then in `.env`: `AEGIS_MODE=aws`, keep `AEGIS_DRY_RUN=true`, `AWS_PROFILE=aegistwin-operator`. The import also fills `EVENTBRIDGE_RULE_NAMES` (used by the monitoring-health check). The operator policy includes read-only `iam:SimulatePrincipalPolicy` (independent oracle), `cloudtrail:GetTrailStatus`, `events:DescribeRule` and `organizations:ListPoliciesForTarget/DescribePolicy` (SCPs; harmless if the account is not in an Organization).
+Then in `.env`: `AEGIS_MODE=aws`, `AWS_PROFILE=aegistwin-operator`, and `AEGIS_OPERATOR_SECRET=<a secret you choose>`
+(operator sign-in for every Live AWS mutation; without it mutations fail closed). `AEGIS_DRY_RUN=true` is a fail-closed
+guard: workflows, containment, rollback and Lab Reset are refused until you set it to `false`.
+
+**Organizations guardrails.** Live AWS execution is blocked unless the lab account's SCP/RCP ancestry (Root → OU(s) →
+Account) is readable. A member account normally cannot read it: set `AEGIS_ORG_READ_PROFILE` to a read-only profile in
+the management or a delegated-administrator account (`organizations:ListRoots`, `ListParents`, `ListPoliciesForTarget`,
+`DescribePolicy`, `DescribeOrganization`, `DescribeAccount`) and optionally `AEGIS_EXPECTED_ORG_ID`. The profile's own
+account need not be the lab account; it is accepted only if it can describe the lab account inside the expected
+organization. Policy types are read from `ListRoots` `PolicyTypes`; a confirmed-disabled type does not block.
+
+**Proposed operator read permissions** (`terraform/iam.tf`, not applied automatically): `cloudtrail:GetEventSelectors`,
+`events:ListTargetsByRule`, `lambda:GetFunctionConfiguration`. Review `terraform plan` and apply yourself. The import also fills `EVENTBRIDGE_RULE_NAMES` (used by the monitoring-health check). The operator policy includes read-only `iam:SimulatePrincipalPolicy` (independent oracle), `cloudtrail:GetTrailStatus`, `events:DescribeRule` and `organizations:ListPoliciesForTarget/DescribePolicy` (SCPs; harmless if the account is not in an Organization).
 
 ## 6. Bring-up checklist (in order)
 1. Start backend; `/api/status` shows `aws_connection: connected` and a discovery timestamp; `/api/monitoring/health` shows the trail logging and rules enabled.

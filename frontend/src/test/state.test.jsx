@@ -13,9 +13,11 @@ vi.mock('../api/client', () => {
     activeScenario: vi.fn(async () => ({ active: null })),
     environment: vi.fn(async () => ({ summary: { identities: 5, critical_assets: [] }, environment: { resources: [] } })),
     workspace: vi.fn(async (id) => ({ scenario: { id }, status: 'READY', run: null, simulation: null, available_stages: ['baseline', 'attack'] })),
-    previewScenario: vi.fn(), runScenario: vi.fn(),
+    labContext: vi.fn(async () => ({ context_revision: 3, environment_id: 'fixture:local', mode: 'fixture', lab_health: 'BASELINE_VERIFIED',
+      active_workflow: null, latest_workflow: null, mutation_eligibility: { can_start_workflow: true, can_reset: true, blockers: {} }, operator_session: { authenticated: false } })),
+    workflowStart: vi.fn(), workflowPreview: vi.fn(),
   }
-  return { api, ApiError: class extends Error {} }
+  return { api, ApiError: class extends Error {}, setCsrfToken: vi.fn() }
 })
 
 describe('useApi scoping', () => {
@@ -58,8 +60,8 @@ describe('AppContext + ScenarioSelector', () => {
     expect(options).toHaveLength(4)
     await act(async () => { options[3].click() })
     expect(localStorage.getItem('aegis.scenario')).toBe('abnormal_data_collection')
-    expect(api.runScenario).not.toHaveBeenCalled()
-    expect(api.previewScenario).not.toHaveBeenCalled()
+    expect(api.workflowStart).not.toHaveBeenCalled()
+    expect(api.workflowPreview).not.toHaveBeenCalled()
   })
 
   it('scopes strategy selection to (scenario, run, simulation)', async () => {

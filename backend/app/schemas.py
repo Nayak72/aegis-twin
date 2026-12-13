@@ -34,6 +34,7 @@ class Identity(BaseModel):
     last_used: datetime | None = None  # roles: RoleLastUsed from discovery (unobserved sessions are plausible if recent)
     access_keys: list[AccessKey] = Field(default_factory=list)
     protected: bool = False
+    service_linked_role: bool = False  # AWS service-linked roles are exempt from SCPs
     tags: dict[str, str] = Field(default_factory=dict)
 
     @property
@@ -59,6 +60,7 @@ class Resource(BaseModel):
     execution_role: str | None = None  # Lambda -> logical role id
     returns_data_from: list[dict[str, Any]] = Field(default_factory=list)  # Lambda data exposure
     resource_policy: dict[str, Any] | None = None
+    owner_account_id: str | None = None  # resource-owner account for RCP applicability
     tags: dict[str, str] = Field(default_factory=dict)
 
     def probe_arns(self, prefix: str | None = None) -> list[str]:
@@ -101,6 +103,19 @@ class RoleSession(BaseModel):
         return self.expires_at is None or now < self.expires_at
 
 
+class OrganizationalLevel(BaseModel):
+    """Policies attached directly at one level of an AWS Organizations hierarchy (root, OU, or account)."""
+
+    level_type: Literal["root", "ou", "account"]
+    target_id: str
+    name: str | None = None
+    policies: list[Policy] = Field(default_factory=list)  # SCPs at this exact attachment level
+    rcp_policies: list[Policy] = Field(default_factory=list)  # RCPs at this exact attachment level
+    scp_readable: bool = True
+    rcp_readable: bool = True
+    ancestry_complete: bool = True
+
+
 class Environment(BaseModel):
     mode: Literal["fixture", "aws"] = "fixture"
     account_id: str
@@ -110,15 +125,22 @@ class Environment(BaseModel):
     resources: list[Resource]
     services: list[Service] = Field(default_factory=list)
     services_running: bool = True
-    scps: list[Policy] = Field(default_factory=list)  # service control policies that apply to the lab account
+    scps: list[Policy] = Field(default_factory=list)  # service control policies (compat + summary)
+    rcps: list[Policy] = Field(default_factory=list)  # resource control policies summary
+    org_levels: list[OrganizationalLevel] = Field(default_factory=list)  # principal account Root->OU->Account hierarchy
+    resource_org_levels: list[OrganizationalLevel] = Field(default_factory=list)  # resource-owner hierarchy for RCPs
+    org_id: str | None = None
+    management_account_id: str | None = None
+    is_management_account: bool | None = None
+    scp_enabled: bool | None = None
+    rcp_enabled: bool | None = None
     # Authorization-modelling warnings (policy elements the engine cannot evaluate: those edges are UNKNOWN).
     warnings: list[str] = Field(default_factory=list)
     # Core resource discovery (IAM, S3, DynamoDB, Lambda) completed. Discovery raises on any core failure, so a
     # returned environment is topologically complete; this is never cleared by advisories.
     discovery_complete: bool = True
-    # Organizational guardrail (SCP) visibility: complete | not_in_organization | observed_only | unavailable.
-    # "unavailable" never means "no SCPs": reachability claims may be over-approximations (an unreadable SCP can only
-    # deny MORE), so exposure conclusions stay marked as guardrail-uncertain.
+    # Organizational guardrail (SCP/RCP) visibility: complete | not_in_organization | observed_only | unavailable.
+    # "unavailable" never means "no SCPs/RCPs": reachability stays guardrail-uncertain.
     guardrail_visibility: str = "complete"
     advisories: list[str] = Field(default_factory=list)  # expected access limits (e.g. member account cannot read SCPs)
 
@@ -217,10 +239,12 @@ class ScenarioRollbackRequest(BaseModel):
 
 
 class ResetRequest(BaseModel):
-    operation_token: str
-    approved_by: str = Field(min_length=1, max_length=80)
+    operation_token: str | None = None
+    approved_by: str = Field(default="operator", min_length=1, max_length=80)
     acknowledge: bool = False
     reactivate_keys: bool = True
+    idempotency_key: str | None = Field(default=None, min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+    coordinate_active_workflow: bool = False
 
 
 class ResetPreviewRequest(BaseModel):
@@ -235,3 +259,54 @@ class FeedbackRequest(BaseModel):
 
 class ReplayRequest(BaseModel):
     dataset: str
+
+
+class WorkflowPreviewRequest(BaseModel):
+    reactivate_keys: bool = True
+
+
+class WorkflowStartRequest(BaseModel):
+    idempotency_key: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+    preview_id: str | None = Field(default=None, max_length=64)
+    approved_by: str | None = Field(default=None, max_length=80)
+    acknowledge: bool = False
+    scope_mode: Literal["activation_only", "activation_and_containment"] = "activation_and_containment"
+    allowed_targets: list[str] = Field(default_factory=list)
+    allowed_operation_types: list[str] = Field(default_factory=list)
+    max_disruption: float | None = Field(default=None, ge=0.0, le=1.0)
+    reactivate_keys: bool = True
+
+
+class WorkflowAuthorizeRequest(BaseModel):
+    idempotency_key: str | None = Field(default=None, min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+    purpose: Literal["scenario_activation", "containment", "rollback", "reset"] = "containment"
+    approved_by: str = Field(min_length=1, max_length=80)
+    acknowledge: bool = False
+    simulation_id: str | None = Field(default=None, max_length=48)
+    strategy_id: str | None = Field(default=None, max_length=80)
+    max_disruption: float | None = Field(default=None, ge=0.0, le=1.0)
+    allowed_targets: list[str] = Field(default_factory=list)
+    allowed_operation_types: list[str] = Field(default_factory=list)
+    reactivate_keys: bool | None = None
+
+
+class WorkflowCancelRequest(BaseModel):
+    reason: str = Field(default="operator_cancelled", max_length=200)
+
+
+class OperatorLoginRequest(BaseModel):
+    operator_name: str = Field(min_length=1, max_length=80)
+    secret: str = Field(min_length=1, max_length=256)
+
+
+class BaselineReverifyRequest(BaseModel):
+    reason: str = Field(default="operator_requested", max_length=200)
+
+
+class ResetV2ExecuteRequest(BaseModel):
+    idempotency_key: str | None = Field(default=None, min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+    operation_token: str | None = None
+    approved_by: str = Field(default="", max_length=80)
+    acknowledge: bool = False
+    reactivate_keys: bool = True
+    coordinate_active_workflow: bool = False

@@ -37,8 +37,27 @@ def test_review_scope_freezes_plan_without_authorization_or_mutation(aws):
     for identity in adapter.discover().identities:
         for key in identity.access_keys:
             assert key.access_key_id not in response.text
+    # Under the universal workflow a start is accepted, but a review scope is not an authorization: the workflow
+    # pauses at WAITING_FOR_ACTIVATION_AUTHORIZATION with zero AWS mutations until an operator authorizes it.
     run = client.post(f"/api/scenarios/{SID}/execute-async", json={"idempotency_key": "review-is-not-approval"})
-    assert run.status_code == 409 and not adapter.mutations
+    assert run.status_code == 202, run.text
+    import time
+    wf_id = run.json()["workflow_id"]
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        wf = client.get(f"/api/workflows/{wf_id}").json()
+        if wf["status"] == "WAITING_FOR_AUTHORIZATION" or wf["stage"] == "REPORT_READY":
+            break
+        time.sleep(0.05)
+    assert wf["stage"] == "WAITING_FOR_ACTIVATION_AUTHORIZATION", wf
+    assert wf["pending_authorization"]["purpose"] == "scenario_activation"
+    assert not adapter.mutations
+    assert client.post(f"/api/workflows/{wf_id}/cancel", json={"reason": "test"}).status_code == 200
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and client.get(f"/api/workflows/{wf_id}").json()["stage"] != "REPORT_READY":
+        time.sleep(0.05)
+    assert client.get(f"/api/workflows/{wf_id}").json()["status"] == "CANCELLED"
+    assert not adapter.mutations
     direct = client.post(f"/api/scenarios/{SID}/run", json={"operation_token": frozen["token"],
                                                              "approved_by": "test", "acknowledge": True})
     assert direct.status_code == 403 and direct.json()["error"]["code"] == "invalid_approval"

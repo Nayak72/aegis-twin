@@ -1,44 +1,109 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, renderHook, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import Overview from '../pages/Overview'
 import { isAutomatedWorkspace } from '../components/scenarios/workspace'
+import { acceptContext, clearIntent, intentKey } from '../context/AppContext'
+import { useApi } from '../hooks/usePolling'
+import { isTerminal, outcomeLabel, timelineSteps, workflowTone } from '../lib/workflow'
 
-const state = vi.hoisted(() => ({ start: vi.fn(), rehearsal: vi.fn(), busy: false, mode: 'fixture' }))
-vi.mock('../hooks/usePolling', () => ({ useApi: () => ({ data: { checks: [] } }) }))
-vi.mock('../context/AppContext', () => ({
-  useApp: () => ({
-    scenarios: [{ id: 'excessive_s3_access', number: 1, title: 'Example', affected_identity: 'reports', critical_targets: [] }],
-    scenarioId: 'excessive_s3_access', selectScenario: vi.fn(), status: state.mode === 'fixture' ? { mode: 'fixture' } : { mode: 'aws', dry_run: true },
-    startFixtureWorkflow: state.start, startRehearsal: state.rehearsal, workflowMode: state.mode, workflowReady: true, startingWorkflow: state.busy,
-  }),
-}))
+const state = vi.hoisted(() => ({ start: vi.fn(), fixture: true, eligibility: { can_start_workflow: true, blockers: {} } }))
+vi.mock('../context/AppContext', async (importOriginal) => {
+  const actual = await importOriginal()
+  return {
+    ...actual,
+    useApp: () => ({
+      scenarios: [{ id: 'excessive_s3_access', number: 1, title: 'Example', affected_identity: 'reports', critical_targets: [] }],
+      scenarioId: 'excessive_s3_access', selectScenario: vi.fn(), status: { mode: state.fixture ? 'fixture' : 'aws', dry_run: false },
+      mode: state.fixture ? 'fixture' : 'aws', fixture: state.fixture, lab: { context_revision: 1 }, workflow: null,
+      startScenario: state.start, busyAction: null, eligibility: state.eligibility, setSignInOpen: vi.fn(),
+    }),
+  }
+})
 
-describe('fixture execution on Overview', () => {
-  it('starts the selected full workflow directly and explains the fixture scope', () => {
+describe('universal workflow on Overview', () => {
+  afterEach(() => { state.start.mockClear(); state.eligibility = { can_start_workflow: true, blockers: {} } })
+
+  it('one action starts the whole workflow and explains the fixture scope', () => {
     render(<MemoryRouter><Overview /></MemoryRouter>)
     expect(screen.getByText(/No AWS resources are changed/)).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Run full fixture scenario' }))
+    fireEvent.click(screen.getByTestId('run-excessive_s3_access'))
     expect(state.start).toHaveBeenCalledWith('excessive_s3_access')
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /rehearsal/i })).toBeNull()
   })
-  it('uses automatic controls only for the matching active fixture workflow', () => {
+
+  it('is disabled when the server-side eligibility matrix refuses a start', () => {
+    state.eligibility = { can_start_workflow: false, blockers: { workflow_start: 'recovery_required' } }
+    render(<MemoryRouter><Overview /></MemoryRouter>)
+    expect(screen.getByTestId('run-excessive_s3_access')).toBeDisabled()
+  })
+
+  it('associates a run with its workflow by scenario and run id', () => {
     const workflow = { scenario_id: 's1', run_id: 'r1', status: 'RUNNING' }
     expect(isAutomatedWorkspace({ mode: 'fixture' }, workflow, 's1', 'r1')).toBe(true)
+    expect(isAutomatedWorkspace({ mode: 'aws' }, workflow, 's1', 'r1')).toBe(true)
     expect(isAutomatedWorkspace({ mode: 'fixture' }, workflow, 's1', 'r2')).toBe(false)
-    expect(isAutomatedWorkspace({ mode: 'aws' }, workflow, 's1', 'r1')).toBe(false)
-    expect(isAutomatedWorkspace({ mode: 'fixture' }, { ...workflow, status: 'FAILED' }, 's1', 'r1')).toBe(false)
+    expect(isAutomatedWorkspace({ mode: 'fixture' }, { ...workflow, run_id: null }, 's1', 'r2')).toBe(true) // pending run
   })
-  it('launches the labelled AWS rehearsal without opening a live approval dialog', () => {
-    state.mode = 'aws_rehearsal'
-    try {
-      render(<MemoryRouter><Overview /></MemoryRouter>)
-      expect(screen.getByText(/uses synthetic evidence/)).toBeInTheDocument()
-      fireEvent.click(screen.getByRole('button', { name: 'Run AWS rehearsal' }))
-      expect(state.rehearsal).toHaveBeenCalledWith('excessive_s3_access')
-      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
-    } finally {
-      state.mode = 'fixture'
+})
+
+describe('workflow state helpers', () => {
+  it('never reports a failed/blocked/cancelled workflow as successful after its report is generated', () => {
+    for (const status of ['FAILED', 'BLOCKED', 'CANCELLED', 'TIMED_OUT', 'INTERRUPTED']) {
+      const wf = { status, outcome: status, stage: 'REPORT_READY' }
+      expect(isTerminal(wf)).toBe(true)
+      expect(outcomeLabel(wf).toLowerCase()).not.toMatch(/contained|success/)
+      expect(workflowTone(wf)).not.toBe('ok')
     }
+    expect(workflowTone({ status: 'COMPLETED', outcome: 'CONTAINMENT_FAILED', stage: 'REPORT_READY' })).toBe('bad')
+    expect(workflowTone({ status: 'COMPLETED', outcome: 'CONTAINED_WITH_DISRUPTION', stage: 'REPORT_READY' })).toBe('warn')
+    expect(isTerminal({ status: 'RUNNING', stage: 'GENERATING_REPORT' })).toBe(false)
+  })
+
+  it('hides skipped authorization waits but keeps every real stage', () => {
+    const steps = timelineSteps({ stage_states: { WAITING_FOR_ACTIVATION_AUTHORIZATION: { status: 'SKIPPED' }, VALIDATING_ACTIVATION_AUTHORIZATION: { status: 'COMPLETED' } } })
+    expect(steps.find((s) => s.id === 'WAITING_FOR_ACTIVATION_AUTHORIZATION')).toBeUndefined()
+    expect(steps.find((s) => s.id === 'VALIDATING_ACTIVATION_AUTHORIZATION').status).toBe('COMPLETED')
+    expect(steps.find((s) => s.id === 'WAITING_FOR_EVIDENCE')).toBeDefined()
+  })
+})
+
+describe('authoritative lab context', () => {
+  it('ignores a late response with an older context revision', () => {
+    const a = { environment_id: 'fixture:local', context_revision: 10, active_workflow_id: 'wf-new' }
+    const old = { environment_id: 'fixture:local', context_revision: 7, active_workflow_id: null }
+    expect(acceptContext(a, old)).toBe(a)
+    expect(acceptContext(a, { ...a, context_revision: 11 }).context_revision).toBe(11)
+    // a different environment (mode switch) always replaces the snapshot
+    expect(acceptContext(a, { environment_id: 'aws:1:r', context_revision: 1 }).environment_id).toBe('aws:1:r')
+  })
+
+  it('reuses the idempotency key for a retry of the same intent only', () => {
+    clearIntent()
+    const k1 = intentKey('start', 'excessive_s3_access')
+    expect(intentKey('start', 'excessive_s3_access')).toBe(k1)
+    expect(intentKey('start', 'risky_role_assumption')).not.toBe(k1)
+    clearIntent()
+    expect(intentKey('start', 'excessive_s3_access')).not.toBe(k1)
+    expect(sessionStorage.getItem('aegis.pendingIntent')).not.toMatch(/secret|token/i)
+  })
+})
+
+describe('single-flight polling', () => {
+  it('never aborts an in-flight request on an interval tick', async () => {
+    vi.useFakeTimers()
+    try {
+      const signals = []
+      let resolve
+      const { unmount } = renderHook(() => useApi((signal) => { signals.push(signal); return new Promise((r) => { resolve = r }) }, ['k'], 100))
+      await act(async () => { vi.advanceTimersByTime(450) })
+      expect(signals).toHaveLength(1) // ticks were skipped while the first request was still pending
+      expect(signals[0].aborted).toBe(false)
+      await act(async () => { resolve('ok') })
+      await act(async () => { vi.advanceTimersByTime(150) })
+      expect(signals.length).toBeGreaterThanOrEqual(2)
+      unmount()
+      expect(signals.at(-1).aborted).toBe(true) // unmount aborts
+    } finally { vi.useRealTimers() }
   })
 })

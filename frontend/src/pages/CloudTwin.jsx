@@ -17,6 +17,8 @@ const POST_REMEDIATION = new Set(['REMEDIATED', 'VERIFIED', 'PARTIALLY_CONTAINED
 export function defaultStage(workspace) {
   const st = workspace?.active ? workspace?.status : workspace?.last_completed_status || workspace?.status
   if (!workspace?.run) return 'attack'
+  // After a Lab Reset the run's latest state is the verified baseline captured at reset (not the old attack graph).
+  if (!workspace.active && workspace.run?.status === 'RESET') return workspace.available_stages?.includes('reset') ? 'reset' : 'baseline'
   if (st === 'ROLLED_BACK') return 'rolled_back'
   if (POST_REMEDIATION.has(st)) return workspace.available_stages?.includes('actual') ? 'actual' : 'attack'
   if (st === 'SETTING_UP' || st === 'WAITING_FOR_EVIDENCE') {
@@ -131,7 +133,7 @@ export default function CloudTwin() {
               <EmptyState title={`${STAGE_LABELS[shown]} snapshot unavailable`}>{data?.reason || 'No snapshot.'} No other stage is substituted.</EmptyState>
             </div>
           ) : (
-            <CloudGraph key={`${scenarioId}|${runId}`} graph={display} onSelect={select} selectedId={selection?.id} highlight={focusNode ? [focusNode] : highlight} focusKey={focusNode ? `n${focusNode}` : pathIdx == null ? null : `p${pathIdx}`} layoutKey={`${scenarioId}|${runId}`}
+            <CloudGraph key={`${scenarioId}|${runId}|${workspace?.run?.status === 'RESET' ? 'reset' : 'live'}`} graph={display} onSelect={select} selectedId={selection?.id} highlight={focusNode ? [focusNode] : highlight} focusKey={focusNode ? `n${focusNode}` : pathIdx == null ? null : `p${pathIdx}`} layoutKey={`${scenarioId}|${runId}`}
               height={graphHeight} label={`${STAGE_LABELS[shown]} graph of scenario ${scenarioNumber(scenario)}`} onContextAction={onContext}
               toolbarExtra={<>
                 <IconButton icon={left ? PanelLeftClose : PanelLeftOpen} label={left ? 'Hide resources and paths' : 'Show resources and paths'} onClick={() => setLeft(!left)} />

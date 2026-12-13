@@ -9,7 +9,7 @@ vi.mock('../hooks/usePolling', () => ({ useApi: () => ({ data: { checks: [] } })
 vi.mock('../components/scenarios/ScenarioSelector', () => ({ RunScenarioButton: () => null }))
 vi.mock('../context/AppContext', () => ({ useApp: () => ({
   scenarios: [{ id: 'excessive_s3_access', number: 1, title: 'Example', affected_identity: 'reports', critical_targets: [] }],
-  scenarioId: 'excessive_s3_access', selectScenario: vi.fn(), status: { mode: 'aws', dry_run: false }, workflowReady: true,
+  scenarioId: 'excessive_s3_access', selectScenario: vi.fn(), status: { mode: 'aws', dry_run: false }, mode: 'aws', fixture: false,
 }) }))
 
 const review = {

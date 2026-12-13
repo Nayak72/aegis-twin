@@ -1,60 +1,9 @@
 import { Check, ChevronsUpDown, Play } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { api } from '../../api/client'
 import { useApp } from '../../context/AppContext'
-import { Button, ChangeList, ConfirmDialog, LifecycleStatus, Notice, StatusDot, cx } from '../ui'
-import { healthLabel, healthTone, runFeedback } from '../../lib/outcomes'
+import { isActive } from '../../lib/workflow'
+import { Button, LifecycleStatus, cx } from '../ui'
 import { scenarioNumber, scenarioServices, shortTitle } from './meta'
-
-// Run / activate is a separate, explicit action: preview -> (approval in AWS mode) -> run.
-export function useRunScenario() {
-  const { notify, bump, status, selectScenario } = useApp()
-  const [preview, setPreview] = useState(null)
-  const [busy, setBusy] = useState(false)
-  const open = async (id) => {
-    setBusy(true)
-    try { setPreview({ id, ...(await api.previewScenario(id)) }) } catch (e) { notify(e.message, 'error') } finally { setBusy(false) }
-  }
-  const fixture = status?.mode === 'fixture'
-  const dryRun = !fixture && !!(preview?.dry_run ?? status?.dry_run)
-  const blocked = !fixture && !dryRun && (preview?.preconditions || []).some((c) => c.status !== 'PASS')
-  const confirm = async (name) => {
-    setBusy(true)
-    try {
-      const body = fixture ? {} : { operation_token: preview.operation_token, approved_by: name, acknowledge: true }
-      const r = await api.runScenario(preview.id, body)
-      if (r.run_id) selectScenario(preview.id)
-      const f = runFeedback(r)
-      notify(f.message, f.kind)
-      setPreview(null)
-      bump()
-    } catch (e) { notify(e.message, 'error'); setPreview(null); bump() } finally { setBusy(false) }
-  }
-  const dialog = (
-    <ConfirmDialog open={!!preview} title={`Run scenario ${preview?.scenario ? scenarioNumber(preview.scenario) : ''} · ${preview?.scenario?.title || ''}`}
-      confirmLabel={fixture ? 'Run in fixture lab' : dryRun ? 'Preview dry run (no AWS changes)' : 'Run in AWS lab'} icon={Play}
-      requireName={!fixture} busy={busy} blocked={blocked} onCancel={() => setPreview(null)} onConfirm={confirm} danger={!fixture && !dryRun}>
-      {preview && <>
-        <Notice tone={fixture ? 'info' : dryRun ? 'warn' : 'bad'} title={fixture ? 'Fixture mode.' : dryRun ? 'AWS dry run.' : 'AWS live execution.'}>
-          {fixture ? 'Changes the simulated lab state only.' : dryRun ? 'AEGIS_DRY_RUN=true: this only previews the operations. No AWS configuration is changed, no activity runs and no scenario run is activated.' : 'This changes real lab configuration in the allowlisted AWS account.'}
-        </Notice>
-        {preview.preconditions?.length > 0 && <div>
-          <div className="t-label mb-1.5">Live preconditions</div>
-          <ul className="space-y-1">{preview.preconditions.map((c) => <li key={c.check}><StatusDot tone={healthTone(c)}>{healthLabel(c)} · {c.detail}</StatusDot></li>)}</ul>
-          {blocked && <p className="text-xs text-bad mt-1">Activation is blocked until every precondition passes; nothing will be changed.</p>}
-        </div>}
-        <p>{preview.isolation}</p>
-        {preview.known_sessions?.length > 0 && <Notice tone="warn" title="Known controlled sessions.">{preview.known_sessions.length} role session(s) from earlier runs are still valid; restoration keeps them contained until they expire.</Notice>}
-        {preview.notes?.map((n, i) => <p key={i} className="text-xs text-muted">{n}</p>)}
-        <div><div className="t-label mb-1.5">Baseline restoration</div><ChangeList changes={preview.baseline_restoration} /></div>
-        <div><div className="t-label mb-1.5">Scenario setup</div><ChangeList changes={preview.planned_changes} /></div>
-        {preview.service_impact && <p className="text-xs text-muted">Legitimate services now: {preview.service_impact.map((x) => `${x.name} ${x.status}`).join(' · ')}.</p>}
-        <p className="text-xs text-muted">{preview.warning} {preview.op_digest && <>Plan digest <span className="mono">{preview.op_digest}</span>.</>}</p>
-      </>}
-    </ConfirmDialog>
-  )
-  return { open, dialog, busy }
-}
 
 export default function ScenarioSelector() {
   const { scenarios, scenarioId, selectScenario, environment } = useApp()
@@ -110,16 +59,19 @@ export default function ScenarioSelector() {
   )
 }
 
-export function RunScenarioButton({ scenario, variant = 'secondary', size = 'sm' }) {
-  const runner = useRunScenario()
+// One universal action: start the scenario's workflow (Fixture: immediately; Live AWS: preview + authorization dialog).
+// Disabled while any workflow/reset/rollback owns the lab, or when the server-side eligibility matrix refuses a start.
+export function RunScenarioButton({ scenario, variant = 'secondary', size = 'sm', label }) {
+  const { startScenario, busyAction, eligibility, workflow, lab, setSignInOpen } = useApp()
   if (!scenario) return null
+  const blocker = eligibility?.blockers?.workflow_start
+  const needsLogin = blocker === 'operator_session_required'
+  const busy = isActive(workflow) || !!busyAction || !lab
   return (
-    <>
-      <Button variant={variant} size={size} icon={Play} loading={runner.busy} onClick={() => runner.open(scenario.id)}
-        title="Restores the verified baseline, archives any active run, then runs this scenario">
-        {scenario.active ? 'Re-run' : 'Run scenario'}
-      </Button>
-      {runner.dialog}
-    </>
+    <Button variant={variant} size={size} icon={Play} loading={busyAction === 'start'} disabled={busy || (!eligibility?.can_start_workflow && !needsLogin)}
+      onClick={() => (needsLogin ? setSignInOpen(true) : startScenario(scenario.id))} data-testid={`run-${scenario.id}`}
+      title={blocker ? `Unavailable: ${blocker.replaceAll('_', ' ')}` : 'Restores the verified baseline, archives any active run, then runs every stage of this scenario'}>
+      {label || (scenario.active ? 'Re-run scenario' : 'Run scenario')}
+    </Button>
   )
 }

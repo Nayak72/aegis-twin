@@ -1,8 +1,9 @@
 """Fixture evaluation of AegisTwin, end to end through the API.
 
 Three parts, all measured from runs (nothing hardcoded):
-  1. Containment cases  - the four controlled scenarios: detect -> analyze -> simulate -> approve the recommendation
-                          -> execute -> verify -> reset.
+  1. Containment cases  - the four controlled scenarios, each run as ONE universal Fixture workflow (all 19 stages:
+                          baseline -> activation -> detection -> analysis -> simulation -> containment -> verification
+                          -> report), then an 11-stage Lab Reset.
   2. Detection cases     - labelled robustness / benign cases (normal activity, out-of-order delivery, duplicate delivery,
                           noise, new source network, IOC source, benign burst, expected-but-denied operation), plus
                           seeded randomized variants (timing, object keys, attacker networks, shuffled delivery, noise).
@@ -56,46 +57,51 @@ def fresh_client() -> TestClient:
 
 # ------------------------------------------------------------------ 1. containment cases
 def containment_case(dataset: str, scenario_id: str) -> dict:
+    """One universal Fixture workflow per scenario (POST /execute): every stage from baseline restoration to the frozen
+    report runs automatically; the metrics below are read back from the workflow, its run workspace and its report."""
     row = {"case": dataset, "expected": scenario_id}
     with fresh_client() as c:
-        r = c.post(f"/api/scenarios/{scenario_id}/run").json()
-        incidents = [c.get(f"/api/incidents/{i}").json() for i in r["incidents_created"]]
-        inc = next((i for i in incidents if i["scenario_id"] == scenario_id), None)
-        row["detection_outcome"] = "TP" if inc else "FN"
+        wf = c.post(f"/api/scenarios/{scenario_id}/execute", json={"idempotency_key": f"evaluation-{scenario_id}"}).json()
+        w = c.get(f"/api/scenarios/{scenario_id}/workspace").json()
+        inc = w.get("incident")
+        row["detection_outcome"] = "TP" if inc and w.get("scenario", {}).get("id") == scenario_id else "FN"
+        row.update({"workflow_status": wf["status"], "workflow_outcome": wf["outcome"], "report_status": wf["report_status"]})
         if not inc:
             return row
-        iid = inc["id"]
-        a = c.post(f"/api/incidents/{iid}/analyze").json()
-        s = c.post(f"/api/incidents/{iid}/simulate").json()
-        rec = next(x for x in s["strategies"] if x["result"]["strategy_id"] == s["recommendation"]["strategy_id"])
-        ap = c.post(f"/api/incidents/{iid}/approve", json={"strategy_id": rec["result"]["strategy_id"], "approved_by": "evaluation",
-                                                           "acknowledge": True}).json()
-        ex = c.post(f"/api/incidents/{iid}/remediate", json={"action_id": ap["id"], "approval_token": ap["approval_token"]}).json()
-        v = c.post(f"/api/incidents/{iid}/verify", json={}).json()
-        det = c.get(f"/api/incidents/{iid}").json()
-        res, stages = v["result"], det["analysis"]["stage_times"]
-        partial = [x["result"]["title"] for x in s["strategies"] if x["applicable"] and not x["result"].get("simulation_only")
-                   and not x["result"]["complete_containment"]]
+        st = c.get(f"/api/scenarios/{scenario_id}/strategies").json()
+        rec_id = (st.get("recommendation") or {}).get("strategy_id")
+        rec = next((x for x in st["strategy_results"] if x["strategy_id"] == rec_id), {})
+        det = c.get(f"/api/incidents/{inc['id']}").json()
+        ver = w.get("verification") or {}
+        res = ver.get("result") or {}
+        stages = det["analysis"].get("stage_times", {})
+        partial = [x["title"] for x in st["strategy_results"] if x.get("execution_eligibility", {}).get("eligible")
+                   and not x.get("simulation_only") and not x.get("complete_containment")]
+        attack = (w.get("analysis") or {}).get("attack") or {}
         row.update({
             "severity": f"{inc['severity']} ({inc['severity_score']})",
             "mitre": " ".join(m["id"] for m in inc["mitre"]),
             "indicators": " ".join(inc["evidence"]["indicators"]),
             "detection_latency_s_synthetic": round((ts(inc["detected_at"]) - ts(inc["evidence"]["first_evidence_at"])).total_seconds(), 1),
-            "processing_latency_ms": round((ts(stages["DETECTED"]) - ts(det["analysis"]["detection_input_received_at"])).total_seconds() * 1000, 1),
-            "critical_before": len(a["analysis"]["reachable_critical"]),
-            "critical_after_actual": len(res["critical_assets_still_reachable"]),
-            "risk_reduction": f"{round(rec['risk_reduction'] * 100)}%",
-            "recommended_strategy": rec["result"]["title"],
+            "processing_latency_ms": round((ts(stages["DETECTED"]) - ts(det["analysis"]["detection_input_received_at"])).total_seconds() * 1000, 1)
+            if "DETECTED" in stages and det["analysis"].get("detection_input_received_at") else None,
+            "critical_before": len(attack.get("reachable_critical") or []),
+            "critical_after_actual": len(res.get("critical_assets_still_reachable") or []),
+            "risk_reduction": f"{round((rec.get('risk_reduction') or 0) * 100)}%",
+            "recommended_strategy": rec.get("title"),
+            "executed_strategy": wf.get("executed_strategy_id"),
             "partial_alternatives": len(partial),
-            "predicted_disruption": f"{round(res['predicted_disruption'] * 100)}%",
-            "actual_disruption": f"{round(res['actual_disruption'] * 100)}%" if res["actual_disruption"] is not None else "UNKNOWN",
-            "services_preserved": "; ".join(sv["name"] for sv in res["services"] if sv["status"] == "PASS") or "none",
-            "remediation": ex["status"], "verification": v["security_status"], "prediction_agreement": res["prediction_matched"],
-            "decision_time_s_scripted": round((ts(stages["APPROVED"]) - ts(stages["DETECTED"])).total_seconds(), 2),
+            "predicted_disruption": f"{round(res['predicted_disruption'] * 100)}%" if res.get("predicted_disruption") is not None else "UNKNOWN",
+            "actual_disruption": f"{round(res['actual_disruption'] * 100)}%" if res.get("actual_disruption") is not None else "UNKNOWN",
+            "services_preserved": "; ".join(sv["name"] for sv in res.get("services", []) if sv["status"] == "PASS") or "none",
+            "remediation": (w.get("execution") or {}).get("status"), "verification": ver.get("security_status"),
+            "availability": ver.get("availability_status"), "prediction_agreement": res.get("prediction_matched"),
         })
         p = c.post("/api/lab/reset/preview", json={}).json()
-        row["reset_baseline_verified"] = c.post("/api/lab/reset", json={"operation_token": p["operation_token"], "approved_by": "evaluation",
-                                                                         "acknowledge": True}).json()["baseline_verified"]
+        r = c.post("/api/lab/reset", json={"idempotency_key": f"evaluation-reset-{scenario_id}", "operation_token": p["operation_token"],
+                                            "approved_by": "evaluation", "acknowledge": True}).json()
+        row["reset_baseline_verified"] = r.get("baseline_verified")
+        row["reset_outcome"] = r.get("outcome")
     return row
 
 
@@ -294,7 +300,8 @@ def main() -> None:
            "r06_sensitivity": sweep,
            "note": "Fixture measurements on small synthetic, case-labelled datasets. Processing latency (received -> incident) is "
                    "measured; detection latency uses rebased replay timestamps and decision time reflects a scripted approval. "
-                   "Results do not imply real-world detection accuracy; the rules were written with knowledge of these scenarios."}
+                   "Results do not imply real-world detection accuracy; the rules were written with knowledge of these scenarios. "
+                   "Containment cases run through the universal workflow (no scripted manual approval step)."}
     dest = ROOT / "reports" / "evaluation"
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "evaluation_results.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
@@ -310,7 +317,7 @@ def main() -> None:
     for r in containment:
         print(f"{r['case']:<11} {r['detection_outcome']} before={r.get('critical_before')} after={r.get('critical_after_actual')} "
               f"D_pred={r.get('predicted_disruption')} D_act={r.get('actual_disruption')} verify={r.get('verification')} "
-              f"match={r.get('prediction_agreement')} :: {r.get('recommended_strategy')}")
+              f"match={r.get('prediction_agreement')} wf={r.get('workflow_status')}/{r.get('workflow_outcome')} reset={r.get('reset_outcome')} :: {r.get('recommended_strategy')}")
     for r in detection:
         print(f"{r['case']:<26} {r['label']:<8} {r['outcome']}  open={r['open_incidents']} superseded={r['superseded_incidents']} {r['severities']}")
     fails = [r["case"] for r in randomized if r["outcome"] in ("FN", "FP")]

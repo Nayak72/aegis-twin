@@ -104,8 +104,32 @@ def verification_dict(row: VerificationRow) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------- operations
-def record_operation(db, kind: str, reference: str, details: dict, status: str = "DONE", approved_by: str | None = None) -> OperationRow:
-    row = OperationRow(kind=kind, reference=reference, status=status, approved_by=approved_by, details_json=json.dumps(details, default=str))
+def _current_env_id(rt: Runtime | None = None) -> str:
+    if rt is not None:
+        return rt.settings.environment_id
+    from .runtime import _runtime
+    return _runtime.settings.environment_id if _runtime is not None else "fixture:local"
+
+
+def record_operation(
+    db,
+    kind: str,
+    reference: str,
+    details: dict,
+    status: str = "DONE",
+    approved_by: str | None = None,
+    *,
+    environment_id: str | None = None,
+) -> OperationRow:
+    env_id = environment_id or _current_env_id()
+    row = OperationRow(
+        environment_id=env_id,
+        kind=kind,
+        reference=reference,
+        status=status,
+        approved_by=approved_by,
+        details_json=json.dumps(details, default=str),
+    )
     db.add(row)
     db.flush()
     return row
@@ -173,23 +197,39 @@ def _close_operation_window(op_id: int) -> None:
         row.details_json = json.dumps(details, default=str)
 
 
-def exercise_boundaries(db) -> list[tuple]:
+def exercise_boundaries(db, env_id: str | None = None) -> list[tuple]:
     """(time, id) of every recorded exercise start: controlled scenario runs and lab resets."""
+    target_env = env_id or _current_env_id()
     out = []
-    for row in db.scalars(select(OperationRow).where(OperationRow.kind.in_(["scenario_setup", "reset"]))):
+    for row in db.scalars(select(OperationRow).where(OperationRow.environment_id == target_env, OperationRow.kind.in_(["scenario_setup", "reset"]))):
         b = json.loads(row.details_json).get("boundary")
         if b:
             out.append((b["at"], b["id"]))
     return out
 
 
-def operation_contexts(db) -> list[dict]:
+def operation_contexts(db, env_id: str | None = None) -> list[dict]:
+    target_env = env_id or _current_env_id()
     out = []
-    for row in db.scalars(select(OperationRow).where(OperationRow.kind.in_(
-            ["scenario_setup", "remediation", "rollback", "reset", "verification"]))):
+    rows = list(db.scalars(select(OperationRow).where(OperationRow.environment_id == target_env, OperationRow.kind.in_(
+            ["scenario_setup", "remediation", "rollback", "reset", "verification"]))))
+    # Scenario activation boundaries: a verification window opened BEFORE a scenario run started must never explain
+    # that run's activity. Baseline verification (e.g. lab-document-user invoking the Document Service) is followed
+    # within seconds by activation, and Scenario 4's attack is the very same call shape; without this clamp the
+    # 30 s grace classified the attack as controlled_verification and it was never detected.
+    run_starts = sorted(
+        parse_time(b["at"]) for b in (json.loads(r.details_json).get("boundary") for r in rows if r.kind == "scenario_setup") if b
+    )
+    for row in rows:
         d = json.loads(row.details_json)
         if d.get("match"):
-            out.append({"kind": row.kind.replace("scenario_", ""), "window_start": d["window_start"], "window_end": d["window_end"],
+            end = d["window_end"]
+            if row.kind == "verification":
+                start_t = parse_time(d["window_start"])
+                nxt = next((b for b in run_starts if b > start_t), None)
+                if nxt is not None and nxt < parse_time(end):
+                    end = (nxt - timedelta(microseconds=1)).isoformat()
+            out.append({"kind": row.kind.replace("scenario_", ""), "window_start": d["window_start"], "window_end": end,
                         "match": d["match"], "exercise": (d.get("boundary") or {}).get("id")})
     return out
 
@@ -230,11 +270,11 @@ def ingest_records(rt: Runtime, records: list[dict], data_source: str, received:
             if ev.get("actor_is_operator") and ev.get("read_only") is True:
                 operator_reads += 1  # AegisTwin's own discovery/verification reads: not security-relevant, not stored
                 continue
-            if db.scalar(select(EventRow.id).where(EventRow.event_id == ev["event_id"])):
+            if db.scalar(select(EventRow.id).where(EventRow.environment_id == rt.settings.environment_id, EventRow.event_id == ev["event_id"])):
                 duplicates += 1
                 continue
             t = parse_time(ev["event_time"])
-            db.add(EventRow(event_id=ev["event_id"], event_time=t, received_at=received, event_source=ev["event_source"],
+            db.add(EventRow(environment_id=rt.settings.environment_id, event_id=ev["event_id"], event_time=t, received_at=received, event_source=ev["event_source"],
                             event_name=ev["event_name"], actor_identity=ev.get("actor_identity"),
                             target_resource=", ".join(ev.get("target_resources") or []) or None, source_ip=ev.get("source_ip"),
                             outcome=ev["outcome"], normalized_data_json=json.dumps(ev, default=str), data_source=data_source))
@@ -259,14 +299,20 @@ def ingest_records(rt: Runtime, records: list[dict], data_source: str, received:
 
 def run_detection(rt: Runtime, since: datetime, allow_create: bool = True) -> dict:
     s = rt.settings
+    env_id = s.environment_id
     lower = since - timedelta(seconds=s.incident_merge_window_seconds)
     created, updated, closed = [], [], []
     with _detection_lock, session_scope() as db:
-        rows = db.scalars(select(EventRow).where(EventRow.event_time >= lower).order_by(EventRow.event_time)).all()
-        events = [json.loads(r.normalized_data_json) for r in rows]
+        rows = db.scalars(select(EventRow).where(EventRow.environment_id == env_id, EventRow.event_time >= lower).order_by(EventRow.event_time)).all()
+        events = []
+        for r in rows:
+            ev = json.loads(r.normalized_data_json)
+            if r.run_id and r.data_source == "live" and not str(r.run_id).startswith("legacy-"):
+                ev["attributed_exercise"] = f"run-{r.run_id}"
+            events.append(ev)
         ctx = DetectionContext(rt.lab, burst_seconds=s.correlation_window_seconds, unexpected_threshold=s.abnormal_request_threshold,
-                               merge_seconds=s.incident_merge_window_seconds, operations=operation_contexts(db),
-                               boundaries=exercise_boundaries(db),
+                               merge_seconds=s.incident_merge_window_seconds, operations=operation_contexts(db, env_id),
+                               boundaries=exercise_boundaries(db, env_id),
                                source_cidrs_override=expected_networks(rt))
         drafts, labels = detect(events, ctx)
         for r in rows:  # persist classification labels (setup / verification / observed)
@@ -277,12 +323,12 @@ def run_detection(rt: Runtime, since: datetime, allow_create: bool = True) -> di
         identities = sorted({d["affected_identity"] for d in drafts})
         from ..models import ScenarioRunRow
         # Incidents owned by an archived scenario run are frozen evidence: new drafts never update or extend them.
-        frozen_runs = set(db.scalars(select(ScenarioRunRow.run_id).where(ScenarioRunRow.archived.is_(True))).all())
+        frozen_runs = set(db.scalars(select(ScenarioRunRow.run_id).where(ScenarioRunRow.environment_id == env_id, ScenarioRunRow.archived.is_(True))).all())
         if not allow_create:
             # Re-evaluation: untouched incidents whose evidence no current rule supports any more are closed (with reason).
             supported = {i for d in drafts for i in d["supporting_event_ids"]}
             window_ids = {r.event_id for r in rows}
-            for stale in db.scalars(select(IncidentRow).where(IncidentRow.status == "DETECTED")).all():
+            for stale in db.scalars(select(IncidentRow).where(IncidentRow.environment_id == env_id, IncidentRow.status == "DETECTED")).all():
                 held = set(json.loads(stale.evidence_json).get("supporting_event_ids", []))
                 if held and held <= window_ids and not (held & supported):
                     analysis = json.loads(stale.analysis_json or "{}")
@@ -291,7 +337,7 @@ def run_detection(rt: Runtime, since: datetime, allow_create: bool = True) -> di
                     stale.analysis_json = json.dumps(analysis, default=str)
                     transition(stale, "CLOSED")
                     closed.append(stale.id)
-        existing = list(db.scalars(select(IncidentRow).where(IncidentRow.affected_identity.in_(identities))
+        existing = list(db.scalars(select(IncidentRow).where(IncidentRow.environment_id == env_id, IncidentRow.affected_identity.in_(identities))
                                    .order_by(IncidentRow.id)).all()) if identities else []
         for draft in drafts:
             ids = set(draft["supporting_event_ids"])
@@ -340,7 +386,7 @@ def run_detection(rt: Runtime, since: datetime, allow_create: bool = True) -> di
                 # every related incident is already contained/closed and there is new suspicious evidence: one follow-up
                 draft = {**draft, "title": f"Follow-up: {draft['title']}"}
             _supersede_misattributed(db, draft)
-            inc = IncidentRow(status="DETECTED", mode=rt.settings.mode, detected_at=utcnow(), analysis_json="{}", title="",
+            inc = IncidentRow(environment_id=env_id, status="DETECTED", mode=rt.settings.mode, detected_at=utcnow(), analysis_json="{}", title="",
                               affected_identity=draft["affected_identity"], severity="Low", severity_score=0,
                               evidence_json="{}", mitre_json="[]")
             _apply_draft(inc, draft)
@@ -434,8 +480,9 @@ def reevaluate(rt: Runtime) -> dict:
 # ---------------------------------------------------------------------------------------------- queries
 def list_events(limit: int = 100, offset: int = 0, service: str | None = None, outcome: str | None = None,
                 data_source: str | None = None) -> dict:
+    env_id = _current_env_id()
     with session_scope() as db:
-        q = select(EventRow)
+        q = select(EventRow).where(EventRow.environment_id == env_id)
         if service:
             q = q.where(EventRow.event_source.like(f"{service.lower()}%"))
         if outcome:
@@ -448,8 +495,9 @@ def list_events(limit: int = 100, offset: int = 0, service: str | None = None, o
 
 
 def list_incidents(severity: str | None = None, status: str | None = None) -> list[dict]:
+    env_id = _current_env_id()
     with session_scope() as db:
-        q = select(IncidentRow)
+        q = select(IncidentRow).where(IncidentRow.environment_id == env_id)
         if severity:
             q = q.where(IncidentRow.severity == severity)
         if status:
@@ -458,9 +506,10 @@ def list_incidents(severity: str | None = None, status: str | None = None) -> li
 
 
 def get_incident(incident_id: int) -> dict:
+    env_id = _current_env_id()
     with session_scope() as db:
         row = db.get(IncidentRow, incident_id)
-        if row is None:
+        if row is None or row.environment_id != env_id:
             raise not_found(f"incident {incident_id}")
         d = incident_dict(row)
         d["actions"] = [action_dict(a) for a in db.scalars(select(ActionRow).where(ActionRow.incident_id == incident_id).order_by(ActionRow.id))]
@@ -476,12 +525,13 @@ def observed_usage(db, rt: Runtime, days: int = 30) -> list[dict]:
     """
     from ..core.usage import usage_from_events
 
+    env_id = rt.settings.environment_id
     excluded = set()
-    for inc in db.scalars(select(IncidentRow)).all():
+    for inc in db.scalars(select(IncidentRow).where(IncidentRow.environment_id == env_id)).all():
         ev = json.loads(inc.evidence_json)
         # Burst evidence (R06 and items derived from it) only anchors a window; the anchored event is not itself suspicious.
         excluded |= {e["event_id"] for e in ev.get("evidence", []) if e.get("rule") != "R06" and e.get("derived_from") != "R06"}
-    rows = db.scalars(select(EventRow).where(EventRow.event_time >= utcnow() - timedelta(days=days),
+    rows = db.scalars(select(EventRow).where(EventRow.environment_id == env_id, EventRow.event_time >= utcnow() - timedelta(days=days),
                                              EventRow.outcome == "success")).all()
     return usage_from_events([json.loads(r.normalized_data_json) for r in rows], rt.lab, excluded)
 
@@ -620,7 +670,7 @@ def simulate(rt: Runtime, incident_id: int) -> dict:
         ids = []
         created = utcnow()
         for s in result["strategies"]:
-            sim = SimulationRow(incident_id=incident_id, environment_revision=result["environment_revision"], strategy_type=s["type"],
+            sim = SimulationRow(environment_id=rt.settings.environment_id, incident_id=incident_id, environment_revision=result["environment_revision"], strategy_type=s["type"],
                                 strategy_name=s["title"], risk_reduction=s["risk_reduction"],
                                 disruption=s["disruption"] if s["disruption"] is not None else 0.0, score=s["score"],
                                 applicable=s["applicable"], recommended=s["recommended"], result_json=json.dumps(s, default=str),
@@ -695,7 +745,7 @@ def approve(rt: Runtime, incident_id: int, req: ApproveRequest) -> dict:
             raise ServiceError(403, "safety_rejected", str(exc)) from exc
         _supersede_pending(db, incident_id)
         token = new_token()
-        action = ActionRow(incident_id=incident_id, simulation_id=sim.id, approval_status="APPROVED", execution_status="PENDING",
+        action = ActionRow(environment_id=rt.settings.environment_id, incident_id=incident_id, simulation_id=sim.id, approval_status="APPROVED", execution_status="PENDING",
                            planned_changes_json=json.dumps({"strategy_id": req.strategy_id, "title": result["title"],
                                                             "ops": result["ops"], "described": result["planned_changes"],
                                                             "targets": result["targets"]}, default=str),
@@ -867,7 +917,7 @@ def verify(rt: Runtime, incident_id: int, req: VerifyRequest) -> dict:
         result["strategy"] = predicted["title"]
         result["complete_containment_predicted"] = predicted.get("complete_containment")
         with session_scope() as db:
-            vrow = VerificationRow(incident_id=incident_id, action_id=action_id, security_status=result["security_objective"],
+            vrow = VerificationRow(environment_id=rt.settings.environment_id, incident_id=incident_id, action_id=action_id, security_status=result["security_objective"],
                                    availability_status=result["availability_status"], predicted_disruption=result["predicted_disruption"],
                                    actual_disruption=result["actual_disruption"], result_json=json.dumps(result, default=str))
             db.add(vrow)
@@ -891,7 +941,13 @@ def verify(rt: Runtime, incident_id: int, req: VerifyRequest) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------- rollback
-def rollback(rt: Runtime, incident_id: int, req: RollbackRequest) -> dict:
+def preview_only_guard(req) -> bool:
+    return bool(getattr(req, "preview_only", False))
+
+
+def rollback(rt: Runtime, incident_id: int, req: RollbackRequest, ownership: dict | None = None) -> dict:
+    """ownership (scenario rollback through the LabController): {"owner_kind", "owner_id", "fencing_token", "run_id"};
+    when given, the external rollback mutation is journalled as a write-ahead OperationIntent under that ownership."""
     with rt.exclusive("incident_service.rollback"):
         with session_scope() as db:
             action = db.get(ActionRow, req.action_id)
@@ -942,8 +998,25 @@ def rollback(rt: Runtime, incident_id: int, req: RollbackRequest) -> dict:
         except SafetyError as exc:
             raise ServiceError(403, "safety_rejected", str(exc)) from exc
         dry = rt.settings.dry_run and not rt.settings.is_fixture
-        results = rt.adapter.apply_changes(ops, dry_run=dry)
+        intent_id = None
+        if ownership is not None and not preview_only_guard(req):
+            from . import containment_scope, lab_controller
+            intent_id = lab_controller.begin_operation_intent(
+                rt.settings.environment_id, ownership["owner_kind"], ownership["owner_id"], ownership.get("run_id"),
+                ownership["fencing_token"], containment_scope.operation_digest(ops), 0,
+                {"rollback_of_action": req.action_id, "ops": [o.model_dump(mode="json") for o in ops]},
+            )
+        try:
+            results = rt.adapter.apply_changes(ops, dry_run=dry)
+        except Exception as exc:  # noqa: BLE001 - outcome unknown: never retried automatically
+            if intent_id:
+                from . import lab_controller
+                lab_controller.finish_operation_intent(intent_id, "UNCERTAIN", {"error": str(exc)[:300]})
+            raise
         ok = results_match_operations(ops, results, "dry_run" if dry else "applied")
+        if intent_id:
+            from . import lab_controller
+            lab_controller.finish_operation_intent(intent_id, "APPLIED" if ok else "FAILED", {"results": results})
         with session_scope() as db:
             record_operation(db, "rollback", f"action-{req.action_id}", {
                 "results": results, "match": ops_match_entries(ops), "window_start": (utcnow() - timedelta(minutes=1)).isoformat(),

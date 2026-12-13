@@ -1,11 +1,11 @@
-import { ArrowRight, Crosshair } from 'lucide-react'
+import { ArrowRight } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api } from '../api/client'
 import CloudGraph from '../components/graph/CloudGraph'
 import { TYPE_LABEL, displayName } from '../components/graph/graphStyles'
 import { scenarioNumber, shortTitle } from '../components/scenarios/meta'
-import { isAutomatedWorkspace, WorkspaceGate, useScenario, useScopedAction } from '../components/scenarios/workspace'
+import { WorkspaceGate, useScenario } from '../components/scenarios/workspace'
 import { Button, EmptyState, ErrorState, Mono, MetricStrip, SectionTitle, Skeleton, StatusDot, Tag, cx, fmtTime } from '../components/ui'
 import { useScenarioGraph } from '../hooks/useScenarioGraph'
 import { pathElementIds } from './CloudTwin'
@@ -33,8 +33,7 @@ function Reasoning({ path, graph }) {
 
 export default function Analysis() {
   const { scenario, scenarioId, workspace, runId, mutationsAllowed, status, workflow } = useScenario()
-  const automated = isAutomatedWorkspace(status, workflow, scenarioId, runId)
-  const action = useScopedAction()
+  const automated = true // every run is produced by the universal workflow; this page only reads its results
   const nav = useNavigate()
   const [pathIdx, setPathIdx] = useState(0)
   useEffect(() => setPathIdx(0), [scenarioId, runId])
@@ -47,11 +46,6 @@ export default function Analysis() {
   const path = paths[pathIdx]
   const highlight = useMemo(() => (path ? pathElementIds(path) : null), [path])
   const graph = g.data?.available ? g.data.graph : null
-  const canAnalyze = mutationsAllowed && ANALYZABLE.has(workspace?.status)
-  const run = async () => {
-    const r = await action.run('analyze', () => api.analyze(scenarioId, runId), () => ({ kind: 'success', message: 'Attack-path analysis complete' }))
-    if (r) g.reload(true)
-  }
   const oracle = workspace?.analysis?.oracle
   const exposure = useMemo(() => {
     if (!a) return []
@@ -71,7 +65,6 @@ export default function Analysis() {
           <p className="text-fg2 mt-1">How the affected identity and its sessions can reach sensitive resources.</p>
         </div>
         <div className="flex gap-2">
-          {!automated && <Button icon={Crosshair} loading={action.busy === 'analyze'} disabled={!canAnalyze} title={mutationsAllowed ? undefined : 'Historical run: read-only'} onClick={run} variant={workspace?.analysis ? 'secondary' : 'primary'}>{workspace?.analysis ? 'Re-analyze' : 'Run analysis'}</Button>}
           <Button variant={a ? 'primary' : 'secondary'} icon={ArrowRight} disabled={!a} onClick={() => nav('/simulator')}>Compare containment strategies</Button>
         </div>
       </div>

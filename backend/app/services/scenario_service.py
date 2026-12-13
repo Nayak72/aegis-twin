@@ -1,11 +1,24 @@
 """Controlled scenario definitions, preview, run and prerecorded event replay."""
 from __future__ import annotations
 
+import contextvars
 import json
 import sys
 import uuid
 from collections import Counter
 from datetime import datetime, timedelta
+
+_intent_owner_var: contextvars.ContextVar[tuple[str | None, int]] = contextvars.ContextVar(
+    "aegistwin_intent_owner", default=(None, 0)
+)
+
+
+def set_intent_owner(owner_id: str | None, fencing_token: int):
+    return _intent_owner_var.set((owner_id, fencing_token))
+
+
+def reset_intent_owner(tok) -> None:
+    _intent_owner_var.reset(tok)
 
 from ..config import DATA_DIR, REPO_ROOT
 from ..core.changes import describe_op, environment_revision, results_match_operations
@@ -205,6 +218,7 @@ def replay(rt: Runtime, dataset: str) -> dict:
 
 
 def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest, run_id: str | None = None, preconsumed: bool = False) -> dict:
+    owner_id, fencing_token = _intent_owner_var.get()
     sc = _get(rt, scenario_id)
     ops = _ops(rt, sc)
     tag = (rt.settings.tag_key, rt.settings.tag_value)
@@ -241,7 +255,27 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest, run_id: str | No
             op.scenario_id, op.run_id = scenario_id, run_id
 
         if rt.settings.is_fixture:
-            results = rt.adapter.apply_changes(ops)
+            if owner_id and fencing_token:
+                from . import lab_controller
+                from .lab_reset import ops_digest
+
+                results = []
+                digest = ops_digest(ops)
+                for idx, op in enumerate(ops):
+                    intent_id = lab_controller.begin_operation_intent(
+                        rt.settings.environment_id, "workflow", owner_id, run_id, fencing_token,
+                        digest, idx, op.model_dump(mode="json"),
+                    )
+                    res = rt.adapter.apply_changes([op])
+                    item = res[0] if res else {"op": op.op, "target": op.target, "status": "failed"}
+                    results.append(item)
+                    lab_controller.finish_operation_intent(
+                        intent_id, "APPLIED" if item.get("status") == "applied" else "FAILED", item
+                    )
+                    if item.get("status") != "applied":
+                        break
+            else:
+                results = rt.adapter.apply_changes(ops)
             if not results_match_operations(ops, results):
                 return {"scenario_id": scenario_id, "mode": "fixture", "status": "SETUP_FAILED", "setup_results": results,
                         "partially_applied": "unknown", "recovery_steps": ["Inspect the fixture state and reset the lab."]}
@@ -263,7 +297,27 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest, run_id: str | No
                     "error": f"invalid controlled activity: {exc}", "partially_applied": False,
                     "recovery_steps": ["Correct the scenario definition before re-running."]}
         try:
-            results = rt.adapter.apply_changes(ops, dry_run=False)
+            if owner_id and fencing_token:
+                from . import lab_controller
+                from .lab_reset import ops_digest
+
+                results = []
+                digest = ops_digest(ops)
+                for idx, op in enumerate(ops):
+                    intent_id = lab_controller.begin_operation_intent(
+                        rt.settings.environment_id, "workflow", owner_id, run_id, fencing_token,
+                        digest, idx, op.model_dump(mode="json"),
+                    )
+                    res = rt.adapter.apply_changes([op], dry_run=False)
+                    item = res[0] if res else {"op": op.op, "target": op.target, "status": "failed"}
+                    results.append(item)
+                    lab_controller.finish_operation_intent(
+                        intent_id, "APPLIED" if item.get("status") == "applied" else "FAILED", item
+                    )
+                    if item.get("status") != "applied":
+                        break
+            else:
+                results = rt.adapter.apply_changes(ops, dry_run=False)
         except Exception as exc:  # noqa: BLE001 - changes may have started: never reported as success
             return {"scenario_id": scenario_id, "mode": "aws", "status": "SETUP_FAILED", "setup_results": [],
                     "error": f"{type(exc).__name__}: {exc}"[:300], "partially_applied": "unknown",

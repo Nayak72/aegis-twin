@@ -10,14 +10,23 @@ export class ApiError extends Error {
   }
 }
 
+// The operator CSRF token lives in memory only (never localStorage/sessionStorage). It is re-read from
+// GET /api/lab/context (operator_session.csrf_token) after a reload; the session itself is an HttpOnly cookie.
+let csrfToken = null
+export function setCsrfToken(token) { csrfToken = token || null }
+export function getCsrfToken() { return csrfToken }
+
 async function request(method, path, body, signal) {
   let res
+  const headers = { 'X-AegisTwin-Client': 'dashboard', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }
+  if (method !== 'GET' && csrfToken) headers['X-AegisTwin-CSRF'] = csrfToken
   try {
     res = await fetch(`${BASE}${path}`, {
       method,
-      // Custom header required by the backend for state-changing calls (CSRF guard). Any bearer token is added by the
-      // Vite dev proxy from the AEGIS_API_TOKEN environment variable, so it never ships in the browser bundle.
-      headers: { 'X-AegisTwin-Client': 'dashboard', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+      credentials: 'same-origin',
+      // X-AegisTwin-Client is required by the backend for state-changing calls. Any bearer token is added by the Vite
+      // dev proxy from AEGIS_API_TOKEN, so it never ships in the browser bundle.
+      headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal,
     })
@@ -37,9 +46,16 @@ async function request(method, path, body, signal) {
 
 const qs = (params) => new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== ''))
 const sc = (id) => `/api/scenarios/${encodeURIComponent(id)}`
+const wf = (id) => `/api/workflows/${encodeURIComponent(id)}`
 
-// The four canonical scenario workspaces are the only user-facing workflow; incident ids never reach the UI.
+// The four canonical scenarios run only through the universal workflow; incident ids never reach the UI.
 export const api = {
+  // Authoritative lab context (one coherent snapshot: mode, health, active workflow/run/scenario, revisions, session)
+  labContext: (signal) => request('GET', '/api/lab/context', undefined, signal),
+  authSession: (signal) => request('GET', '/api/auth/session', undefined, signal),
+  login: (operatorName, secret) => request('POST', '/api/auth/login', { operator_name: operatorName, secret }),
+  logout: () => request('POST', '/api/auth/logout', {}),
+
   status: (signal) => request('GET', '/api/status', undefined, signal),
   environment: (signal) => request('GET', '/api/environment', undefined, signal),
   refreshEnvironment: () => request('POST', '/api/environment/refresh'),
@@ -49,18 +65,27 @@ export const api = {
   metrics: (signal) => request('GET', '/api/metrics', undefined, signal),
   monitoringHealth: (signal) => request('GET', '/api/monitoring/health', undefined, signal),
   evaluationCsvUrl: () => `${BASE}/api/metrics/evaluation.csv`,
+
+  // Lab reset / baseline reverification
   resetPreview: (body) => request('POST', '/api/lab/reset/preview', body || {}),
   reset: (body) => request('POST', '/api/lab/reset', body),
+  resetStatus: (id, signal) => request('GET', `/api/lab/reset/${encodeURIComponent(id)}`, undefined, signal),
+  baselineReverify: (reason) => request('POST', '/api/lab/baseline/reverify', { reason: reason || 'operator_requested' }),
 
+  // Universal workflow
+  workflowPreview: (id, body) => request('POST', `${sc(id)}/workflow/preview`, body || {}),
+  workflowStart: (id, body) => request('POST', `${sc(id)}/workflow/start`, body),
+  workflow: (id, signal) => request('GET', wf(id), undefined, signal),
+  workflows: (scenarioId, signal) => request('GET', `/api/workflows?${qs({ scenario_id: scenarioId })}`, undefined, signal),
+  authorizeWorkflow: (id, body) => request('POST', `${wf(id)}/authorize`, body),
+  cancelWorkflow: (id, reason) => request('POST', `${wf(id)}/cancel`, { reason: reason || 'operator_cancelled' }),
+  workflowReport: (id, signal) => request('GET', `${wf(id)}/report`, undefined, signal),
+  workflowReportHtmlUrl: (id) => `${BASE}${wf(id)}/report?format=html`,
+  retryWorkflowReport: (id) => request('POST', `${wf(id)}/report/retry`, {}),
+
+  // Read-only scenario views (run_id selects a historical run; omitted = the scenario's current run)
   scenarios: (signal) => request('GET', '/api/scenarios', undefined, signal),
-  activeScenario: (signal) => request('GET', '/api/scenarios/active', undefined, signal),
-  latestWorkflow: (mode, signal, scenarioId) => request('GET', `/api/scenarios/workflows/latest?${qs({ mode, scenario_id: scenarioId })}`, undefined, signal),
-  executeFixtureWorkflow: (id, key) => request('POST', `${sc(id)}/execute-async`, { idempotency_key: key }),
-  startRehearsal: (id, key) => request('POST', `${sc(id)}/rehearsal-async`, { idempotency_key: key }),
-  rehearsal: (id, signal) => request('GET', `/api/scenarios/rehearsals/${encodeURIComponent(id)}`, undefined, signal),
-  rehearsalHtmlUrl: (id) => `${BASE}/api/scenarios/rehearsals/${encodeURIComponent(id)}?format=html`,
-  rehearsalHistory: (id, signal) => request('GET', `${sc(id)}/rehearsals`, undefined, signal),
-  workspace: (id, signal) => request('GET', `${sc(id)}/workspace`, undefined, signal),
+  workspace: (id, runId, signal) => request('GET', `${sc(id)}/workspace?${qs({ run_id: runId })}`, undefined, signal),
   evidence: (id, runId, signal) => request('GET', `${sc(id)}/evidence?${qs({ run_id: runId })}`, undefined, signal),
   liveEvidenceReadiness: (id, runId, signal) => request('GET', `${sc(id)}/live-evidence-readiness?${qs({ run_id: runId })}`, undefined, signal),
   latestEvidenceObservation: (id, runId, signal) => request('GET', `${sc(id)}/evidence-observations/latest?${qs({ run_id: runId })}`, undefined, signal),
@@ -71,14 +96,9 @@ export const api = {
   history: (id, signal) => request('GET', `${sc(id)}/history`, undefined, signal),
   report: (id, runId, signal) => request('GET', `${sc(id)}/report?${qs({ run_id: runId })}`, undefined, signal),
   reportHtmlUrl: (id, runId) => `${BASE}${sc(id)}/report?${qs({ run_id: runId, format: 'html' })}`,
-  previewScenario: (id) => request('POST', `${sc(id)}/preview`),
   previewLiveScope: (id) => request('POST', `${sc(id)}/live-scope-preview`),
-  runScenario: (id, body) => request('POST', `${sc(id)}/run`, body || {}),
-  analyze: (id, runId) => request('POST', `${sc(id)}/analyze`, { run_id: runId }),
-  simulate: (id, runId) => request('POST', `${sc(id)}/simulate`, { run_id: runId }),
-  approve: (id, body) => request('POST', `${sc(id)}/approve`, body),
-  remediate: (id, body) => request('POST', `${sc(id)}/remediate`, body),
-  verify: (id, runId) => request('POST', `${sc(id)}/verify`, { run_id: runId }),
+
+  // Rollback is a recovery action (LabController ownership + operator auth), distinct from Reset
   rollbackPreview: (id, runId) => request('POST', `${sc(id)}/rollback/preview`, { run_id: runId }),
   rollback: (id, body) => request('POST', `${sc(id)}/rollback`, body),
 }

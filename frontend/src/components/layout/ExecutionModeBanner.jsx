@@ -7,7 +7,7 @@ import { executionMode } from '../../lib/outcomes'
 export default function ExecutionModeBanner() {
   const { status } = useApp()
   const mode = executionMode(status)
-  if (mode.id !== 'aws_dry_run' && mode.id !== 'aws_disconnected') return null
+  if (mode.id !== 'aws_disconnected') return null // dry run is shown by LabControlBar (fail-closed guard)
   const dry = mode.id === 'aws_dry_run'
   return (
     <div role="status" aria-live="polite" data-testid="execution-mode-banner"

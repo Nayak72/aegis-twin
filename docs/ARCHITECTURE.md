@@ -20,6 +20,64 @@ flowchart TB
   FX[(data/fixtures + data/events)] -. fixture mode .-> API
 ```
 
+## Universal workflow and LabController (December 2026)
+
+Exactly two modes exist: `fixture` (offline model) and `aws` (Live AWS). Both run **one** universal scenario workflow
+(`services/scenario_executor.py`) coordinated by the central `services/lab_controller.py`. There are no rehearsal or
+dry-run *modes*: `AEGIS_DRY_RUN=true` in `aws` mode is only a fail-closed mutation guard (`409 dry_run_blocked`).
+
+**Stages** (`services/workflow_models.py`, persisted per workflow in `stage_states_json`):
+`VALIDATING_ENVIRONMENT → [WAITING_FOR_ACTIVATION_AUTHORIZATION] → VALIDATING_ACTIVATION_AUTHORIZATION →
+RESTORING_BASELINE → VERIFYING_BASELINE → ARCHIVING_PREVIOUS_RUN → ACTIVATING_SCENARIO → CAPTURING_ATTACK_STATE →
+WAITING_FOR_EVIDENCE → DETECTING_THREATS → ANALYZING_ATTACK_PATHS → SIMULATING_STRATEGIES → SELECTING_STRATEGY →
+VALIDATING_CONTAINMENT_AUTHORIZATION → [WAITING_FOR_CONTAINMENT_AUTHORIZATION] → EXECUTING_CONTAINMENT →
+VERIFYING_OUTCOME → GENERATING_REPORT → REPORT_READY`. Transitions are validated against an explicit graph; every resume
+after `POST /api/workflows/{id}/authorize` re-enters a `VALIDATING_*_AUTHORIZATION` gate, never a mutation stage.
+`progress_pct` counts only COMPLETED/SKIPPED stages. `status`, `outcome`, `security_status`, `availability_status`,
+`report_status` and `lab_health` are separate fields: a FAILED/BLOCKED/CANCELLED/TIMED_OUT/INTERRUPTED workflow keeps
+that status after its report is generated, and a completed workflow whose verification failed reports
+`CONTAINMENT_FAILED` (Scenario 4 reports `CONTAINED_WITH_DISRUPTION`).
+
+**Ownership.** `LabWorkflowReservationRow` (one per `environment_id`) is held by a workflow, reset or rollback for its
+whole lifecycle, including evidence and authorization waits. `LabMutationLockRow` is held only around a single external
+mutation stage (baseline restoration, activation, containment, reset restoration, rollback). Both carry a monotonic
+fencing token persisted in `lab_sequences`; releasing the lock never releases the reservation. Every external operation
+is journalled first as an `OperationIntentRow` (`INTENT_PENDING → APPLIED | FAILED | UNCERTAIN`). On startup,
+`reconcile_on_startup` marks pending intents `UNCERTAIN` (never retried), interrupts workflows that were inside a
+mutation stage, resumes read/wait stages with the same `workflow_id`/`run_id`, and keeps authorization pauses.
+
+**Eligibility matrix** (`assert_operation_eligible`): ownership is checked first (an active reservation refuses a new
+scenario, rollback or uncoordinated reset; a held mutation lock refuses all mutations), then lab health
+(`RECOVERY_REQUIRED`/`BASELINE_UNVERIFIED` block new scenarios and containment but allow Lab Reset and read-only
+`POST /api/lab/baseline/reverify`). A reset during an evidence/authorization wait performs a coordinated
+`CANCEL_REQUESTED → reconcile → reservation transfer` (the run and its evidence are preserved and reported).
+
+**Authorization.** Application operator sessions (`/api/auth/login|logout|session`: random session token stored hashed,
+HttpOnly + SameSite=Strict cookie, CSRF header, Origin/Referer validation, rate-limited login, server-side expiry and
+revocation) are distinct from the AWS execution principal (`sts:GetCallerIdentity`). `WorkflowAuthorizationRow` binds
+purpose (`scenario_activation`, `containment`, ...), account, region, operator session, AWS principal, revisions,
+simulation/strategy and the exact operation digest, a disruption/target/operation envelope and a TTL. It is consumed at
+its validation gate and re-checked (session still valid, principal unchanged, not expired, same digest) before the
+second activation mutation.
+
+**Lab context.** `GET /api/lab/context` returns one coherent snapshot (mode, lab health, active workflow/run/scenario,
+reservation, mutation lock, latest reset, recovery, operator session, eligibility and a persisted monotonic
+`context_revision`). The React `AppContext` polls only this endpoint (single-flight polling, visibility pause, error
+backoff), ignores snapshots with an older revision, and refreshes workspace/registry/environment data when the revision
+advances, so all seven pages show the same workflow without re-running anything.
+
+**Organizations guardrails.** SCPs are evaluated against the principal account hierarchy (Root → OU(s) → Account: union
+of Allows within a level, every level must allow), RCPs against the resource-owner hierarchy for RCP-supported services.
+Policy-type status comes from `organizations:ListRoots` `PolicyTypes` and is tri-state: enabled, confirmed disabled
+(never blocks on its own) or unknown (pending/unreadable → `UNKNOWN`, Live AWS execution blocked). An
+`AEGIS_ORG_READ_PROFILE` may live in the management or a delegated-administrator account; it is accepted only if
+`DescribeAccount` proves the lab account is in its organization (and, when set, `AEGIS_EXPECTED_ORG_ID` matches).
+
+**Reports.** `ReportRevisionRow` is keyed by `(environment_id, workflow_id)` with an optional `run_id`, so a workflow
+blocked before activation is reportable. Revisions are immutable (SHA-256 `content_digest`, JSON and HTML from the same
+revision); late evidence and rollbacks are append-only supplements; report generation failures are retryable without
+changing the security outcome.
+
 ## AWS lab
 Two IAM users (reports, document), two roles (analytics, Lambda execution), two application buckets (sensitive / reports) and a protected CloudTrail bucket, one DynamoDB table, one Lambda (`lab/lambda_function.py`), one trail with scoped data events, two EventBridge rules, one SQS queue, and a restricted operator user. The approved baseline policies are a single source of truth (`data/baseline_permissions.json`) rendered both by Terraform and by the backend.
 

@@ -1,4 +1,4 @@
-import { ArrowRight, FlaskConical, Star } from 'lucide-react'
+import { ArrowRight, Star } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api } from '../api/client'
@@ -8,7 +8,7 @@ import GraphInspector from '../components/graph/GraphInspector'
 import GraphLegend from '../components/graph/GraphLegend'
 import { displayName } from '../components/graph/graphStyles'
 import { scenarioNumber, shortTitle } from '../components/scenarios/meta'
-import { isAutomatedWorkspace, WorkspaceGate, useScenario, useScopedAction } from '../components/scenarios/workspace'
+import { WorkspaceGate, useScenario } from '../components/scenarios/workspace'
 import { Bar, Button, EmptyState, ErrorState, LifecycleStatus, Notice, SectionTitle, SkeletonRows, StatusDot, cx, pct } from '../components/ui'
 import { useApi } from '../hooks/usePolling'
 
@@ -52,17 +52,14 @@ export function StrategyTable({ results, selected, onSelect }) {
 
 export default function Simulator() {
   const { scenario, scenarioId, workspace, runId, simulationId, selectedStrategyId, setSelectedStrategyId, mutationsAllowed, validity, status, workflow } = useScenario()
-  const automated = isAutomatedWorkspace(status, workflow, scenarioId, runId)
+  const automated = true // every run is produced by the universal workflow; this page only reads its results
   const nav = useNavigate()
-  const action = useScopedAction()
   const [selection, setSelection] = useState(null)
   const st = useApi((s) => api.strategies(scenarioId, runId, s), [scenarioId, runId, simulationId], 0, { enabled: !!simulationId })
   const data = st.data && st.data.simulation_id === simulationId ? st.data : null
   const chosenId = selectedStrategyId || data?.recommendation?.strategy_id
   const chosen = data?.strategy_results.find((r) => r.strategy_id === chosenId)
   useEffect(() => setSelection(null), [chosenId, simulationId])
-  const canSim = mutationsAllowed && SIMULATABLE.has(workspace?.status)
-  const run = () => action.run('simulate', () => api.simulate(scenarioId, runId), () => ({ kind: 'success', message: 'Simulation complete' }))
   // One canonical layout for the whole simulation: before graph + every strategy's predicted graph.
   const layoutGraphs = useMemo(() => (data ? [data.before_graph, ...data.strategy_results.map((r) => r.predicted_graph).filter(Boolean)] : []), [data])
   const v = validity || data?.validity
@@ -80,8 +77,6 @@ export default function Simulator() {
           <h1 className="t-title">Containment Simulator</h1>
           <p className="text-fg2 mt-1">Security gained versus legitimate service disrupted, computed on an immutable copy of the environment.</p>
         </div>
-        {!automated && <Button variant={simulationId ? 'secondary' : 'primary'} icon={FlaskConical} loading={action.busy === 'simulate'} disabled={!canSim} onClick={run}
-          title={mutationsAllowed ? undefined : 'Historical run: read-only'}>{simulationId ? 'Re-simulate' : 'Run simulation'}</Button>}
       </div>
       <WorkspaceGate what="the simulator">
         {!simulationId ? (
@@ -154,7 +149,7 @@ export default function Simulator() {
                       <span>S <span className="num text-fg2">{chosen.score == null ? '—' : chosen.score.toFixed(2)}</span></span>
                       {!chosen.execution_eligibility.eligible && <span className="text-muted">{chosen.execution_eligibility.reason}</span>}
                       <div className="flex-1" />
-                      <Button variant="primary" icon={ArrowRight} disabled={!chosen.execution_eligibility.eligible || !!v?.stale || !mutationsAllowed} onClick={() => { setSelectedStrategyId(chosen.strategy_id); nav('/remediation') }}>Review remediation</Button>
+                      <Button variant="primary" icon={ArrowRight} onClick={() => { setSelectedStrategyId(chosen.strategy_id); nav('/remediation') }}>Review remediation</Button>
                     </div>
                   </>
                 )}

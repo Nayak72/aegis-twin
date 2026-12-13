@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -10,10 +11,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from .api import environment, events, incidents, remediation, reports, scenarios, simulation
+from .api import auth, environment, events, incidents, remediation, reports, scenarios, simulation
 from .config import Settings, get_settings
 from .database import init_engine
 from .errors import ServiceError
+from .services import auth_service, lab_controller
 from .services.event_listener import start_listener, stop_listener
 from .services.runtime import Runtime, set_runtime
 
@@ -37,18 +39,26 @@ def create_app(settings: Settings | None = None, adapter=None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        init_engine(settings.database_url)
+        web_conc = os.environ.get("WEB_CONCURRENCY", "1").strip()
+        if web_conc.isdigit() and int(web_conc) > 1:
+            raise RuntimeError(f"AegisTwin enforces single-worker execution (WEB_CONCURRENCY={web_conc} > 1 unsupported)")
+        init_engine(
+            settings.database_url,
+            environment_id=settings.environment_id,
+            mode=settings.mode,
+            region=settings.aws_region,
+            legacy_database_path=settings.legacy_database_path,
+        )
         rt = Runtime(settings, adapter or build_adapter(settings))
         set_runtime(rt)
         from .core.scenario_registry import get_registry
         from .services.scenario_workspace import migrate_legacy, reconcile_unfinished
-        from .services.scenario_executor import reconcile_interrupted
         from .services.live_evidence_observation import reconcile_interrupted as reconcile_evidence_observations
 
         get_registry(settings.fixture_dir)  # validates the 4 canonical scenarios at startup (fails fast)
         migrate_legacy(rt)
         reconcile_unfinished(rt)  # interrupted operations -> FAILED + recovery required (never retried automatically)
-        reconcile_interrupted()
+        lab_controller.reconcile_on_startup(rt)
         reconcile_evidence_observations()
         try:
             rt.environment(fresh=True)
@@ -61,30 +71,39 @@ def create_app(settings: Settings | None = None, adapter=None) -> FastAPI:
                     log.warning("operator identity validation %s: %s", result["status"], result["detail"])
             except Exception as exc:  # noqa: BLE001
                 log.warning("operator identity validation failed: %s", type(exc).__name__)
+        from .services.scenario_executor import reset_worker_shutdown, shutdown_workers
+
+        reset_worker_shutdown()
         start_listener(rt)
         yield
+        shutdown_workers(timeout=3.0)
         stop_listener(rt)
         set_runtime(None)
 
     app = FastAPI(title="AegisTwin API", version="1.0.0", lifespan=lifespan,
                   description="Threat intelligence-driven counterfactual containment planning for an isolated AWS lab.")
-    app.add_middleware(CORSMiddleware, allow_origins=[settings.frontend_url, settings.frontend_url.replace("localhost", "127.0.0.1")],
-                       allow_methods=["GET", "POST"], allow_headers=["Content-Type", "X-AegisTwin-Client", "Authorization"])
+    cors_origins = sorted(auth_service.allowed_origins(settings))
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type", "X-AegisTwin-Client", "X-AegisTwin-CSRF", "Authorization"],
+    )
 
     @app.middleware("http")
     async def _api_guard(request: Request, call_next):
-        """Local-API protection.
-
-        * State-changing calls must carry the X-AegisTwin-Client header. Browsers cannot add a custom header to a
-          cross-site request without a CORS preflight, which the CORS policy refuses for foreign origins - this blocks
-          drive-by requests from other websites to 127.0.0.1.
-        * If AEGIS_API_TOKEN is set, every /api call (except /api/health) also needs a matching bearer token.
-        """
+        """Local-API protection: origin check, X-AegisTwin-Client header, and optional bearer token."""
         path = request.url.path
         if path.startswith("/api/") and path != "/api/health" and request.method != "OPTIONS":
-            if request.method not in ("GET", "HEAD") and not request.headers.get("x-aegistwin-client"):
-                return JSONResponse(status_code=403, content={"error": {"code": "client_header_required",
-                                    "message": "missing X-AegisTwin-Client header", "details": {}}})
+            if request.method not in ("GET", "HEAD"):
+                try:
+                    auth_service.validate_origin(request, settings)
+                except ServiceError as exc:
+                    return JSONResponse(status_code=exc.status_code, content={"error": {"code": exc.code, "message": exc.message, "details": exc.details}})
+                if not request.headers.get("x-aegistwin-client"):
+                    return JSONResponse(status_code=403, content={"error": {"code": "client_header_required",
+                                        "message": "missing X-AegisTwin-Client header", "details": {}}})
             if settings.api_token:
                 supplied = request.headers.get("authorization", "")
                 if not hmac.compare_digest(supplied, f"Bearer {settings.api_token}"):
@@ -101,8 +120,9 @@ def create_app(settings: Settings | None = None, adapter=None) -> FastAPI:
         return JSONResponse(status_code=422, content={"error": {"code": "validation_error", "message": "invalid request",
                                                                "details": {"errors": exc.errors()}}})
 
-    for r in (environment, events, incidents, scenarios, simulation, remediation, reports):
+    for r in (auth, environment, events, incidents, scenarios, simulation, remediation, reports):
         app.include_router(r.router)
+    app.include_router(scenarios.workflows_router)
     return app
 
 

@@ -4,6 +4,8 @@ import ErrorBoundary from './components/ErrorBoundary'
 import CommandPalette from './components/layout/CommandPalette'
 import ExecutionModeBanner from './components/layout/ExecutionModeBanner'
 import Header from './components/layout/Header'
+import LabControlBar, { OperatorSignIn } from './components/lab/LabControlBar'
+import RunScenarioDialog from './components/lab/RunScenarioDialog'
 import Sidebar from './components/layout/Sidebar'
 import StatusBar from './components/layout/StatusBar'
 import { EmptyState, SkeletonRows, cx } from './components/ui'
@@ -17,21 +19,9 @@ const Analysis = lazy(() => import('./pages/Analysis'))
 const Simulator = lazy(() => import('./pages/Simulator'))
 const Remediation = lazy(() => import('./pages/Remediation'))
 const Reports = lazy(() => import('./pages/Reports'))
-const RehearsalWorkspace = lazy(() => import('./pages/RehearsalWorkspace'))
 
 const SIDEBAR_KEY = 'aegis.sidebarCollapsed'
 const WORKSPACE_ROUTES = new Set(['/cloud-twin', '/threat-intelligence', '/analysis', '/simulator', '/remediation'])
-
-function useShowingRehearsal() {
-  const { workflowMode, viewedWorkflow, scenarioId, workspaceView } = useApp()
-  return workspaceView !== 'live' && workflowMode === 'aws_rehearsal' && viewedWorkflow?.scenario_id === scenarioId &&
-    ['RUNNING', 'COMPLETED', 'FAILED', 'INTERRUPTED'].includes(viewedWorkflow.status)
-}
-
-function WorkspaceRoute({ section, children }) {
-  const showingRehearsal = useShowingRehearsal()
-  return showingRehearsal ? <RehearsalWorkspace section={section} /> : children
-}
 
 function Toasts() {
   const { toasts } = useApp()
@@ -49,7 +39,6 @@ function Toasts() {
 
 export default function App() {
   const { pathname } = useLocation()
-  const showingRehearsal = useShowingRehearsal()
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem(SIDEBAR_KEY) === '1')
   const [drawer, setDrawer] = useState(false)
   const [palette, setPalette] = useState(false)
@@ -73,18 +62,19 @@ export default function App() {
       <div className="flex-1 flex flex-col min-w-0">
         <Header onMenu={() => setDrawer(true)} />
         <ExecutionModeBanner />
-        {WORKSPACE_ROUTES.has(pathname) && !showingRehearsal && <StatusBar />}
+        <LabControlBar />
+        {WORKSPACE_ROUTES.has(pathname) && <StatusBar />}
         <main id="main" className="flex-1 overflow-auto">
           <div key={pathname} className="page-enter px-3 py-4 sm:px-5 md:px-6 lg:px-7 lg:py-6 max-w-[1800px] mx-auto">
             <ErrorBoundary resetKey={pathname}>
             <Suspense fallback={<SkeletonRows rows={6} className="max-w-3xl" />}>
               <Routes>
                 <Route path="/" element={<Overview />} />
-                <Route path="/cloud-twin" element={<WorkspaceRoute section="cloud"><CloudTwin /></WorkspaceRoute>} />
-                <Route path="/threat-intelligence" element={<WorkspaceRoute section="intelligence"><ThreatIntelligence /></WorkspaceRoute>} />
-                <Route path="/analysis" element={<WorkspaceRoute section="analysis"><Analysis /></WorkspaceRoute>} />
-                <Route path="/simulator" element={<WorkspaceRoute section="simulation"><Simulator /></WorkspaceRoute>} />
-                <Route path="/remediation" element={<WorkspaceRoute section="remediation"><Remediation /></WorkspaceRoute>} />
+                <Route path="/cloud-twin" element={<CloudTwin />} />
+                <Route path="/threat-intelligence" element={<ThreatIntelligence />} />
+                <Route path="/analysis" element={<Analysis />} />
+                <Route path="/simulator" element={<Simulator />} />
+                <Route path="/remediation" element={<Remediation />} />
                 <Route path="/reports" element={<Reports />} />
                 <Route path="*" element={<EmptyState title="Page not found">Use the sidebar or press Ctrl K.</EmptyState>} />
               </Routes>
@@ -94,6 +84,8 @@ export default function App() {
         </main>
       </div>
       <CommandPalette open={palette} onClose={() => setPalette(false)} />
+      <RunScenarioDialog />
+      <OperatorSignIn />
       <Toasts />
     </div>
   )

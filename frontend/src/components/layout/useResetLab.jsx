@@ -5,45 +5,43 @@ import { useApp } from '../../context/AppContext'
 import { resetFeedback } from '../../lib/outcomes'
 import { ChangeList, ConfirmDialog, Notice } from '../ui'
 
-// Reset (restore allowlisted baseline + archive active run) — distinct from Rollback.
+// Lab Reset (restore allowlisted baseline, verify, archive the active run) — distinct from Rollback.
+// Runs through the backend's 11-stage reset under the same LabController reservation + mutation lock; a reset during
+// an evidence/authorization wait first cancels that workflow (its run and evidence are preserved).
 export function useResetLab() {
-  const { notify, bump, status } = useApp()
+  const { notify, fixture, resetLab, busyAction, eligibility, operatorSession, setSignInOpen } = useApp()
   const [preview, setPreview] = useState(null)
   const [busy, setBusy] = useState(false)
   const open = async () => {
+    if (!fixture && !operatorSession?.authenticated) { setSignInOpen(true); return }
     setBusy(true)
     try { setPreview(await api.resetPreview({})) } catch (e) { notify(e.message, 'error') } finally { setBusy(false) }
   }
   const confirm = async (name) => {
-    setBusy(true)
-    try {
-      const r = await api.reset({ operation_token: preview.operation_token, approved_by: name, acknowledge: true, reactivate_keys: true })
-      const f = resetFeedback(r)
-      notify(f.message, f.kind)
-      setPreview(null)
-      bump()
-    } catch (e) { notify(e.message, 'error') } finally { setBusy(false) }
+    const r = await resetLab({ approvedBy: name, operationToken: preview.operation_token, reactivateKeys: true,
+      coordinate: !!(preview.requires_workflow_coordination || eligibility.reset_requires_coordination) })
+    if (r) { const f = resetFeedback(r); notify(f.message, f.kind) }
+    setPreview(null)
   }
-  const fixture = status?.mode === 'fixture'
-  const dryRun = !fixture && !!(preview?.dry_run ?? status?.dry_run)
+  const coordinated = !!(preview?.requires_workflow_coordination || eligibility.reset_requires_coordination)
   const dialog = (
-    <ConfirmDialog open={!!preview} title="Reset active lab to the approved baseline" confirmLabel={dryRun ? 'Preview dry run (no AWS changes)' : 'Reset lab'}
-      danger={!dryRun} busy={busy} icon={RotateCcw} onCancel={() => setPreview(null)} onConfirm={confirm}>
+    <ConfirmDialog open={!!preview} title="Reset the lab to the approved baseline" confirmLabel="Reset lab" danger={!fixture}
+      busy={busy || busyAction === 'reset'} blocked={!!preview?.dry_run_blocked} icon={RotateCcw} onCancel={() => setPreview(null)} onConfirm={confirm}>
       {preview && <>
-        {dryRun && <Notice tone="warn" title="AWS dry run.">AEGIS_DRY_RUN=true: this only previews the reset. No AWS configuration is changed and the active run is not archived.</Notice>}
-        <Notice tone={fixture ? 'info' : dryRun ? 'warn' : 'bad'} title={fixture ? 'Fixture lab.' : 'AWS lab.'}>
-          Restores baseline policies, removes scenario and containment policies, re-enables designated keys, verifies the baseline and archives the active run. {preview.never_runs}
+        {preview.dry_run_blocked && <Notice tone="warn" title="Blocked by AEGIS_DRY_RUN.">Live AWS reset fails closed while AEGIS_DRY_RUN=true.</Notice>}
+        <Notice tone={fixture ? 'info' : 'bad'} title={fixture ? 'Fixture lab.' : 'Live AWS lab.'}>
+          Restores baseline policies, removes scenario and containment policies, re-enables designated keys, verifies configuration, sessions and legitimate services, then archives the active run. {preview.never_runs}
         </Notice>
-        {preview.active_run && <p>Run <span className="mono">{preview.active_run.run_id}</span> ({preview.active_run.scenario_id}) will be archived; its approvals and simulations become invalid.</p>}
+        {coordinated && <Notice tone="warn" title="Active workflow will be cancelled.">The waiting workflow {preview.active_workflow?.workflow_id ? <span className="mono">{preview.active_workflow.workflow_id}</span> : ''} is cancelled first; its run, evidence and report are preserved, then ownership transfers to this reset.</Notice>}
+        {preview.active_run && <p>Run <span className="mono">{preview.active_run.run_id}</span> ({preview.active_run.scenario_id}) will be archived; its authorizations and simulations become invalid.</p>}
         {preview.known_sessions?.length > 0 && <Notice tone="warn" title="Known controlled sessions.">
-          {preview.known_sessions.map((k) => `${k.role} session issued to ${k.issued_to} (expires ${k.expires_at || 'unknown'})`).join('; ')}. Deleting local references does not revoke AWS credentials; containment is retained/applied and verified.</Notice>}
-        {preview.already_baseline ? <p className="text-ok">Configuration already matches the baseline.</p> : <ChangeList changes={preview.operations} />}
-        <p className="text-xs text-muted">Executes exactly these operations (digest <span className="mono">{preview.op_digest}</span>, valid until {preview.expires_at ? new Date(preview.expires_at).toLocaleTimeString() : '—'}). A new role session, a changed lab or a different active run invalidates this approval.
-          Verification reports the model and the {status?.mode === 'fixture' ? 'simulated probes' : 'live AWS probes'} separately.</p>
+          {preview.known_sessions.map((k) => `${k.role} session issued to ${k.issued_to} (expires ${k.expires_at || 'unknown'})`).join('; ')}. Deleting local references does not revoke AWS credentials; containment is retained and verified until they expire.</Notice>}
+        {preview.already_baseline ? <p className="text-ok">{preview.zero_op_verify_note || 'Configuration already matches the baseline.'}</p> : <ChangeList changes={preview.operations} />}
+        <p className="text-xs text-muted">Executes exactly these operations (digest <span className="mono">{preview.op_digest}</span>, valid until {preview.expires_at ? new Date(preview.expires_at).toLocaleTimeString() : '—'}).</p>
         <p className="text-xs text-muted">{preview.preserves}</p>
         {preview.terraform_hint && <p className="text-xs text-muted">{preview.terraform_hint}</p>}
       </>}
     </ConfirmDialog>
   )
-  return { open, dialog, busy }
+  return { open, dialog, busy: busy || busyAction === 'reset' }
 }

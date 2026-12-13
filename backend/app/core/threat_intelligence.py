@@ -332,6 +332,11 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
     def exercise_of(ev: dict) -> str:
         if ev.get("exercise"):
             return ev["exercise"]
+        # A live event already attributed to a scenario run belongs to that run's exercise. Boundaries are floored to
+        # whole CloudTrail seconds, so a late event of an archived run can share the second in which the next run
+        # starts; grouping it by time alone merged two runs' evidence into one incident that no run could own.
+        if ev.get("attributed_exercise"):
+            return ev["attributed_exercise"]
         t = parse_time(ev["event_time"])
         current = "initial"
         for at, bid in bounds:

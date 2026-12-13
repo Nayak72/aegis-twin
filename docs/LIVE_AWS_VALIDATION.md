@@ -1,4 +1,44 @@
-# Live AWS validation — 9 December 2026
+# Live AWS validation
+
+## 13 December 2026 — read-only preflight after the universal-workflow refactor
+
+**Verdict: BLOCKED. No genuine Live AWS workflow was executed.** Mocked AWS integration tests (backend and browser)
+passed, but they use an injected test adapter and scripted CloudTrail records. They are not Live AWS validation.
+
+Read-only checks only (`STS`, IAM/S3/DynamoDB/Lambda discovery, CloudTrail/EventBridge/SQS/Organizations read APIs)
+with the configured operator profile, account `533011766672`, region `ap-southeast-2`. No AWS resource, policy or
+Organizations setting was changed; Terraform was not applied.
+
+| # | Check | S1 | S2 | S3 | S4 | Evidence |
+|---|---|---|---|---|---|---|
+| 1 | Account / region | PASS | PASS | PASS | PASS | discovery bound to 533011766672 / ap-southeast-2 |
+| 2 | STS operator identity | PASS | PASS | PASS | PASS | `aegistwin-lab-operator` authorized in the lab account |
+| 3 | Lab IAM users / roles | PASS | PASS | PASS | PASS | lab-reports-user, lab-document-user, lab-analytics-role, lab-lambda-role discovered |
+| 4 | Test profiles | PASS | PASS | PASS | PASS | reports-test → lab-reports-user, document-test → lab-document-user (designated keys, ids masked) |
+| 5 | Buckets / table / Lambda | PASS | PASS | PASS | PASS | aegis-sensitive-data, aegis-report-assets, aegis-customers, aegis-document-service, trail bucket |
+| 6 | CloudTrail selectors (`GetEventSelectors`) | UNKNOWN | UNKNOWN | UNKNOWN | UNKNOWN | AccessDenied for the operator (trail itself: IsLogging=True) |
+| 7 | EventBridge targets (`ListTargetsByRule`) | UNKNOWN | UNKNOWN | UNKNOWN | UNKNOWN | AccessDenied; both rules ENABLED |
+| 8 | SQS queue / consumer | PASS* | PASS* | PASS* | PASS* | reachable; 28–30 visible, 0 in flight (stale backlog at that instant) |
+| 9 | S3 log delivery (us-east-1 + ap-southeast-2) | PASS | PASS | PASS | PASS | log bucket readable; global regions = us-east-1, ap-southeast-2 |
+| 10 | Organizations Root/OU/Account SCP+RCP ancestry | **BLOCKED** | **BLOCKED** | **BLOCKED** | **BLOCKED** | `AccessDeniedException`; guardrail visibility `unavailable` → workflow `BLOCKED (authorization_guardrails_unknown)` |
+| 11 | Independent verification probes | not run | not run | not run | not run | requires an authorized live workflow |
+
+Additional blocker: `AEGIS_OPERATOR_SECRET` (or `AEGIS_API_TOKEN`) is not configured, so every Live AWS mutation fails
+closed with `operator_auth_unavailable` by design.
+
+### What is needed before a genuine Live AWS run
+1. An Organizations read path that can see the lab account's ancestry: an `AEGIS_ORG_READ_PROFILE` in the management or
+   a delegated-administrator account (optionally pinned with `AEGIS_EXPECTED_ORG_ID`), with `organizations:ListRoots`,
+   `ListParents`, `ListPoliciesForTarget`, `DescribePolicy`, `DescribeOrganization`, `DescribeAccount`. Member-account
+   permissions alone are not sufficient.
+2. Review and (human) apply of the proposed read-only operator permissions in `terraform/iam.tf`
+   (`cloudtrail:GetEventSelectors`, `events:ListTargetsByRule`, `lambda:GetFunctionConfiguration`).
+3. `AEGIS_OPERATOR_SECRET` set in `.env`, then operator sign-in in the UI.
+4. Explicit, scope-specific authorization in the UI for each scenario run (the workflow will not mutate without it).
+
+---
+
+## Earlier record — 9 December 2026
 
 ## Verdict
 

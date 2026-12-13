@@ -91,3 +91,17 @@ def test_invalid_observation_configuration_rejected(settings):
 def test_invalid_durations_rejected(timeout, interval):
     with pytest.raises(ValueError):
         wait_for_evidence("scenario", "run", timeout_seconds=timeout, poll_seconds=interval)
+
+
+def test_classification_mismatch_waits_only_while_activity_is_incomplete():
+    from app.services.live_evidence_wait import wait_for_evidence
+
+    results = iter([
+        {"ready": False, "reason": "detection_classification_mismatch", "matched_count": 2, "expected_count": 3},
+        {"ready": True, "reason": "live_detection_evidence_present", "matched_count": 3, "expected_count": 3},
+    ])
+    out = wait_for_evidence("s", "r", timeout_seconds=10, poll_seconds=0.01, _check=lambda *_: next(results), _wait=lambda _s: None)
+    assert out["status"] == "READY"
+    final = {"ready": False, "reason": "detection_classification_mismatch", "matched_count": 3, "expected_count": 3}
+    out = wait_for_evidence("s", "r", timeout_seconds=10, poll_seconds=0.01, _check=lambda *_: final, _wait=lambda _s: None)
+    assert out["status"] == "BLOCKED" and out["reason"] == "detection_classification_mismatch"

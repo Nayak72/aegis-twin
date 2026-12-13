@@ -13,6 +13,19 @@ import time
 from . import live_evidence_gate
 
 WAITABLE_REASONS = frozenset({"detection_pending", "activity_events_pending", "live_attributed_support_required"})
+# A partial detection can be classified differently while out-of-order evidence is still arriving (Scenario 2:
+# role-session reads before their AssumeRole). These are waitable ONLY while the run's own activity requests are not
+# all correlated yet; once every request has arrived the mismatch is final and blocks.
+TRANSIENT_WHILE_INCOMPLETE = frozenset({"detection_classification_mismatch", "matching_detection_required"})
+
+
+def _waitable(result: dict) -> bool:
+    if result["reason"] in WAITABLE_REASONS:
+        return True
+    if result["reason"] in TRANSIENT_WHILE_INCOMPLETE:
+        matched, expected = result.get("matched_count"), result.get("expected_count")
+        return isinstance(matched, int) and isinstance(expected, int) and matched < expected
+    return False
 
 
 def wait_for_evidence(scenario_id: str, run_id: str, *, timeout_seconds: float, poll_seconds: float,
@@ -68,6 +81,6 @@ def wait_for_evidence(scenario_id: str, run_id: str, *, timeout_seconds: float, 
             return {"status": "FAILED", "reason": "authorization_check_failed"}
         if result["ready"]:
             return {"status": "READY", "readiness": result}
-        if result["reason"] not in WAITABLE_REASONS:
+        if not _waitable(result):
             return {"status": "BLOCKED", "reason": result["reason"], "last_check": result}
         wait(min(poll_seconds, deadline - clock(), 60.0))

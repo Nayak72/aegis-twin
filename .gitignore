@@ -43,3 +43,9 @@ backups/
 
 # SQLite schema-migration backups
 *.db.bak-*
+
+# Playwright
+frontend/e2e/.work/
+frontend/test-results/
+frontend/playwright-report/
+*.db.bak-*

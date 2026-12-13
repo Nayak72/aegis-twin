@@ -33,9 +33,23 @@ def _env_payload(env):
 
 
 @router.get("/monitoring/health")
-def monitoring_health():
+def monitoring_health(detailed: bool = Query(False)):
     """Read-only check of the event pipeline (trail logging, rules enabled, queue backlog) in AWS mode."""
-    return get_runtime().adapter.monitoring_health()
+    import inspect
+
+    rt = get_runtime()
+    fn = rt.adapter.monitoring_health
+    params = inspect.signature(fn).parameters
+    out = fn(detailed=detailed) if "detailed" in params else fn()
+    if detailed and isinstance(out, dict):
+        out = dict(out)
+        out["listener_runtime"] = {
+            "event_poll_enabled": bool(rt.settings.event_poll_enabled),
+            "sqs_consumer_active": rt.consumer is not None,
+            "cloudtrail_log_poller_active": getattr(rt, "log_poller", None) is not None,
+            **dict(rt.monitor),
+        }
+    return out
 
 
 @router.post("/monitoring/guardrail-sweep")

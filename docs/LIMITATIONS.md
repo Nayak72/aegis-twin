@@ -1,5 +1,22 @@
 # Limitations
 
+## Current limitations (universal workflow, December 2026)
+
+- **No genuine Live AWS validation yet.** All four scenarios pass end to end in Fixture mode and against a *mocked* Live
+  AWS backend (injected test adapter, scripted CloudTrail). The real lab is blocked by unreadable Organizations
+  guardrails, missing operator read permissions and an unset operator secret (see `LIVE_AWS_VALIDATION.md`).
+- **Single process.** Ownership is persisted (reservation, mutation lock, fencing tokens, intent journal) but the backend
+  enforces one worker (`WEB_CONCURRENCY=1`) and an in-process listener; multiple backend processes are unsupported.
+- **Shared operator secret.** Operator sign-in uses a shared secret and is recorded honestly as
+  `auth_method="shared_operator_secret"`; it is not federated SSO or per-user MFA.
+- **Recovery requires a human.** Uncertain operations are never retried automatically; only an authorized Lab Reset
+  clears them, and its own verification depends on the live probes being available.
+- **CloudTrail precision.** Attribution prefers the run's recorded request IDs; events without a recorded request ID that
+  fall in two adjacent runs' windows within the same second stay unclassified (never guessed).
+- **Graph stability is checked in unit tests**, not by pixel/position assertions in the browser suite.
+- **Mocked browser runs compress time.** Back-to-back runs complete in seconds, which exercises boundary edge cases more
+  aggressively than a live lab but does not model IAM propagation delays or CloudTrail delivery latency.
+
 ## Resolved
 | Former limitation | Resolution |
 |---|---|

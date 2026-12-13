@@ -38,12 +38,15 @@ from .runtime import Runtime
 SESSION_CONTAINMENT_SUFFIX = "revoke-known-sessions"
 
 
-def known_sessions(now=None) -> list:
+def known_sessions(now=None, environment_id: str | None = None) -> list:
     """Controlled role sessions recorded in scenario evidence that are still valid now (metadata only, never secrets)."""
     now = now or utcnow()
     out, seen = [], set()
     with session_scope() as db:
-        for row in db.scalars(select(IncidentRow).where(IncidentRow.run_id.is_not(None))).all():
+        q = select(IncidentRow).where(IncidentRow.run_id.is_not(None))
+        if environment_id:
+            q = q.where(IncidentRow.environment_id == environment_id)
+        for row in db.scalars(q).all():
             for s in sessions_from_incident(json.loads(row.evidence_json or "{}")):
                 if s.id not in seen and s.active_at(now):
                     seen.add(s.id)
@@ -146,9 +149,22 @@ def load_frozen(kind: str, reference: str, token: str, env, sessions, expect: di
 
     err = None
     with session_scope() as db:
-        row = next((r for r in db.scalars(select(OperationRow).where(OperationRow.kind == kind, OperationRow.reference == reference,
-                                                                     OperationRow.status == "PENDING").order_by(OperationRow.id.desc())).all()
-                    if tokens_match(json.loads(r.details_json).get("token"), token)), None)
+        row = next(
+            (
+                r
+                for r in db.scalars(
+                    select(OperationRow)
+                    .where(
+                        OperationRow.kind == kind,
+                        OperationRow.reference == reference,
+                        OperationRow.status == "PENDING",
+                    )
+                    .order_by(OperationRow.id.desc())
+                ).all()
+                if tokens_match(json.loads(r.details_json).get("token"), token)
+            ),
+            None,
+        )
         if row is None:
             raise ServiceError(403, "invalid_approval", "operation token not found or already used")
         d = json.loads(row.details_json)
@@ -283,44 +299,101 @@ def verify_reset(env, lab, reactivate_keys: bool, sessions, now=None, actual: di
 
 
 def preview(rt: Runtime, reactivate_keys: bool = True) -> dict:
+    from . import lab_controller
+
+    env_id = rt.settings.environment_id
     env = rt.environment(fresh=True)
-    sessions = known_sessions()
+    sessions = known_sessions(environment_id=env_id)
     cutoff = utcnow()
     ops, notes = restoration_plan(env, rt.lab, reactivate_keys, sessions, cutoff=cutoff)
     revision = environment_revision(env)
-    active = _active_run_summary()
+    active = _active_run_summary(env_id)
     with session_scope() as db:
         token, frozen = freeze_plan(db, "reset_preview", "lab", ops, env, sessions, rt.settings.approval_ttl_seconds,
                                     {"reactivate_keys": reactivate_keys, "active_run": active["run_id"] if active else None},
                                     cutoff=cutoff, account=rt.lab.account_id)
-    return {"mode": rt.settings.mode, "operations": [describe_op(o, env) for o in ops], "operation_token": token,
-            "environment_revision": revision, "already_baseline": not ops, "op_digest": frozen["op_digest"],
-            "session_revision": frozen["session_revision"], "expires_at": frozen["expires_at"],
-            "dry_run": rt.settings.dry_run and not rt.settings.is_fixture,
-            "known_sessions": session_exposure(env, sessions), "notes": notes,
-            "terraform_hint": None if rt.settings.is_fixture else
-            "Also run `terraform plan` in terraform/ to review drift of Terraform-managed baseline resources.",
-            "preserves": "Incident, event, simulation and verification history is preserved; the active scenario run is archived.",
-            "active_run": active,
-            "never_runs": "terraform destroy is never run automatically."}
+        ctx = lab_controller.get_context(rt)
+    return {
+        "mode": rt.settings.mode,
+        "mode_label": rt.settings.mode_label,
+        "environment_id": env_id,
+        "operations": [describe_op(o, env) for o in ops],
+        "operation_token": token,
+        "environment_revision": revision,
+        "already_baseline": not ops,
+        "zero_op_verify_note": (
+            "Configuration matches approved baseline; executing reset still runs verification, archival, and authorization invalidation."
+            if not ops else None
+        ),
+        "op_digest": frozen["op_digest"],
+        "session_revision": frozen["session_revision"],
+        "expires_at": frozen["expires_at"],
+        "dry_run": rt.settings.dry_run and not rt.settings.is_fixture,
+        "dry_run_blocked": (not rt.settings.is_fixture and rt.settings.dry_run),
+        "known_sessions": session_exposure(env, sessions),
+        "notes": notes,
+        "terraform_hint": None if rt.settings.is_fixture else
+        "Also run `terraform plan` in terraform/ to review drift of Terraform-managed baseline resources.",
+        "preserves": "Incident, event, simulation and verification history is preserved; the active scenario run is archived.",
+        "active_run": active,
+        "active_workflow": ctx.get("active_workflow"),
+        "requires_workflow_coordination": bool(ctx.get("reservation") and (ctx["reservation"] or {}).get("owner_kind") == "workflow"),
+        "lab_health": ctx.get("lab_health"),
+        "recovery": ctx.get("recovery"),
+        "never_runs": "terraform destroy is never run automatically.",
+    }
 
 
-def _active_run_summary() -> dict | None:
+def _active_run_summary(env_id: str | None = None) -> dict | None:
     from . import scenario_workspace
 
     with session_scope() as db:
-        row = scenario_workspace._active_row(db)
+        row = scenario_workspace._active_row(db, env_id)
         return scenario_workspace.run_dict(row) if row else None
 
 
-def apply_restoration(rt: Runtime, env, ops: list[ChangeOp], approved_by: str | None, dry: bool, automatic: str | None = None) -> list[dict]:
+def apply_restoration(
+    rt: Runtime,
+    env,
+    ops: list[ChangeOp],
+    approved_by: str | None,
+    dry: bool,
+    automatic: str | None = None,
+    *,
+    owner_kind: str | None = None,
+    owner_id: str | None = None,
+    fencing_token: int = 0,
+) -> list[dict]:
     try:
         if not rt.settings.is_fixture:
             validate_account(rt.adapter)
         validate_ops(ops, env, rt.lab, "reset", (rt.settings.tag_key, rt.settings.tag_value))
     except SafetyError as exc:
         raise ServiceError(403, "safety_rejected", str(exc)) from exc
-    results = rt.adapter.apply_changes(ops, dry_run=dry) if ops else []
+    if ops and not dry and owner_kind and owner_id and fencing_token:
+        from . import lab_controller
+
+        results = []
+        digest = ops_digest(ops)
+        for idx, op in enumerate(ops):
+            intent_id = lab_controller.begin_operation_intent(
+                rt.settings.environment_id, owner_kind, owner_id, None, fencing_token,
+                digest, idx, op.model_dump(mode="json"),
+            )
+            try:
+                res = rt.adapter.apply_changes([op], dry_run=False)
+                item = res[0] if res else {"op": op.op, "target": op.target, "status": "failed"}
+                results.append(item)
+                lab_controller.finish_operation_intent(
+                    intent_id, "APPLIED" if item.get("status") == "applied" else "FAILED", item
+                )
+                if item.get("status") != "applied":
+                    break
+            except Exception as exc:  # noqa: BLE001
+                lab_controller.finish_operation_intent(intent_id, "UNCERTAIN", {"error": str(exc)[:300]})
+                raise
+    else:
+        results = rt.adapter.apply_changes(ops, dry_run=dry) if ops else []
     with session_scope() as db:
         # A dry run changed nothing: it must not open a window that would label real changes as AegisTwin's own.
         details = {"results": results, "match": [] if dry else inc.ops_match_entries(ops), "dry_run": dry,
@@ -335,56 +408,306 @@ def apply_restoration(rt: Runtime, env, ops: list[ChangeOp], approved_by: str | 
     return results
 
 
-def execute(rt: Runtime, req: ResetRequest) -> dict:
+def _serialize_reset(row) -> dict:
+    details = json.loads(row.details_json or "{}")
+    return {
+        "reset_id": row.id,
+        "environment_id": row.environment_id,
+        "stage": row.stage,
+        "stage_states": json.loads(row.stage_states_json or "{}"),
+        "reset_status": row.status,
+        "outcome": row.outcome,
+        "configuration_restored": row.configuration_restored,
+        "known_sessions_contained": row.known_sessions_contained,
+        "legitimate_services_verified": row.legitimate_services_verified,
+        "baseline_verified": row.baseline_verified,
+        "archived_run_id": row.archived_run_id,
+        "coordinated_workflow_id": row.coordinated_workflow_id,
+        "created_at": row.created_at.isoformat(),
+        "updated_at": row.updated_at.isoformat(),
+        **details,
+    }
+
+
+def get_reset(rt: Runtime, reset_id: str) -> dict:
+    from ..errors import not_found
+    from ..models import LabResetRow
+
+    with session_scope() as db:
+        row = db.get(LabResetRow, reset_id)
+        if row is None or row.environment_id != rt.settings.environment_id:
+            raise not_found(f"reset {reset_id}")
+        return _serialize_reset(row)
+
+
+def _advance_reset_stage(env_id: str, reset_id: str, next_stage: str, *, status: str | None = None, outcome: str | None = None, **fields) -> None:
+    from . import lab_controller
+    from ..models import LabResetRow
+
+    now = utcnow()
+    now_iso = now.isoformat()
+    with session_scope() as db:
+        row = db.get(LabResetRow, reset_id)
+        if row is None:
+            return
+        stages = json.loads(row.stage_states_json or "{}")
+        if row.stage != next_stage and row.stage in stages:
+            prev = stages[row.stage]
+            if prev.get("status") in ("PENDING", "RUNNING"):
+                prev["status"] = "COMPLETED"
+                prev["finished_at"] = now_iso
+        cur = stages.setdefault(next_stage, {"status": "RUNNING", "started_at": now_iso, "finished_at": None})
+        cur["status"] = "COMPLETED" if next_stage == "FINALIZING" and status in ("COMPLETED", "FAILED") else "RUNNING"
+        cur["started_at"] = cur.get("started_at") or now_iso
+        if cur["status"] == "COMPLETED":
+            cur["finished_at"] = now_iso
+        row.stage = next_stage
+        row.stage_states_json = json.dumps(stages, default=str)
+        if status:
+            row.status = status
+        if outcome:
+            row.outcome = outcome
+        for k in ("configuration_restored", "known_sessions_contained", "legitimate_services_verified", "baseline_verified", "archived_run_id", "coordinated_workflow_id"):
+            if k in fields:
+                setattr(row, k, fields.pop(k))
+        if fields:
+            det = json.loads(row.details_json or "{}")
+            det.update(fields)
+            row.details_json = json.dumps(det, default=str)
+        row.updated_at = now
+        lab_controller.bump_context_revision(db, env_id)
+
+
+def execute(rt: Runtime, req: ResetRequest, *, operator_ctx=None) -> dict:
+    """Durable 11-stage lab reset executed through LabController reservation & OperationIntent journaling."""
+    import secrets
+    from ..models import LabRecoveryRow, LabResetRow, OperationIntentRow, WorkflowAuthorizationRow, WorkflowPreviewRow
+    from . import lab_controller, report_service, scenario_workspace
+    from .workflow_models import initial_reset_stage_states
+
     if not req.acknowledge:
         raise bad_request("acknowledgement_required", "explicit acknowledgement is required to reset the lab")
-    with rt.exclusive("lab_reset.execute"):
-        env = rt.environment(fresh=True)
-        sessions = known_sessions()
-        active = _active_run_summary()
-        # Executes exactly the approved, stored operations - only if the lab, session context and active run are unchanged.
-        ops, frozen = load_frozen("reset_preview", "lab", req.operation_token, env, sessions,
-                                  {"active_run": active["run_id"] if active else None, "account": rt.lab.account_id}, req.approved_by)
-        reactivate = bool(frozen.get("reactivate_keys"))
-        if req.reactivate_keys != reactivate:
-            raise ServiceError(409, "preview_mismatch", "reactivate_keys differs from the approved preview; preview again")
-        dry = rt.settings.dry_run and not rt.settings.is_fixture
-        results = apply_restoration(rt, env, ops, req.approved_by, dry)
-        if dry:
-            return {"status": "DRY_RUN", "results": results, "baseline_verified": None, "configuration_restored": "UNKNOWN",
-                    "known_sessions_contained": "UNKNOWN", "legitimate_services_verified": "UNKNOWN", "residual_differences": [],
-                    "remaining_differences": [], "warnings": ["Dry run: no AWS configuration changed; the active run is not archived."],
-                    "archived_run": None, "active_scenario_cleared": False, "environment_revision": environment_revision(env),
-                    "op_digest": frozen["op_digest"]}
-        from . import scenario_workspace
+    env_id = rt.settings.environment_id
+    if not rt.settings.is_fixture and rt.settings.dry_run:
+        raise ServiceError(
+            409,
+            "dry_run_blocked",
+            "AEGIS_DRY_RUN=true fails closed in Live AWS mode; set AEGIS_DRY_RUN=false before resetting real AWS resources.",
+        )
 
+    idem_key = req.idempotency_key or f"reset-{secrets.token_hex(12)}"
+    digest_payload = {
+        "mode": rt.settings.mode,
+        "reactivate_keys": req.reactivate_keys,
+        "coordinate_active_workflow": req.coordinate_active_workflow,
+        "approved_by": req.approved_by,
+        "operation_token_present": bool(req.operation_token),
+    }
+
+    with session_scope() as db:
+        cached = lab_controller.reserve_idempotent(db, env_id, "lab_reset", idem_key, digest_payload)
+        if cached is not None:
+            return cached
+
+    reset_id = f"rst-{secrets.token_hex(12)}"
+
+    # Coordinate/acquire workflow reservation cleanly!
+    coordinated_wf_id = None
+    if req.coordinate_active_workflow:
+        fencing_token, coordinated_wf_id = lab_controller.coordinate_workflow_for_reset(rt, reset_id)
+    else:
+        with session_scope() as db:
+            fencing_token = lab_controller.acquire_workflow_reservation(db, env_id, "reset", reset_id, holder_id="lab-reset")
+
+    try:
+        with session_scope() as db:
+            stages = initial_reset_stage_states()
+            now_iso = utcnow().isoformat()
+            stages["PREVIEW"]["status"] = "COMPLETED"
+            stages["PREVIEW"]["started_at"] = now_iso
+            stages["PREVIEW"]["finished_at"] = now_iso
+            stages["ACQUIRING_OWNERSHIP"]["status"] = "COMPLETED"
+            stages["ACQUIRING_OWNERSHIP"]["started_at"] = now_iso
+            stages["ACQUIRING_OWNERSHIP"]["finished_at"] = now_iso
+            stages["AUTHORIZATION"]["status"] = "RUNNING"
+            stages["AUTHORIZATION"]["started_at"] = now_iso
+            db.add(
+                LabResetRow(
+                    id=reset_id,
+                    environment_id=env_id,
+                    idempotency_key=idem_key,
+                    request_digest=lab_controller.request_digest(digest_payload),
+                    stage="AUTHORIZATION",
+                    stage_states_json=json.dumps(stages),
+                    status="RUNNING",
+                    coordinated_workflow_id=coordinated_wf_id,
+                    fencing_token=fencing_token,
+                    created_at=utcnow(),
+                    updated_at=utcnow(),
+                )
+            )
+            lab_controller.bump_context_revision(db, env_id)
+
+        if coordinated_wf_id:
+            lab_controller.finalize_report_stages(rt, coordinated_wf_id)
+
+        env = rt.environment(fresh=True)
+        sessions = known_sessions(environment_id=env_id)
+        active = _active_run_summary(env_id)
+
+        if req.operation_token:
+            ops, frozen = load_frozen(
+                "reset_preview", "lab", req.operation_token, env, sessions,
+                {"active_run": active["run_id"] if active else None, "account": rt.lab.account_id},
+                req.approved_by,
+            )
+            reactivate = bool(frozen.get("reactivate_keys"))
+            if req.reactivate_keys != reactivate:
+                raise ServiceError(409, "preview_mismatch", "reactivate_keys differs from the approved preview; preview again")
+            op_digest = frozen["op_digest"]
+        else:
+            reactivate = req.reactivate_keys
+            ops, _notes = restoration_plan(env, rt.lab, reactivate, sessions, cutoff=utcnow())
+            op_digest = ops_digest(ops)
+
+        _advance_reset_stage(env_id, reset_id, "RESTORING")
+
+        with lab_controller.short_mutation_lock(rt, "reset", reset_id, "restoring", fencing_token=fencing_token):
+            results = apply_restoration(
+                rt, env, ops, req.approved_by, dry=False,
+                owner_kind="reset", owner_id=reset_id, fencing_token=fencing_token,
+            )
+
+        _advance_reset_stage(env_id, reset_id, "REDISCOVERING", configuration_restored=bool(results_match_operations(ops, results) if ops else True))
         try:
             after = rt.environment(fresh=True)
             actual = actual_verification(rt, env, sessions)
-        except Exception as exc:  # noqa: BLE001 - discovery/verification failure after mutation: never a success
-            scenario_workspace.mark_recovery("reset", f"post-restoration discovery/verification failed: {type(exc).__name__}: {exc}")
-            return {"status": "INCOMPLETE", "results": results, "baseline_verified": False, "configuration_restored": "UNKNOWN",
-                    "known_sessions_contained": "UNKNOWN", "legitimate_services_verified": "UNKNOWN", "residual_differences": [],
-                    "remaining_differences": [], "warnings": [f"Restoration ran but the result could not be checked: {exc}"],
-                    "archived_run": None, "active_scenario_cleared": False, "op_digest": frozen["op_digest"]}
+        except Exception as exc:  # noqa: BLE001
+            scenario_workspace.mark_recovery("reset", f"post-restoration discovery/verification failed: {type(exc).__name__}: {exc}", env_id)
+            out_inc = {
+                "reset_id": reset_id, "status": "INCOMPLETE", "reset_status": "FAILED", "outcome": "RESET_INCOMPLETE",
+                "results": results, "baseline_verified": False, "configuration_restored": "UNKNOWN",
+                "known_sessions_contained": "UNKNOWN", "legitimate_services_verified": "UNKNOWN",
+                "residual_differences": [], "remaining_differences": [],
+                "warnings": [f"Restoration ran but the result could not be checked: {exc}"],
+                "archived_run": None, "active_scenario_cleared": False, "op_digest": op_digest,
+                "coordinated_workflow_id": coordinated_wf_id,
+            }
+            _advance_reset_stage(
+                env_id, reset_id, "FINALIZING", status="FAILED", outcome="RESET_INCOMPLETE",
+                baseline_verified=False, **{k: out_inc[k] for k in ("warnings", "op_digest")},
+            )
+            with session_scope() as db:
+                lab_controller.save_idempotent(db, env_id, "lab_reset", idem_key, digest_payload, reset_id, out_inc, status_code=200)
+            return out_inc
+
+        _advance_reset_stage(env_id, reset_id, "VERIFYING_CONFIGURATION")
+        _advance_reset_stage(env_id, reset_id, "VERIFYING_SESSIONS")
+        _advance_reset_stage(env_id, reset_id, "VERIFYING_SERVICES")
+
         check = verify_reset(after, rt.lab, reactivate, sessions, actual=actual, fixture=rt.settings.is_fixture)
         results_complete = results_match_operations(ops, results)
         if not results_complete:
             check["warnings"].insert(0, "Restoration results are incomplete, failed, or do not match the approved operations.")
             check["baseline_verified"] = False
-        ok = check["baseline_verified"] and results_complete
-        restored_unverified = (not ok and results_complete and check["model_verified"]
-                               and "FAIL" not in (check["actual_service_availability"], check["actual_session_containment"]))
-        status = "SUCCEEDED" if ok else ("RESTORED_UNVERIFIED" if restored_unverified else "INCOMPLETE")
+
+        ok = bool(check["baseline_verified"] and results_complete)
+        restored_unverified = bool(
+            not ok and results_complete and check["model_verified"]
+            and "FAIL" not in (check["actual_service_availability"], check["actual_session_containment"])
+        )
+
+        _advance_reset_stage(env_id, reset_id, "ARCHIVING")
         archived = None
         if ok:
-            archived = scenario_workspace.on_reset(rt, after, True)
+            archived = scenario_workspace.on_reset(rt, after, True, archive_run=True, reason="lab reset (verified baseline)")
         elif restored_unverified:
-            # Configuration restored per the model but not confirmed live: archived with that limitation stated, never as verified.
-            archived = scenario_workspace.on_reset(rt, after, True, reason="lab reset (configuration restored; live verification unavailable)")
+            # Archive honestly WITHOUT marking baseline_verified=True; persist LabRecoveryRow so next run is blocked!
+            archived = scenario_workspace.on_reset(
+                rt, after, False, archive_run=True, reason="lab reset (configuration restored; live verification unavailable)",
+            )
+            lab_controller.mark_recovery_required(
+                env_id,
+                reason="Reset restored configuration, but baseline verification could not be confirmed; run Baseline Reverify or Reset.",
+                failed_operation="reset.verify",
+                reset_id=reset_id,
+                run_id=(archived or {}).get("archived_run"),
+            )
         else:
-            scenario_workspace.mark_recovery("reset", "reset incomplete: " + "; ".join(check["warnings"][:2] or ["residual differences"]))
-        return {"status": status, "results": results, **check, "notes": [],
-                "remaining_differences": check["residual_differences"], "archived_run": archived,
-                "active_scenario_cleared": bool(archived), "environment_revision": environment_revision(after),
-                "op_digest": frozen["op_digest"]}
+            scenario_workspace.mark_recovery(
+                "reset",
+                "reset incomplete: " + "; ".join(check["warnings"][:2] or ["residual differences"]),
+                env_id,
+            )
+
+        _advance_reset_stage(env_id, reset_id, "INVALIDATING_AUTHORIZATIONS")
+        with session_scope() as db:
+            now = utcnow()
+            for auth in db.scalars(
+                select(WorkflowAuthorizationRow).where(
+                    WorkflowAuthorizationRow.environment_id == env_id,
+                    WorkflowAuthorizationRow.status == "ACTIVE",
+                )
+            ).all():
+                auth.status = "INVALIDATED"
+            for prv in db.scalars(
+                select(WorkflowPreviewRow).where(
+                    WorkflowPreviewRow.environment_id == env_id,
+                    WorkflowPreviewRow.expires_at > now,
+                )
+            ).all():
+                prv.expires_at = now
+            if ok:
+                rec = db.get(LabRecoveryRow, env_id)
+                if rec is not None:
+                    rec.required = False
+                    rec.reason = f"Cleared by verified Lab Reset ({reset_id})"
+                    rec.reset_id = reset_id
+                    rec.uncertain_intent_ids_json = "[]"
+                    rec.updated_at = now
+                for ui in db.scalars(
+                    select(OperationIntentRow).where(
+                        OperationIntentRow.environment_id == env_id,
+                        OperationIntentRow.status == "UNCERTAIN",
+                    )
+                ).all():
+                    ui.status = "RECONCILED"
+                    ui.updated_at = now
+
+        status = "SUCCEEDED" if ok else ("RESTORED_UNVERIFIED" if restored_unverified else "INCOMPLETE")
+        outcome = "RESET_VERIFIED" if ok else ("RESTORED_UNVERIFIED" if restored_unverified else "RESET_INCOMPLETE")
+        final_payload = {
+            "reset_id": reset_id,
+            "environment_id": env_id,
+            "status": status,
+            "reset_status": "COMPLETED" if ok else "FAILED",
+            "outcome": outcome,
+            "results": results,
+            **check,
+            "notes": [],
+            "remaining_differences": check["residual_differences"],
+            "archived_run": archived,
+            "active_scenario_cleared": bool(archived),
+            "coordinated_workflow_id": coordinated_wf_id,
+            "environment_revision": environment_revision(after),
+            "op_digest": op_digest,
+        }
+        _advance_reset_stage(
+            env_id, reset_id, "FINALIZING",
+            status=("COMPLETED" if ok else "FAILED"),
+            outcome=outcome,
+            configuration_restored=bool(results_complete and check["configuration_restored"] == "PASS"),
+            known_sessions_contained=(None if check["known_sessions_contained"] == "NOT_APPLICABLE" else check["known_sessions_contained"] == "PASS"),
+            legitimate_services_verified=(check["legitimate_services_verified"] == "PASS"),
+            baseline_verified=ok,
+            archived_run_id=(archived or {}).get("archived_run"),
+            active_sessions_protected=bool(sessions),
+            warnings=check["warnings"],
+            op_digest=op_digest,
+        )
+        with session_scope() as db:
+            lab_controller.save_idempotent(db, env_id, "lab_reset", idem_key, digest_payload, reset_id, final_payload, status_code=200)
+        return final_payload
+    finally:
+        with session_scope() as db:
+            lab_controller.release_workflow_reservation(db, env_id, reset_id, fencing_token=fencing_token)

@@ -13,11 +13,13 @@ IDS = ["excessive_s3_access", "risky_role_assumption", "unauthorized_lambda_perm
 
 @pytest.fixture
 def aws(settings, monkeypatch):
-    """AWS-mode app with a recording, fixture-backed adapter; scenario activity is stubbed (no boto calls)."""
+    """AWS-mode app with a recording, fixture-backed adapter and authenticated operator session."""
     from app.main import create_app
-    from app.services import scenario_service
+    from app.services import auth_service, scenario_service
 
+    auth_service.clear_rate_limits_for_tests()
     settings.mode, settings.dry_run, settings.allowed_account_id = "aws", False, "111122223333"
+    settings.operator_secret = "test-operator-secret"
     settings.verification_retries, settings.verification_backoff_seconds = 0, 0  # mocked probes: no propagation waits
     adapter = RecordingAwsLikeAdapter(settings)
 
@@ -28,6 +30,9 @@ def aws(settings, monkeypatch):
         return {"scenario_id": scenario_id, "mode": "aws", "status": "EXECUTED", "setup_results": results, "activity_results": []}
     monkeypatch.setattr(scenario_service, "run", fake_run)
     with TestClient(create_app(settings, adapter=adapter), headers={"X-AegisTwin-Client": "t"}) as c:
+        login = c.post("/api/auth/login", json={"operator_name": "test-op", "secret": "test-operator-secret"})
+        assert login.status_code == 200
+        c.headers["X-AegisTwin-CSRF"] = login.json()["csrf_token"]
         yield c, adapter
 
 
@@ -39,7 +44,7 @@ def _known_session(role="lab-analytics-role", minutes=60, sid="sess-known-1"):
 
     now = utcnow()
     with session_scope() as db:
-        db.add(IncidentRow(title="t", scenario_id=IDS[1], run_id="evidence-run", affected_identity="lab-reports-user", severity="High",
+        db.add(IncidentRow(environment_id="aws:111122223333:us-east-1", title="t", scenario_id=IDS[1], run_id="evidence-run", affected_identity="lab-reports-user", severity="High",
                            severity_score=60, status="DETECTED", mode="aws", detected_at=now, mitre_json="[]", analysis_json="{}",
                            evidence_json=json.dumps({"supporting_event_ids": [], "sessions": [{
                                "id": sid, "role_id": role, "issued_to": "lab-reports-user", "issued_at": (now - timedelta(minutes=1)).isoformat(),
@@ -324,7 +329,7 @@ def _event(eid, t, actor="lab-reports-user", targets=None, name="GetObject", **e
     data = {"event_id": eid, "event_time": t.isoformat(), "event_name": name, "event_source": "s3.amazonaws.com", "service": "S3",
             "actor_identity": actor, "target_resources": targets or [], "outcome": "success", "data_source": "live", **extra}
     with session_scope() as db:
-        db.add(EventRow(event_id=eid, event_time=t, received_at=t, event_source="s3.amazonaws.com", event_name=name, actor_identity=actor,
+        db.add(EventRow(environment_id="aws:111122223333:us-east-1", event_id=eid, event_time=t, received_at=t, event_source="s3.amazonaws.com", event_name=name, actor_identity=actor,
                         target_resource=", ".join(targets or []) or None, source_ip=None, outcome="success",
                         normalized_data_json=json.dumps(data), data_source="live"))
 
@@ -444,3 +449,31 @@ def test_duplicate_raw_cloudtrail_records_are_ignored(aws):
     first = inc.ingest_records(rt, records, "live")
     again = inc.ingest_records(rt, records, "live")
     assert first["stored"] > 0 and again["stored"] == 0 and again["duplicates"] == first["stored"]
+
+
+def test_recorded_request_id_resolves_same_second_boundary_tie(aws):
+    """An event inside BOTH runs' windows (archived S1 end and S2 start in the same CloudTrail second) with no
+    distinguishing target is ambiguous by time alone, but its requestID was recorded by S2's own controlled activity:
+    it must be attributed to S2 exactly (regression: back-to-back runs timed out waiting for evidence)."""
+    from app.database import session_scope
+    from app.models import ScenarioRunRow
+    from app.services.runtime import get_runtime
+    from app.services.scenario_workspace import on_ingest
+    from app.core.threat_intelligence import parse_time
+
+    c, _ = aws
+    runs = _two_runs(c)
+    s1_id, _, s1_end = runs[IDS[0]]
+    s2_id, _, _ = runs[IDS[1]]
+    with session_scope() as db:
+        row = db.query(ScenarioRunRow).filter(ScenarioRunRow.run_id == s2_id).one()
+        d = json.loads(row.details_json or "{}")
+        d["activity_requests"] = [{"request_id": "req-tie-0001", "event_name": "GetUser", "event_source": "iam.amazonaws.com",
+                                   "actor_identity": "lab-reports-user", "outcome": "ALLOWED"}]
+        row.details_json = json.dumps(d)
+    t = parse_time(s1_end) - timedelta(seconds=1)
+    _event("tie-without-request", t, name="GetUser", targets=[])
+    _event("tie-with-request", t, name="GetUser", targets=[], request_id="req-tie-0001")
+    on_ingest(get_runtime())
+    assert _owner("tie-without-request") is None  # still ambiguous: never guessed
+    assert _owner("tie-with-request") == s2_id

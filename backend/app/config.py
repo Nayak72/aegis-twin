@@ -66,6 +66,13 @@ class Settings:
     # exercising the internal incident engine's safety controls directly.
     legacy_incident_workflow: bool = field(default_factory=lambda: os.environ.get("AEGIS_LEGACY_INCIDENT_WORKFLOW", "").lower() in ("1", "true", "yes"))
     api_token: str = ""  # optional; when set every /api call except /api/health needs "Authorization: Bearer <token>"
+    operator_secret: str = ""  # explicit application operator session login secret (Live AWS mutations require session auth)
+    session_ttl_seconds: int = 3600
+    cookie_secure: bool | None = None
+    org_read_profile: str | None = None  # optional Organizations read-only profile (validated against org + lab account)
+    # Optional authorized organization ID; when set, an org read profile from any other organization is rejected.
+    expected_org_id: str | None = None
+    legacy_database_path: Path | None = None
     event_poll_enabled: bool = True
     correlation_window_seconds: int = 60
     abnormal_request_threshold: int = 10
@@ -96,6 +103,39 @@ class Settings:
     def is_fixture(self) -> bool:
         return self.mode == "fixture"
 
+    @property
+    def mode_label(self) -> str:
+        return "Fixture" if self.mode == "fixture" else "Live AWS"
+
+    @property
+    def environment_id(self) -> str:
+        if self.mode == "fixture":
+            return "fixture:local"
+        return f"aws:{self.allowed_account_id}:{self.aws_region}"
+
+    @property
+    def effective_operator_secret(self) -> str:
+        return self.operator_secret or self.api_token
+
+    @property
+    def operator_auth_method(self) -> str:
+        if self.operator_secret:
+            return "shared_operator_secret"
+        if self.api_token:
+            return "shared_api_token_secret"
+        return "unconfigured"
+
+    @property
+    def operator_auth_configured(self) -> bool:
+        return bool(self.effective_operator_secret)
+
+    def should_use_secure_cookie(self, request_scheme: str | None = None) -> bool:
+        if self.cookie_secure is not None:
+            return self.cookie_secure
+        if request_scheme == "https" or self.frontend_url.lower().startswith("https://"):
+            return True
+        return False
+
     def validate(self) -> None:
         if self.mode not in {"fixture", "aws"}:
             raise ConfigError(f"AEGIS_MODE must be 'fixture' or 'aws', got {self.mode!r}")
@@ -121,10 +161,15 @@ class Settings:
     def public_dict(self) -> dict:
         return {
             "mode": self.mode,
+            "mode_label": self.mode_label,
+            "environment_id": self.environment_id,
             "region": self.aws_region,
             "dry_run": self.dry_run,
+            "dry_run_blocked": self.mode == "aws" and self.dry_run,
             "require_approval": self.require_approval,
             "allowed_account_configured": bool(self.allowed_account_id),
+            "operator_auth_configured": self.operator_auth_configured,
+            "org_read_profile_configured": bool(self.org_read_profile),
             "event_poll_enabled": self.event_poll_enabled,
             "correlation_window_seconds": self.correlation_window_seconds,
             "abnormal_request_threshold": self.abnormal_request_threshold,
@@ -134,12 +179,24 @@ class Settings:
 def load_settings(env_file: Path | None = None) -> Settings:
     load_dotenv(env_file or REPO_ROOT / ".env", override=False)
     e = os.environ.get
-    db_url = e("DATABASE_URL", "sqlite:///./aegistwin.db")
+    mode = (e("AEGIS_MODE", "fixture") or "fixture").strip().lower()
+    raw_db_url = (e("DATABASE_URL", "") or "").strip()
+    legacy_db: Path | None = None
+    default_legacy = (REPO_ROOT / "backend" / "aegistwin.db").resolve()
+    if not raw_db_url or raw_db_url == "sqlite:///./aegistwin.db":
+        db_name = "aegistwin_fixture.db" if mode == "fixture" else "aegistwin_aws.db"
+        db_url = f"sqlite:///./{db_name}"
+        if default_legacy.exists():
+            legacy_db = default_legacy
+    else:
+        db_url = raw_db_url
     if db_url.startswith("sqlite:///./"):
         db_url = "sqlite:///" + str((REPO_ROOT / "backend" / db_url[len("sqlite:///./"):]).resolve()).replace("\\", "/")
+    raw_cookie_sec = e("AEGIS_COOKIE_SECURE")
+    cookie_sec = None if (raw_cookie_sec is None or raw_cookie_sec == "") else _bool(raw_cookie_sec, False)
     s = Settings(
         app_name=e("APP_NAME", "AegisTwin"),
-        mode=(e("AEGIS_MODE", "fixture") or "fixture").strip().lower(),
+        mode=mode,
         aws_region=e("AWS_REGION", "us-east-1"),
         aws_profile=e("AWS_PROFILE") or None,
         allowed_account_id=(e("AEGIS_ALLOWED_ACCOUNT_ID", "") or "").strip(),
@@ -160,6 +217,12 @@ def load_settings(env_file: Path | None = None) -> Settings:
         database_url=db_url,
         frontend_url=e("FRONTEND_URL", "http://localhost:5173"),
         api_token=e("AEGIS_API_TOKEN", "") or "",
+        operator_secret=e("AEGIS_OPERATOR_SECRET", "") or "",
+        session_ttl_seconds=int(e("AEGIS_SESSION_TTL_SECONDS", "3600")),
+        cookie_secure=cookie_sec,
+        org_read_profile=e("AEGIS_ORG_READ_PROFILE") or None,
+        expected_org_id=e("AEGIS_EXPECTED_ORG_ID") or None,
+        legacy_database_path=legacy_db,
         event_poll_enabled=_bool(e("EVENT_POLL_ENABLED"), True),
         correlation_window_seconds=int(e("THREAT_CORRELATION_WINDOW_SECONDS", "60")),
         abnormal_request_threshold=int(e("ABNORMAL_REQUEST_THRESHOLD", "10")),

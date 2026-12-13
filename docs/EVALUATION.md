@@ -5,7 +5,10 @@ AegisTwin has exactly **four controlled scenarios**. Everything below the contai
 
 `scripts/run_evaluation.py` runs everything end-to-end through the HTTP API; every case uses an isolated temporary database and fixture lab state. Labels are **case-level** (one labelled case = one expected outcome); event-level labels are not mixed in.
 
-1. **Containment cases** – the four controlled scenarios: run → detection → analysis → simulation → approval of the *recommended* strategy → execution → verification → lab reset (baseline re-checked).
+1. **Containment cases** – the four controlled scenarios, each run as **one universal Fixture workflow**
+   (`POST /api/scenarios/{id}/execute`): baseline restoration and verification → activation → detection → analysis →
+   simulation → selection of the lowest-score eligible complete strategy → revalidated authorization → execution →
+   verification → immutable report, then an 11-stage Lab Reset (baseline re-checked).
 2. **Detection robustness cases** (plus seeded randomized variants of every scenario and of normal activity) – normal activity, out-of-order delivery (role-session events before their `AssumeRole`), duplicate delivery, scenario events interleaved with normal traffic, an expected operation from an unseen network, an expected operation from IOC-listed infrastructure, a burst exactly at the normal limit, and an expected operation that was denied once.
 3. **R06 sensitivity sweep** – 2…12 Document Service invocations within 45 s (normal limit 5 per 60 s).
 
@@ -18,7 +21,21 @@ AegisTwin has exactly **four controlled scenarios**. Everything below the contai
 - **Prediction agreement** = actual residual critical assets and actual broken services equal the predicted ones.
 - **Partial alternatives** = applicable executable strategies that would *not* fully contain the incident.
 
-## Measured fixture results
+## Latest run (13 Dec 2026, universal workflow)
+Detection summary unchanged: 46 labelled cases (34 seeded randomized) – TP=33, FP=0, TN=13, FN=0; precision 1.0, recall
+1.0, FPR 0.0; average measured processing latency 103.1 ms; first detecting R06 burst = 6.
+
+| case | workflow | critical before → after | predicted / actual D | verification | prediction | reset |
+|---|---|---|---|---|---|---|
+| scenario_1 | COMPLETED / CONTAINED | 1 → 0 | 0% / 0% | PASS | PASS | RESET_VERIFIED |
+| scenario_2 | COMPLETED / CONTAINED | 1 → 0 | 0% / 0% | PASS | PASS | RESET_VERIFIED |
+| scenario_3 | COMPLETED / CONTAINED | 2 → 0 | 0% / 0% | PASS | PASS | RESET_VERIFIED |
+| scenario_4 | COMPLETED / CONTAINED_WITH_DISRUPTION | 2 → 0 | 80% / 80% | PASS (availability FAIL) | PASS | RESET_VERIFIED |
+
+Full rows: `reports/evaluation/evaluation_results.{json,csv}`. The earlier table below (1 Dec) predates the universal
+workflow and is kept for comparison.
+
+## Measured fixture results (1 Dec 2026, manual step pipeline)
 Generated 2026-12-01T10:51:25.333335+00:00 (fixture mode).
 
 **Detection summary:** 46 labelled cases (34 of them seeded randomized variants) – TP=33, FP=0, TN=13, FN=0; precision=1.0, recall=1.0, FPR=0.0; average measured processing latency 14.1 ms.

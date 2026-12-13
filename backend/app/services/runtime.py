@@ -34,7 +34,7 @@ class Runtime:
         self._op_owner: int | None = None
         self._op_depth = 0
         self.current_operation: dict | None = None
-        # Process-local workflow lease: prevents another thread's mutations between stages without holding the
+        # Process-local thread guard (inside the persisted LabWorkflowReservationRow): blocks other threads between stages without holding the
         # operation lock during evidence waits. Evidence ingestion and read-only discovery do not use this lease.
         self._workflow_owner: int | None = None
         self._workflow_depth = 0
@@ -54,11 +54,27 @@ class Runtime:
         self.log_poller = None
         # (action, resource ARN) pairs AWS's policy simulator reported as denied by organization SCPs. Used when the
         # account cannot read its SCPs directly, so the model still respects the guardrails AWS actually enforces.
-        self.scp_denials: set[tuple[str, str]] = set()
-        self.guardrail_cache: dict[str, dict] = {}  # environment revision -> guardrail sweep result
+        self._scp_denials_by_env: dict[str, set[tuple[str, str]]] = {}
+        self._guardrail_cache_by_env: dict[str, dict[str, dict]] = {}
         self.learned_networks: set[str] = set()  # auto mode: operator networks learned from CloudTrail
         self.learned_networks_loaded = False
         self.monitor_not_before = None  # fresh database: ignore live history from before the first start
+
+    @property
+    def scp_denials(self) -> set[tuple[str, str]]:
+        return self._scp_denials_by_env.setdefault(self.settings.environment_id, set())
+
+    @scp_denials.setter
+    def scp_denials(self, value: set[tuple[str, str]]) -> None:
+        self._scp_denials_by_env[self.settings.environment_id] = set(value)
+
+    @property
+    def guardrail_cache(self) -> dict[str, dict]:
+        return self._guardrail_cache_by_env.setdefault(self.settings.environment_id, {})
+
+    @guardrail_cache.setter
+    def guardrail_cache(self, value: dict[str, dict]) -> None:
+        self._guardrail_cache_by_env[self.settings.environment_id] = dict(value)
 
     @contextmanager
     def exclusive(self, operation: str):
@@ -224,23 +240,35 @@ class Runtime:
         }
 
     def execution_mode(self, env=None) -> dict:
-        """One explicit execution-mode value for the UI: fixture | aws_dry_run | aws_live | aws_disconnected."""
-        if self.settings.is_fixture:
-            return {"id": "fixture", "label": "Fixture mode", "changes_aws": False,
-                    "detail": "Simulated lab state and recorded CloudTrail-format events; nothing in AWS is touched."}
+        """Strictly two canonical execution modes: 'fixture' (Fixture) or 'aws' (Live AWS)."""
         env = env if env is not None else self._env
-        if env is None or self.last_discovery_error is not None:
-            return {"id": "aws_disconnected", "label": "AWS disconnected", "changes_aws": False,
-                    "detail": "AWS discovery is failing; no operation can be verified or executed until it recovers."}
+        if self.settings.is_fixture:
+            return {
+                "id": "fixture",
+                "label": "Fixture",
+                "changes_aws": False,
+                "aws_connection": "not_applicable",
+                "dry_run_blocked": False,
+                "detail": "Offline simulated lab state and fixture events; zero AWS calls or credentials used.",
+            }
+        disconnected = env is None or self.last_discovery_error is not None
         ident = self.identity_status()
-        if ident.get("status") in ("FAIL", "UNKNOWN") and ident.get("checked"):
-            return {"id": "aws_disconnected", "label": "AWS identity not validated", "changes_aws": False,
-                    "detail": ident.get("detail") or "operator identity validation failed; live operations are blocked"}
-        if self.settings.dry_run:
-            return {"id": "aws_dry_run", "label": "AWS connected · dry run", "changes_aws": False,
-                    "detail": "AEGIS_DRY_RUN=true: live operations are previewed only; rehearsals use a separate simulated model. No AWS configuration is changed."}
-        return {"id": "aws_live", "label": "AWS connected · live execution", "changes_aws": True,
-                "detail": "Approved operations change real lab configuration in the allowlisted AWS account."}
+        id_failed = ident.get("status") in ("FAIL", "UNKNOWN") and ident.get("checked")
+        dry_blocked = bool(self.settings.dry_run)
+        if disconnected or id_failed:
+            detail = "AWS discovery or principal validation is unavailable; execution is blocked until connection recovers."
+        elif dry_blocked:
+            detail = "AEGIS_DRY_RUN=true fails closed in Live AWS mode; set AEGIS_DRY_RUN=false after verifying safety setup."
+        else:
+            detail = "Authorized operations change real lab configuration in the allowlisted AWS account."
+        return {
+            "id": "aws",
+            "label": "Live AWS",
+            "changes_aws": not (disconnected or id_failed or dry_blocked),
+            "aws_connection": "disconnected" if (disconnected or id_failed) else "connected",
+            "dry_run_blocked": dry_blocked,
+            "detail": detail,
+        }
 
     def identity_status(self) -> dict:
         """Cached operator-identity validation (refreshed by monitoring health / live gates); never credentials."""

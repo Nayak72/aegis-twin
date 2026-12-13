@@ -6,7 +6,19 @@ AegisTwin is an engineering lab prototype for *Cloud Security* and *Threat Intel
 
 It runs completely offline in **fixture mode** (default, no AWS account or credentials). **AWS mode** uses the same analysis code against a Terraform-provisioned lab account.
 
-> Status: fixture mode complete and tested (174 automated tests). AWS adapters are tested with mocked AWS APIs and against a live lab account (one controlled scenario so far) – see [docs/EVALUATION.md](docs/EVALUATION.md) and [docs/AWS_SETUP.md](docs/AWS_SETUP.md).
+> Status (13 Dec 2026): one **universal workflow** runs every scenario end to end in exactly two modes, Fixture and
+> Live AWS. All four scenarios pass in Fixture mode and against a **mocked** Live AWS backend (backend + browser
+> suites). Genuine Live AWS execution is currently **blocked** by unreadable Organizations guardrails, missing operator
+> read permissions and an unset operator secret — see [docs/LIVE_AWS_VALIDATION.md](docs/LIVE_AWS_VALIDATION.md) and
+> [docs/IMPLEMENTATION_REPORT.md](docs/IMPLEMENTATION_REPORT.md).
+
+**How it runs:** pick a scenario and press *Run scenario* (header, any page, or Overview). A central LabController
+reserves the lab and the workflow runs every applicable stage automatically — validate environment → (authorize,
+Live AWS) → restore and verify baseline → archive previous run → activate → wait for evidence → detect → analyze →
+simulate → select strategy → revalidate authorization → contain → verify → immutable report. It pauses only for real
+CloudTrail evidence or a containment outside the envelope you authorized. All seven pages follow the same workflow via
+`GET /api/lab/context`; Lab Reset, Rollback and read-only Baseline Reverify are always available under the same
+ownership rules.
 
 ## Key features
 - Security digital twin (NetworkX) of IAM users/roles, S3, DynamoDB, Lambda, role sessions and application dependencies
@@ -20,7 +32,7 @@ It runs completely offline in **fixture mode** (default, no AWS account or crede
 - Verification by fresh discovery + controlled-identity probes; PASS / FAIL / UNKNOWN / NOT_APPLICABLE; predicted vs actual disruption
 - Rollback, allowlisted lab reset, JSON / HTML incident reports, CSV evaluation export
 - Local API guard (custom-header CSRF protection, optional bearer token injected by the dev proxy)
-- Six-page React dashboard (Overview, Cloud Twin, Threat Intelligence, Simulator, Remediation & Verification, Reports)
+- Seven-page React dashboard (Overview, Cloud Twin, Threat Intelligence, Attack Analysis, Containment Simulator, Remediation, Reports) synchronized by one authoritative lab context
 
 ## Architecture
 ```text
@@ -59,15 +71,18 @@ Fixture lab state lives in `data/runtime/fixture_state.json` (recreated from `da
 
 ## Testing
 ```bash
-cd backend && .venv/Scripts/python -m pytest -q        # 252 tests (fixture + mocked AWS), no credentials, no network
-cd frontend && npm ci && npm test && npm run build     # 27 Vitest/RTL tests + production build (fonts are bundled: works offline)
-python scripts/run_evaluation.py                       # 46 labelled cases (incl. 34 randomized) + R06 sweep
+cd backend && .venv/Scripts/python -m pytest -q        # backend suite (fixture + mocked AWS), no credentials, no network
+cd frontend && npm ci && npm test && npm run build     # Vitest/RTL tests + production build (fonts are bundled: works offline)
+cd frontend && npm run e2e                             # Playwright (system Chrome): fixture + mocked-AWS browser suites
+python scripts/run_evaluation.py                       # universal-workflow containment cases + 46 labelled detection cases
 python scripts/generate_fixtures.py                    # regenerate fixture baseline/scenarios/events (deterministic)
 ```
-Real AWS integration tests are intentionally not part of the suite and never run automatically.
+Real AWS integration tests are intentionally not part of the suite and never run automatically. The `aws-mock`
+Playwright project and `test_phase7_mocked_aws_e2e.py` use an injected test adapter: they are integration tests, not
+Live AWS validation. Current counts and results: [docs/IMPLEMENTATION_REPORT.md](docs/IMPLEMENTATION_REPORT.md).
 
 ## AWS integration (human-supervised)
-See [docs/AWS_SETUP.md](docs/AWS_SETUP.md): dedicated lab account, named profiles, `terraform plan` review, approval, `terraform apply`, `scripts/configure_aws.py`, then `AEGIS_MODE=aws` with `AEGIS_DRY_RUN=true` first. Terraform commands:
+Step-by-step Live AWS guide: [docs/LIVE_AWS_RUNBOOK.md](docs/LIVE_AWS_RUNBOOK.md). Provisioning reference: [docs/AWS_SETUP.md](docs/AWS_SETUP.md): dedicated lab account, named profiles, `terraform plan` review, approval, `terraform apply`, `scripts/configure_aws.py`, then `AEGIS_MODE=aws` with `AEGIS_OPERATOR_SECRET` set (operator sign-in) and an Organizations read path; `AEGIS_DRY_RUN=true` blocks every live mutation (fail-closed guard). Terraform commands:
 ```bash
 cd terraform
 terraform init && terraform fmt -check && terraform validate

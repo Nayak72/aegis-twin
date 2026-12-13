@@ -17,10 +17,11 @@ from datetime import datetime
 from fnmatch import fnmatchcase
 from typing import Any, Iterable
 
-from ..schemas import Identity, Policy
+from ..schemas import Identity, OrganizationalLevel, Policy
 
 ALLOW, DENY, IMPLICIT_DENY, UNKNOWN = "ALLOW", "DENY", "IMPLICIT_DENY", "UNKNOWN"
 SUPPORTED_KEYS = {"Sid", "Effect", "Action", "Resource", "Condition"}
+RCP_SUPPORTED_SERVICES = frozenset({"s3", "sts", "kms", "sqs", "secretsmanager"})
 
 
 def as_list(value: Any) -> list:
@@ -65,13 +66,17 @@ def _context_value(key: str, context: dict):
     """Resolve a condition key from the evaluation context. Returns (present, value) or raises _Unresolvable."""
     k = key.lower()
     simple = {"aws:tokenissuetime": "token_issue_time", "aws:principalarn": "principal_arn", "aws:principalaccount": "account_id",
-              "aws:resourceaccount": "account_id", "aws:requestedregion": "region", "aws:principaltype": "principal_type",
-              "aws:username": "username", "aws:userid": "userid"}
+              "aws:resourceaccount": "resource_account_id", "aws:requestedregion": "region", "aws:principaltype": "principal_type",
+              "aws:username": "username", "aws:userid": "userid", "aws:principalorgid": "principal_org_id",
+              "aws:resourceorgid": "resource_org_id"}
     if k == "aws:securetransport":
         return True, context.get("secure_transport", True)
     if k == "aws:tokenissuetime":
         # Absent for long-term access keys and for sessions that would be issued in the future (new assumptions).
         v = context.get("token_issue_time")
+        return v is not None, v
+    if k == "aws:resourceaccount" and "resource_account_id" not in context and "account_id" in context:
+        v = context["account_id"]
         return v is not None, v
     if k in simple:
         if simple[k] not in context:
@@ -331,9 +336,10 @@ RESOURCE_STMT_KEYS = {"Sid", "Effect", "Principal", "Action", "Resource", "Condi
 class Principal:
     """Who is asking.
 
-    kind: "user" | "role" | "session". For a session, arn/policies/boundary are the role's, session_arn is the
-    assumed-role ARN and session_policy (if the AssumeRole call passed one) further limits the session.
-    scps: service control policies observed at one account level; inherited levels are not represented here.
+    kind: "user" | "role" | "session" | "external".
+    scp_levels: principal-account organizational hierarchy (Root -> OU -> Account) for hierarchical SCP evaluation.
+    scps: legacy/flat account-level SCP list (wrapped cleanly if scp_levels is omitted).
+    resource_org_levels: default resource-owner account hierarchy for RCP evaluation (never treated as principal SCPs).
     """
     arn: str
     policies: list[Policy]
@@ -343,6 +349,14 @@ class Principal:
     session_arn: str | None = None
     session_policy: Policy | None = None
     scps: list[Policy] = field(default_factory=list)
+    scp_levels: list[OrganizationalLevel] = field(default_factory=list)
+    resource_org_levels: list[OrganizationalLevel] = field(default_factory=list)
+    service_linked_role: bool = False
+    is_management_account: bool | None = None
+    resource_owner_is_management_account: bool | None = None
+    scp_enabled: bool | None = None
+    rcp_enabled: bool | None = None
+    guardrail_visibility: str = "complete"
 
 
 def principal_for(identity: Identity, context: dict | None = None, env=None, session=None) -> Principal:
@@ -354,6 +368,9 @@ def principal_for(identity: Identity, context: dict | None = None, env=None, ses
         ctx["username"] = identity.name
     if env is not None:
         ctx["region"] = env.region
+        if getattr(env, "org_id", None):
+            ctx["principal_org_id"] = env.org_id
+            ctx["resource_org_id"] = env.org_id
     ctx.update(context or {})
     kind = "user" if identity.type == "IAM_USER" else ("session" if session is not None or "token_issue_time" in ctx else "role")
     session_arn = None
@@ -361,8 +378,27 @@ def principal_for(identity: Identity, context: dict | None = None, env=None, ses
     if session is not None:
         session_arn = f"arn:aws:sts::{account}:assumed-role/{identity.name}/{session.session_name or session.id}"
         session_policy = Policy(name=f"session-policy:{session.id}", document=session.session_policy) if session.session_policy else None
-    return Principal(identity.arn, identity.policies, identity.permissions_boundary, ctx, kind, session_arn, session_policy,
-                     list(getattr(env, "scps", []) or []) if env is not None else [])
+    is_slr = bool(getattr(identity, "service_linked_role", False)) or ":role/aws-service-role/" in identity.arn
+    org_levels = list(getattr(env, "org_levels", []) or []) if env is not None else []
+    res_org_levels = list(getattr(env, "resource_org_levels", []) or org_levels) if env is not None else []
+    return Principal(
+        identity.arn,
+        identity.policies,
+        identity.permissions_boundary,
+        ctx,
+        kind,
+        session_arn,
+        session_policy,
+        list(getattr(env, "scps", []) or []) if env is not None else [],
+        scp_levels=org_levels,
+        resource_org_levels=res_org_levels,
+        service_linked_role=is_slr,
+        is_management_account=getattr(env, "is_management_account", None) if env is not None else None,
+        resource_owner_is_management_account=getattr(env, "is_management_account", None) if env is not None else None,
+        scp_enabled=getattr(env, "scp_enabled", None) if env is not None else None,
+        rcp_enabled=getattr(env, "rcp_enabled", None) if env is not None else None,
+        guardrail_visibility=getattr(env, "guardrail_visibility", "complete") if env is not None else "complete",
+    )
 
 
 def _principal_matches(stmt_principal, principal: Principal, account_id: str, effect: str) -> str:
@@ -430,27 +466,201 @@ def evaluate_resource_policy(doc: dict | None, label: str, principal: Principal,
     return d
 
 
-def authorize(principal: Principal, action: str, resource: str, resource_policy: dict | None = None,
-              resource_label: str = "resource-policy", account_id: str = "", resource_tags: dict | None = None) -> Decision:
-    """Same-account AWS policy evaluation for the supported model.
+def _evaluate_hierarchical_scp(principal: Principal, action: str, resource: str, ctx: dict) -> Decision | None:
+    """Evaluate SCPs strictly against the principal's account hierarchy (Root -> OU -> Account).
 
-    1. Explicit Deny in any SCP, identity policy, boundary, session policy or resource policy -> DENY.
-    2. Observed same-level SCPs (if any) must collectively allow. Missing inherited levels remain uncertain.
-    3. Allowed by an identity-policy Allow that the boundary and (for sessions) the session policy also allow, OR by a
-       resource-policy grant. Grants naming a user ARN or a role-session ARN are not limited by the boundary / session
-       policy; grants naming a ROLE ARN are, for its sessions (AWS documented behaviour).
+    - Management account and AWS service-linked roles are exempt from SCP restrictions.
+    - External cross-account principals do not use this account's SCPs.
+    - Within each level: union of Allows (explicit Deny -> DENY).
+    - Across levels: EVERY level must Allow; any unreadable level or incomplete ancestry -> UNKNOWN.
     """
+    if principal.service_linked_role or principal.is_management_account is True or principal.kind == "external":
+        return None
+    if principal.scp_enabled is False:
+        return None
+
+    levels = list(principal.scp_levels)
+    if not levels and principal.scps:
+        levels = [OrganizationalLevel(level_type="account", target_id="account", policies=principal.scps)]
+    if not levels:
+        return None
+
+    deny_refs: list[str] = []
+    unknown_refs: list[str] = []
+    allow_refs: list[str] = []
+    any_implicit_deny = False
+
+    for lvl in levels:
+        if not lvl.scp_readable or not lvl.ancestry_complete:
+            unknown_refs.append(f"scp:{lvl.level_type}:{lvl.target_id}:incomplete")
+            continue
+        if not lvl.policies:
+            # No SCP policies attached at an inspected level -> fails to grant an SCP allow
+            any_implicit_deny = True
+            continue
+        dec = evaluate(lvl.policies, action, resource, ctx)
+        if dec.deny_refs:
+            deny_refs.extend(dec.deny_refs)
+        elif dec.result == UNKNOWN:
+            unknown_refs.extend(dec.unknown_refs)
+        elif dec.result == ALLOW:
+            allow_refs.extend(dec.allow_refs)
+        else:
+            any_implicit_deny = True
+
+    if deny_refs:
+        return Decision(DENY, deny_refs=deny_refs, unknown_refs=unknown_refs)
+    if any_implicit_deny:
+        return Decision(IMPLICIT_DENY, unknown_refs=unknown_refs)
+    if unknown_refs:
+        return Decision(UNKNOWN, unknown_refs=unknown_refs)
+    return Decision(ALLOW, allow_refs=allow_refs)
+
+
+def _evaluate_rcp_statement(doc: dict | None, label: str, principal: Principal, account_id: str, action: str, resource: str, ctx: dict) -> Decision:
+    """Evaluate a single Resource Control Policy statement list (requires Principal: '*' or {'AWS': '*'})."""
+    d = Decision(IMPLICIT_DENY)
+    for idx, stmt in enumerate(as_list((doc or {}).get("Statement"))):
+        ref = f"{label}#{stmt.get('Sid') or idx}"
+        if set(stmt) - RESOURCE_STMT_KEYS:
+            if _action_match(as_list(stmt.get("Action")) or ["*"], action) or "NotAction" in stmt:
+                d.unknown_refs.append(ref)
+            continue
+        sp = stmt.get("Principal")
+        principal_all = sp == "*" or (isinstance(sp, dict) and "*" in as_list(sp.get("AWS")))
+        if not principal_all:
+            # AWS RCPs only permit "*" in Principal; unknown shapes stay UNKNOWN
+            d.unknown_refs.append(ref)
+            continue
+        if not _action_match(as_list(stmt.get("Action")), action):
+            continue
+        rstate = _resource_state(as_list(stmt.get("Resource")), resource, ctx)
+        if rstate == "nomatch":
+            continue
+        if rstate == "unknown":
+            d.unknown_refs.append(ref)
+            continue
+        cond = _condition_state(stmt.get("Condition") or {}, ctx)
+        if cond == "false":
+            continue
+        if cond == "unknown":
+            d.unknown_refs.append(ref)
+            continue
+        if stmt.get("Effect") == "Deny":
+            d.deny_refs.append(ref)
+        else:
+            d.allow_refs.append(ref)
+    d.result = DENY if d.deny_refs else UNKNOWN if d.unknown_refs else ALLOW if d.allow_refs else IMPLICIT_DENY
+    return d
+
+
+def _evaluate_hierarchical_rcp(
+    principal: Principal,
+    action: str,
+    resource: str,
+    ctx: dict,
+    *,
+    resource_org_levels: list[OrganizationalLevel] | None = None,
+    resource_owner_is_management_account: bool | None = None,
+    rcp_enabled: bool | None = None,
+    account_id: str = "",
+) -> Decision | None:
+    """Evaluate RCPs strictly against the resource-owner account hierarchy (never principal-attached!).
+
+    Applies strictly to RCP-supported services (S3, STS, KMS, SQS, Secrets Manager). Management account
+    resources are exempt; within each level union of Allows, across levels every level must Allow.
+    """
+    service = action.split(":", 1)[0].lower() if ":" in action else ""
+    if service not in RCP_SUPPORTED_SERVICES:
+        return None
+    eff_mgmt = principal.resource_owner_is_management_account if resource_owner_is_management_account is None else resource_owner_is_management_account
+    if eff_mgmt is True:
+        return None
+    eff_rcp_enabled = principal.rcp_enabled if rcp_enabled is None else rcp_enabled
+    if eff_rcp_enabled is False:
+        return None
+    levels = list(resource_org_levels if resource_org_levels is not None else principal.resource_org_levels)
+    if not levels:
+        # Unknown resource org levels while RCPs are explicitly enabled -> uncertain
+        if eff_rcp_enabled is True:
+            return Decision(UNKNOWN, unknown_refs=["rcp:hierarchy:unavailable"])
+        return None
+    # Only enforce if at least one level carries RCP policies, has unreadable/incomplete RCP state, or rcp_enabled is True
+    has_any_rcp = eff_rcp_enabled is True or any(lvl.rcp_policies or not lvl.rcp_readable or not lvl.ancestry_complete for lvl in levels)
+    if not has_any_rcp:
+        return None
+
+    deny_refs: list[str] = []
+    unknown_refs: list[str] = []
+    allow_refs: list[str] = []
+    any_implicit_deny = False
+
+    for lvl in levels:
+        if not lvl.rcp_readable or not lvl.ancestry_complete:
+            unknown_refs.append(f"rcp:{lvl.level_type}:{lvl.target_id}:incomplete")
+            continue
+        if not lvl.rcp_policies:
+            any_implicit_deny = True
+            continue
+        level_decs = [_evaluate_rcp_statement(p.document, p.name, principal, account_id, action, resource, ctx) for p in lvl.rcp_policies]
+        lvl_denies = [r for d in level_decs for r in d.deny_refs]
+        lvl_unk = [r for d in level_decs for r in d.unknown_refs]
+        lvl_allows = [r for d in level_decs for r in d.allow_refs]
+        if lvl_denies:
+            deny_refs.extend(lvl_denies)
+        if lvl_unk:
+            unknown_refs.extend(lvl_unk)
+        if lvl_allows and not lvl_denies and not lvl_unk:
+            allow_refs.extend(lvl_allows)
+        elif not lvl_denies and not lvl_unk and not lvl_allows:
+            any_implicit_deny = True
+
+    if deny_refs:
+        return Decision(DENY, deny_refs=deny_refs, unknown_refs=unknown_refs)
+    if any_implicit_deny:
+        return Decision(IMPLICIT_DENY, unknown_refs=unknown_refs)
+    if unknown_refs:
+        return Decision(UNKNOWN, unknown_refs=unknown_refs)
+    return Decision(ALLOW, allow_refs=allow_refs)
+
+
+def authorize(
+    principal: Principal,
+    action: str,
+    resource: str,
+    resource_policy: dict | None = None,
+    resource_label: str = "resource-policy",
+    account_id: str = "",
+    resource_tags: dict | None = None,
+    *,
+    resource_owner_account_id: str | None = None,
+    resource_org_levels: list[OrganizationalLevel] | None = None,
+    resource_owner_is_management_account: bool | None = None,
+    rcp_enabled: bool | None = None,
+) -> Decision:
+    """AWS authorization evaluation combining identity, boundary, session, resource, principal-SCP, and resource-RCP layers."""
     ctx = dict(principal.context)
     ctx.setdefault("account_id", account_id)
+    if resource_owner_account_id:
+        ctx["resource_account_id"] = resource_owner_account_id
+    elif account_id and "resource_account_id" not in ctx:
+        ctx["resource_account_id"] = account_id
     if resource_tags is not None:
         ctx["resource_tags"] = resource_tags
     ident = evaluate(principal.policies, action, resource, ctx)
     bnd = evaluate([principal.boundary], action, resource, ctx) if principal.boundary else None
     sess = evaluate([principal.session_policy], action, resource, ctx) if principal.session_policy else None
-    scp = evaluate(principal.scps, action, resource, ctx) if principal.scps else None
+    scp = _evaluate_hierarchical_scp(principal, action, resource, ctx)
+    rcp = _evaluate_hierarchical_rcp(
+        principal, action, resource, ctx,
+        resource_org_levels=resource_org_levels,
+        resource_owner_is_management_account=resource_owner_is_management_account,
+        rcp_enabled=rcp_enabled,
+        account_id=resource_owner_account_id or account_id,
+    )
     res = evaluate_resource_policy(resource_policy, resource_label, principal, account_id, action, resource, ctx) \
         if resource_policy else Decision(IMPLICIT_DENY)
-    parts = [x for x in (ident, bnd, sess, scp, res) if x is not None]
+    parts = [x for x in (ident, bnd, sess, scp, rcp, res) if x is not None]
     out = Decision(IMPLICIT_DENY, deny_refs=[r for x in parts for r in x.deny_refs],
                    unknown_refs=[r for x in parts for r in x.unknown_refs])
     if out.deny_refs:
@@ -458,6 +668,9 @@ def authorize(principal: Principal, action: str, resource: str, resource_policy:
         return out
     if scp is not None and scp.result != ALLOW:
         out.result = UNKNOWN if scp.result == UNKNOWN else IMPLICIT_DENY
+        return out
+    if rcp is not None and rcp.result != ALLOW:
+        out.result = UNKNOWN if rcp.result == UNKNOWN else IMPLICIT_DENY
         return out
 
     def within(*limits) -> str:

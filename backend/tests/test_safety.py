@@ -130,10 +130,23 @@ def test_snapshot_failure_prevents_execution(client, monkeypatch):
 
 
 def _aws_like_client(settings, adapter):
+    from contextlib import contextmanager
     from app.main import create_app
 
     settings.mode = "aws"
-    return TestClient(create_app(settings, adapter=adapter), headers={"X-AegisTwin-Client": "tests"})
+    settings.operator_secret = "test-operator-secret"
+
+    @contextmanager
+    def _ctx():
+        with TestClient(create_app(settings, adapter=adapter), headers={"X-AegisTwin-Client": "tests"}) as client:
+            unauth = client.post("/api/incidents/1/approve", json={"strategy_id": "x", "approved_by": "t", "acknowledge": True})
+            assert unauth.status_code == 401
+            login = client.post("/api/auth/login", json={"operator_name": "tester", "secret": "test-operator-secret"})
+            assert login.status_code == 200
+            client.headers["X-AegisTwin-CSRF"] = login.json()["csrf_token"]
+            yield client
+
+    return _ctx()
 
 
 def test_dry_run_makes_no_mutating_calls(settings):

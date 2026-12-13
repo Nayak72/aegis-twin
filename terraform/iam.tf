@@ -94,20 +94,45 @@ data "aws_iam_policy_document" "operator" {
     resources = [aws_s3_bucket.sensitive.arn, aws_s3_bucket.reports.arn]
   }
   statement {
-    sid       = "OracleAndMonitoringHealth"
-    actions   = ["iam:SimulatePrincipalPolicy", "cloudtrail:GetTrailStatus", "events:DescribeRule"]
+    sid = "OracleAndMonitoringHealth"
+    actions = [
+      "iam:SimulatePrincipalPolicy",
+      "cloudtrail:GetTrailStatus",
+      "cloudtrail:DescribeTrails",
+      "cloudtrail:GetEventSelectors",
+      "events:DescribeRule",
+      "events:ListTargetsByRule",
+    ]
     resources = ["*"]
   }
   statement {
-    sid       = "ReadAccountGuardrails"
-    actions   = ["organizations:ListPoliciesForTarget", "organizations:DescribePolicy"]
+    sid = "ReadAccountGuardrails"
+    actions = [
+      "organizations:DescribeOrganization",
+      "organizations:ListRoots",
+      "organizations:ListParents",
+      "organizations:ListPoliciesForTarget",
+      "organizations:DescribePolicy",
+    ]
     resources = ["*"]
   }
   statement {
-    sid       = "DiscoverTableAndFunction"
-    actions   = ["dynamodb:DescribeTable", "dynamodb:ListTagsOfResource", "lambda:GetFunction", "lambda:GetPolicy"]
+    sid = "DiscoverTableAndFunction"
+    actions = [
+      "dynamodb:DescribeTable",
+      "dynamodb:ListTagsOfResource",
+      "lambda:GetFunction",
+      "lambda:GetFunctionConfiguration",
+      "lambda:GetPolicy",
+    ]
     resources = [aws_dynamodb_table.customers.arn, aws_lambda_function.document.arn]
   }
+
+  # NOTE: Reading organization-wide SCP/RCP hierarchy (`ListRoots`, `ListParents`,
+  # `ListPoliciesForTarget` on OUs/Root) from a member lab account may still be denied
+  # unless the organization management account delegates read permissions (or configures a
+  # dedicated cross-account read-only role referenced via AEGIS_ORG_READ_PROFILE).
+  # Never modify organization policies or apply Terraform automatically without review.
   dynamic "statement" {
     for_each = var.enable_monitoring ? [1] : []
     content {

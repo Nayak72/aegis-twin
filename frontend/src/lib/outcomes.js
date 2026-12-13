@@ -34,7 +34,7 @@ export function executionMode(status) {
     : status.dry_run ? 'aws_dry_run' : 'aws_live')
   const base = {
     fixture: { label: 'Fixture mode', short: 'Fixture', tone: 'info' },
-    aws_dry_run: { label: 'AWS connected · dry run', short: 'Dry run', tone: 'warn' },
+    aws_dry_run: { label: 'AWS connected · dry-run guard (mutations blocked)', short: 'Guarded', tone: 'warn' },
     aws_live: { label: 'AWS connected · live execution', short: 'LIVE', tone: 'bad' },
     aws_disconnected: { label: 'AWS disconnected', short: 'AWS down', tone: 'bad' },
   }[id] || { label: id, short: id, tone: 'warn' }
@@ -82,6 +82,9 @@ export function rollbackFeedback(r) {
 }
 
 export function resetFeedback(r) {
+  if (r?.outcome === 'RESET_VERIFIED') return { kind: 'success', message: `Lab reset verified${r.archived_run?.archived_run ? ` · run ${r.archived_run.archived_run} archived` : ''}${r.coordinated_workflow_id ? ' · waiting workflow cancelled' : ''}.` }
+  if (r?.outcome === 'RESTORED_UNVERIFIED') return { kind: 'warn', message: 'Configuration restored, but live verification could not be confirmed — not a verified baseline. Run Reverify baseline or Reset again.' }
+  if (r?.outcome === 'RESET_INCOMPLETE' || r?.outcome === 'RESET_FAILED') return { kind: 'error', message: `Reset ${r.outcome === 'RESET_FAILED' ? 'failed' : 'incomplete'} — recovery required. ${(r.warnings || [])[0] || ''}` }
   if (r?.status === 'SUCCEEDED') return { kind: 'success', message: `Lab reset verified${r.archived_run ? ` · run ${r.archived_run.archived_run} archived` : ''}.` }
   if (r?.status === 'DRY_RUN') return { kind: 'info', message: 'Reset dry-run preview only: no AWS changes were made; the active run was not archived.' }
   if (r?.status === 'RESTORED_UNVERIFIED') return { kind: 'warn', message: 'Configuration restored per the model, but live verification was unavailable — not a verified baseline.' }
