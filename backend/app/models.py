@@ -34,7 +34,7 @@ class EventRow(Base):
     outcome: Mapped[str] = mapped_column(String(32))
     normalized_data_json: Mapped[str] = mapped_column(Text)
     data_source: Mapped[str] = mapped_column(String(32))
-    provider: Mapped[str] = mapped_column(String(16), default="gcp", server_default="gcp")
+    provider: Mapped[str] = mapped_column(String(16), default="firebase", server_default="firebase")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 

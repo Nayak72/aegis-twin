@@ -282,7 +282,8 @@ def ingest_records(rt: Runtime, records: list[dict], data_source: str, received:
             db.add(EventRow(environment_id=rt.settings.environment_id, event_id=ev["event_id"], event_time=t, received_at=received, event_source=ev["event_source"],
                             event_name=ev["event_name"], actor_identity=ev.get("actor_identity"),
                             target_resource=", ".join(ev.get("target_resources") or []) or None, source_ip=ev.get("source_ip"),
-                            outcome=ev["outcome"], normalized_data_json=json.dumps(ev, default=str), data_source=data_source))
+                            outcome=ev["outcome"], normalized_data_json=json.dumps(ev, default=str), data_source=data_source,
+                            provider=str(ev.get("provider") or rt.settings.provider)))
             db.flush()
             stored += 1
             new_times.append(t)
