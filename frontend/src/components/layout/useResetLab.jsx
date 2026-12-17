@@ -28,14 +28,14 @@ export function useResetLab() {
     <ConfirmDialog open={!!preview} title="Reset the lab to the approved baseline" confirmLabel="Reset lab" danger={!fixture}
       busy={busy || busyAction === 'reset'} blocked={!!preview?.dry_run_blocked} icon={RotateCcw} onCancel={() => setPreview(null)} onConfirm={confirm}>
       {preview && <>
-        {preview.dry_run_blocked && <Notice tone="warn" title="Blocked by AEGIS_DRY_RUN.">Live GCP reset fails closed while AEGIS_DRY_RUN=true.</Notice>}
-        <Notice tone={fixture ? 'info' : 'bad'} title={fixture ? 'Fixture lab.' : 'Live GCP lab.'}>
-          Restores approved baseline IAM bindings, removes scenario and containment changes, re-enables disabled lab service accounts only when safe, verifies configuration, sessions and legitimate services, then archives the active run. {preview.never_runs}
+        {preview.dry_run_blocked && <Notice tone="warn" title="Blocked by AEGIS_DRY_RUN.">Live Firebase reset fails closed while AEGIS_DRY_RUN=true.</Notice>}
+        <Notice tone={fixture ? 'info' : 'bad'} title={fixture ? 'Fixture lab.' : 'Live Firebase Spark lab.'}>
+          Restores approved Firebase entitlements, custom claims, Document Service access, and default-deny Firestore Security Rules, preserves session_controls while elevated ID tokens remain within lifetime, verifies configuration and legitimate services, then archives the active run. {preview.never_runs}
         </Notice>
         {coordinated && <Notice tone="warn" title="Active workflow will be cancelled.">The waiting workflow {preview.active_workflow?.workflow_id ? <span className="mono">{preview.active_workflow.workflow_id}</span> : ''} is cancelled first; its run, evidence and report are preserved, then ownership transfers to this reset.</Notice>}
         {preview.active_run && <p>Run <span className="mono">{preview.active_run.run_id}</span> ({preview.active_run.scenario_id}) will be archived; its authorizations and simulations become invalid.</p>}
-        {preview.known_sessions?.length > 0 && <Notice tone="warn" title="Known impersonation sessions.">
-          {preview.known_sessions.map((k) => `${k.target_service_account || k.role} token issued to ${k.source_identity || k.issued_to} (expires ${k.expires_at || 'unknown'})`).join('; ')}. Deleting local references does not revoke already-minted GCP access tokens; containment is retained and verified until they expire.</Notice>}
+        {preview.known_sessions?.length > 0 && <Notice tone="warn" title="Retained Firebase ID token sessions.">
+          {preview.known_sessions.map((k) => `${k.target_service_account || k.role} token issued to ${k.source_identity || k.issued_to} (expires ${k.expires_at || 'unknown'})`).join('; ')}. Removing custom claims does not invalidate minted Firebase ID tokens; session_controls restrictions remain enforced until expiry.</Notice>}
         {preview.already_baseline ? <p className="text-ok">{preview.zero_op_verify_note || 'Configuration already matches the baseline.'}</p> : <ChangeList changes={preview.operations} />}
         <p className="text-xs text-muted">Executes exactly these operations (digest <span className="mono">{preview.op_digest}</span>, valid until {preview.expires_at ? new Date(preview.expires_at).toLocaleTimeString() : '—'}).</p>
         <p className="text-xs text-muted">{preview.preserves}</p>

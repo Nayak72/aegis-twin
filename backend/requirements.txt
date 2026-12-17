@@ -4,16 +4,6 @@ pydantic==2.14.4
 SQLAlchemy==2.1.9
 networkx==3.7
 python-dotenv==1.2.4
-pytest==9.2.0
 httpx==0.29.0
 google-auth==2.63.6
-google-api-core==2.46.1
-google-cloud-resource-manager==1.19.0
-google-cloud-iam==2.27.0
-google-cloud-asset==4.5.0
-google-cloud-storage==3.18.1
-google-cloud-firestore==2.34.3
-google-cloud-run==0.16.3
-google-cloud-logging==3.17.3
-google-cloud-pubsub==2.44.1
 requests==2.34.2

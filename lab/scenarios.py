@@ -1,114 +1,101 @@
-"""Provider-neutral controlled scenario activity execution for the AegisTwin GCP laboratory."""
+"""Controlled Firebase Spark scenario activity runner (non-administrative Firebase user tokens only)."""
 from __future__ import annotations
 
 import time
 import uuid
-from datetime import datetime, timezone
-
-from lab.service_checks import (
-    firestore_get_customer,
-    gcs_get_object,
-    generate_impersonated_access_token,
-    invoke_cloud_run,
-)
+from typing import Any
 
 
-def run_activity(
-    activity: list[dict],
-    clients: dict,
-    names: dict,
-    sa_emails: dict,
-    *,
-    retries: int = 30,
-    wait: float = 4.0,
-    max_calls: int = 40,
-) -> dict:
-    """Execute bounded controlled scenario activity against designated synthetic lab resources.
+def run_activity(adapter, scenario: dict[str, Any], *, correlation_id: str | None = None) -> dict[str, Any]:
+    """Execute bounded controlled scenario activity through the active Firebase/Fixture adapter.
 
-    Returns {"results": [...], "issued_sessions": [...]} where raw bearer tokens stay strictly
-    in memory inside the adapter/caller and are never persisted to the database.
+    Never uses Admin SDK to test Security Rules; retained Firebase ID tokens stay strictly in memory.
     """
-    results: list[dict] = []
-    issued: list[dict] = []
-    call_count = 0
+    results: list[dict[str, Any]] = []
+    issued_sessions: list[dict[str, Any]] = []
+    activity = list(scenario.get("controlled_activity") or [])
 
     for step in activity:
         actor = step["identity"]
-        bundle = clients.get(actor)
-        if bundle is None:
-            results.append({"step": step["call"], "outcome": "NO_TEST_CREDENTIALS", "detail": f"missing test client for {actor}"})
-            continue
-
         call_kind = step["call"]
-        if call_kind == "gcs_get_object":
+        cid = correlation_id or f"corr-{uuid.uuid4().hex[:10]}"
+
+        if call_kind == "firestore_get_document":
             for key in step.get("keys", []):
-                if call_count >= max_calls:
-                    break
-                call_count += 1
-                cid = f"corr-{uuid.uuid4().hex[:10]}"
-                res = _retry(lambda k=key: gcs_get_object(bundle["storage"], names[step["resource"]], k), retries, wait)
-                results.append({"step": f"storage.objects.get {key}", "request_id": cid, "event_name": "storage.objects.get", **res})
-
-        elif call_kind == "cloud_run_invoke":
-            url = names.get("document-service-url", "")
-            for cust in step.get("customer_ids", []):
-                if call_count >= max_calls:
-                    break
-                call_count += 1
-                cid = f"corr-{uuid.uuid4().hex[:10]}"
-                res = _retry(
-                    lambda c=cust, req=cid: invoke_cloud_run(bundle["run_http"], url, c, correlation_id=req),
-                    retries,
-                    wait,
-                )
-                results.append({"step": f"run.routes.invoke {cust}", "request_id": cid, "event_name": "run.routes.invoke", **res})
-
-        elif call_kind == "impersonate_then_firestore_get":
-            target_sa = step["target_sa"]
-            target_email = sa_emails[target_sa]
-            res = _retry(
-                lambda: generate_impersonated_access_token(bundle["iam_credentials"], target_email, lifetime_seconds=60),
-                retries,
-                wait,
-            )
-            raw_token = res.pop("_token", None)
-            exp = res.pop("expire_time", None)
-            req_id = f"corr-{uuid.uuid4().hex[:10]}"
-            results.append({"step": f"GenerateAccessToken {target_sa}", "request_id": req_id, "event_name": "GenerateAccessToken", **res})
-            if raw_token:
-                from google.cloud import firestore
-                from google.oauth2.credentials import Credentials
-
-                static_creds = Credentials(token=raw_token, expiry=exp)
-                fs_client = firestore.Client(project=bundle["project_id"], database=names.get("firestore-db", "(default)"), credentials=static_creds)
-                issued.append(
+                req_cid = f"{cid}-{len(results)}"
+                probe = adapter.probe(
                     {
-                        "id": f"imp-{uuid.uuid4().hex[:10]}",
-                        "target_service_account": target_sa,
-                        "target_email": target_email,
-                        "source_identity": actor,
-                        "issued_at": datetime.now(timezone.utc),
-                        "expires_at": exp,
-                        "credentials": static_creds,
-                        "firestore_client": fs_client,
+                        "kind": "firestore_get",
+                        "principal": actor,
+                        "resource": step.get("resource") or "sensitive-documents",
+                        "collection": step.get("collection") or "sensitive_documents",
+                        "document_id": key,
+                        "correlation_id": req_cid,
+                        "evidence_source": "firebase_cloud_response" if adapter.mode == "firebase" else "fixture_simulation",
                     }
                 )
-                for cust in step.get("customer_ids", []):
-                    if call_count >= max_calls:
-                        break
-                    call_count += 1
-                    cid = f"corr-{uuid.uuid4().hex[:10]}"
-                    fs_res = firestore_get_customer(fs_client, cust)
-                    results.append({"step": f"GetDocument {cust} (impersonated)", "request_id": cid, "event_name": "GetDocument", **fs_res})
+                results.append({"step": f"firestore.get {key}", "request_id": req_cid, "outcome": probe.outcome, "detail": probe.detail})
 
-    return {"results": results, "issued_sessions": issued}
+        elif call_kind == "sign_in_and_retain_token":
+            req_cid = f"{cid}-{len(results)}"
+            target_role = step.get("target_role") or "analytics"
+            sess_info = adapter.mint_and_retain_session(actor, target_role, correlation_id=req_cid, exercise=scenario.get("id"))
+            issued_sessions.append(sess_info)
+            results.append(
+                {
+                    "step": f"firebase.auth.signInWithPassword ({actor} role={target_role})",
+                    "request_id": req_cid,
+                    "session_id": sess_info["session_id"],
+                    "outcome": "ALLOWED",
+                    "detail": f"Signed in as {actor}; genuine Firebase ID token retained strictly in memory.",
+                }
+            )
 
+        elif call_kind == "firestore_get_with_retained_token":
+            sess_id = issued_sessions[-1]["session_id"] if issued_sessions else None
+            for key in step.get("keys", []):
+                req_cid = f"{cid}-{len(results)}"
+                probe = adapter.probe(
+                    {
+                        "kind": "retained_token_use",
+                        "principal": actor,
+                        "session_id": sess_id,
+                        "resource": step.get("resource") or "customer-records",
+                        "collection": step.get("collection") or "customer_records",
+                        "document_id": key,
+                        "correlation_id": req_cid,
+                        "evidence_source": "firebase_cloud_response" if adapter.mode == "firebase" else "fixture_simulation",
+                    }
+                )
+                results.append({"step": f"retained_token.firestore.get {key}", "request_id": req_cid, "outcome": probe.outcome, "detail": probe.detail})
 
-def _retry(fn, retries: int, wait: float) -> dict:
-    res = fn()
-    for _ in range(retries):
-        if res.get("outcome") != "ACCESS_DENIED":
-            break
-        time.sleep(wait)
-        res = fn()
-    return res
+        elif call_kind == "document_service_process":
+            req_cid = f"{cid}-{len(results)}"
+            cust_id = step.get("customer_id") or "CUST001"
+            probe = adapter.probe(
+                {
+                    "kind": "document_service_invoke",
+                    "principal": actor,
+                    "resource": "document-service",
+                    "customer_id": cust_id,
+                    "correlation_id": req_cid,
+                }
+            )
+            results.append({"step": f"document_service.process {cust_id}", "request_id": req_cid, "outcome": probe.outcome, "detail": probe.detail})
+
+        elif call_kind == "document_service_process_burst":
+            for idx, cust_id in enumerate(step.get("customer_ids") or []):
+                req_cid = f"{cid}-{idx}"
+                probe = adapter.probe(
+                    {
+                        "kind": "document_service_invoke",
+                        "principal": actor,
+                        "resource": "document-service",
+                        "customer_id": cust_id,
+                        "correlation_id": req_cid,
+                    }
+                )
+                results.append({"step": f"document_service.process {cust_id}", "request_id": req_cid, "outcome": probe.outcome, "detail": probe.detail})
+                time.sleep(0.05)
+
+    return {"results": results, "issued_sessions": issued_sessions}

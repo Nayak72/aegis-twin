@@ -417,10 +417,10 @@ def migrate(
         )
     if existing:
         out["provenance"] = _migrate_legacy_provenance(engine, default_region=region)
-        if mode == "gcp" and environment_id:
+        if mode in ("gcp", "firebase") and environment_id:
             with engine.begin() as conn:
                 tables = set(inspect(conn).get_table_names())
-                # Quarantine any legacy AWS events lacking GCP provider marker so they can never satisfy GCP gates.
+                # Preserve historical AWS/GCP provenance so legacy events never satisfy Live Firebase gates.
                 if "events" in tables:
                     conn.execute(
                         text(
@@ -428,10 +428,17 @@ def migrate(
                             "WHERE (environment_id LIKE 'aws:%' OR data_source IN ('sqs','cloudtrail','s3','eventbridge'))"
                         )
                     )
+                    if mode == "firebase":
+                        conn.execute(
+                            text(
+                                "UPDATE events SET provider = 'gcp' "
+                                "WHERE (environment_id LIKE 'gcp:%' OR data_source IN ('pubsub','cloud_logging'))"
+                            )
+                        )
                     conn.execute(
                         text(
                             "INSERT OR IGNORE INTO schema_migrations (version, applied_at, notes) "
-                            "VALUES ('v3_gcp_provider_isolation', :ts, :notes)"
+                            "VALUES ('v4_firebase_spark_isolation', :ts, :notes)"
                         ),
                         {"ts": datetime.now(timezone.utc).isoformat(), "notes": f"env={environment_id}"},
                     )

@@ -11,7 +11,7 @@ from sqlalchemy import func, select, update
 from ..core import reporting
 from ..core.attack_analysis import path_elements
 from ..core.changes import describe_op, environment_revision, inverse_ops, results_match_operations, snapshot_targets
-from ..core.lab_model import approved_project_bindings, approved_resource_bindings, approved_sa_bindings, as_utc, utcnow
+from ..core.lab_model import approved_identities_baseline, as_utc, utcnow
 from ..core.safety import SafetyError, approval_expiry, new_token, tokens_match, validate_ops, validate_project
 from ..core.simulator import IncidentContext, analyze_environment, run_simulation
 from ..core.threat_intelligence import DetectionContext, detect, in_scope, normalize, parse_time, sessions_from_incident
@@ -146,38 +146,28 @@ def audit_window_start(at: datetime | None = None) -> datetime:
 
 
 PROBE_EVENTS = {
-    "gcs_get": "storage.objects.get",
-    "firestore_get": "datastore.entities.get",
-    "impersonation_token_use": "datastore.entities.get",
-    "cloud_run_invoke": "run.routes.invoke",
-    "impersonate_sa": "iam.serviceAccounts.getAccessToken",
+    "firestore_get": "firestore.documents.get",
+    "retained_token_use": "firestore.documents.get",
+    "document_service_invoke": "document_service.process",
 }
 
 
 def verification_match(specs: list[dict]) -> list[dict]:
-    """Exact audit match entries for the probes about to run: identity (or controlled target service account), API operation,
-    target resource and, for GCS, the object key. Only those calls are labelled controlled_verification - any other
-    activity by the same identities inside the window stays "observed" and is detected normally."""
+    """Exact match entries for verification probes so expected probe traffic stays labeled controlled_verification."""
     out = []
     for spec in specs:
         sess = spec.get("session")
-        actor = getattr(sess, "target_service_account", None) if sess is not None else spec.get("principal")
+        actor = getattr(sess, "identity_id", None) if sess is not None else spec.get("principal")
         name = PROBE_EVENTS.get(spec.get("kind"))
         if not actor or not name:
             continue
-        target = {
-            "gcs_get": spec.get("resource"),
-            "firestore_get": spec.get("resource"),
-            "impersonation_token_use": spec.get("resource"),
-            "cloud_run_invoke": "document-service",
-            "impersonate_sa": spec.get("target_sa") or spec.get("resource"),
-        }.get(spec["kind"])
+        target = "document-service" if spec.get("kind") == "document_service_invoke" else spec.get("resource")
         m = {"actor_identity": actor, "event_name": name}
         if target:
             m["target_resources"] = [target]
-        obj = spec.get("object_name") or spec.get("key")
-        if spec["kind"] == "gcs_get" and obj:
-            m["object_key"] = obj
+        doc_id = spec.get("document_id") or spec.get("object_name")
+        if doc_id:
+            m["object_key"] = doc_id
         if m not in out:
             out.append(m)
     return out
@@ -249,26 +239,18 @@ def operation_contexts(db, env_id: str | None = None) -> list[dict]:
 def ops_match_entries(ops: list[ChangeOp]) -> list[dict]:
     out = []
     for op in ops:
-        if op.op == "set_service_account_enabled":
-            names = ["google.iam.admin.v1.EnableServiceAccount" if op.enabled else "google.iam.admin.v1.DisableServiceAccount"]
-            for n in names:
-                out.append({"event_name": n, "target_identity": op.target})
-        elif op.op in ("put_deny_policy_rule", "delete_deny_policy_rule"):
-            for n in ("google.iam.v2.Policies.CreatePolicy", "google.iam.v2.Policies.UpdatePolicy", "google.iam.v2.Policies.DeletePolicy"):
-                out.append({"event_name": n, "target_resources": [op.target]})
+        if op.op in ("grant_firebase_claim", "revoke_firebase_claim", "restore_firebase_claims"):
+            out.append({"event_name": "firebase.auth.setCustomUserClaims", "target_identity": op.target})
+        elif op.op == "set_firebase_user_enabled":
+            out.append({"event_name": "firebase.auth.updateUser", "target_identity": op.target})
+        elif op.op in ("grant_document_service_access", "revoke_document_service_access"):
+            out.append({"event_name": "document_service.entitlement.update", "target_identity": op.target})
+        elif op.op in ("restrict_firebase_sessions", "clear_session_restrictions"):
+            out.append({"event_name": "session_controls.update", "target_identity": op.target})
+        elif op.target_type == "firestore_rules":
+            out.append({"event_name": "firestore.rules.deploy", "target_resources": ["security-rules"]})
         else:
-            if op.target_type == "service_account":
-                names = ["google.iam.admin.v1.SetIAMPolicy", "SetIamPolicy"]
-                for n in names:
-                    out.append({"event_name": n, "target_identity": op.target})
-            elif op.target_type == "bucket":
-                for n in ("storage.setIamPolicy", "storage.buckets.setIamPolicy"):
-                    out.append({"event_name": n, "target_resources": [op.target]})
-            elif op.target_type == "cloud_run":
-                for n in ("google.cloud.run.v2.Services.SetIamPolicy", "run.services.setIamPolicy"):
-                    out.append({"event_name": n, "target_resources": [op.target]})
-            else:
-                out.append({"event_name": "SetIamPolicy", "target_resources": [op.target]})
+            out.append({"event_name": "lab_entitlements.update", "target_identity": op.target})
     return out
 
 
@@ -589,7 +571,7 @@ def _context(row: IncidentRow, now: datetime | None = None) -> IncidentContext:
                 seen.add(sess.id)
                 sessions.append(sess)
     if "document-service" in observed:
-        observed |= {"sensitive-bucket", "firestore-db"}
+        observed |= {"customer-records", "sensitive-documents"}
     return IncidentContext(row.id, row.affected_identity, sessions, observed, now or utcnow())
 
 
@@ -631,10 +613,7 @@ def _oracle(rt: Runtime, env, g, ctx: IncidentContext, result: dict) -> dict:
 
 
 def guardrail_sweep(rt: Runtime, env, g=None) -> dict:
-    """Cross-check modelled identity permissions against GCP Policy Troubleshooter (supplementary oracle).
-
-    Covers the modelled permission surface per environment revision; temporary impersonation sessions cannot be queried directly.
-    """
+    """Cross-check modelled Firebase user permission edges across the digital twin."""
     from ..core.permissions import authorize
     from ..core.twin import build_graph
 
@@ -657,9 +636,9 @@ def guardrail_sweep(rt: Runtime, env, g=None) -> dict:
             items.append({"principal": u, "principal_email": ident.email, "permission": action, "resource": v, "resource_name": res_name, "aegis": mine})
     try:
         out = rt.adapter.oracle_check(items) if items else {"available": True, "results": [], "agreement": None}
-    except Exception as exc:  # noqa: BLE001 - the oracle is advisory; never block analysis
+    except Exception as exc:  # noqa: BLE001
         return {"available": False, "reason": f"{type(exc).__name__}", "results": []}
-    out["scope"] = f"{len(items)} service-account permission edge(s) in {env.project_id}"
+    out["scope"] = f"{len(items)} Firebase user permission edge(s) in {env.project_id}"
     if out.get("available"):
         rt.guardrail_cache[revision] = out
     return out
@@ -973,26 +952,18 @@ def rollback(rt: Runtime, incident_id: int, req: RollbackRequest, ownership: dic
         env = rt.environment(fresh=True)
         revision = environment_revision(env)
         warnings = []
-        for p in snapshot.get("iam_policies", []):
-            ttype, target = p.get("target_type"), p.get("target")
-            if ttype == "service_account":
-                approved = approved_sa_bindings(rt.lab, target)
-            elif ttype == "project":
-                approved = approved_project_bindings(rt.lab)
-            else:
-                approved = approved_resource_bindings(rt.lab, target)
-            cur_norm = {(b["role"], tuple(sorted(b.get("members") or []))) for b in p.get("bindings", [])}
-            app_norm = {(b.role, tuple(sorted(b.members))) for b in approved}
-            if cur_norm != app_norm:
-                warnings.append(f"WARNING: rollback restores non-approved IAM bindings on {ttype} '{target}' - "
-                                "this re-introduces the vulnerable scenario configuration.")
-        for sa in snapshot.get("service_accounts", []):
-            if not sa.get("disabled"):
-                warnings.append(f"WARNING: rollback re-enables service account '{sa['target']}'; any unexpired temporary "
-                                "credentials issued for it may regain access.")
-        for dp in snapshot.get("deny_policies", []):
-            if dp.get("deny_policy") is None:
-                warnings.append(f"WARNING: rollback removes application deny policy '{dp.get('name')}'.")
+        approved = approved_identities_baseline(rt.lab)
+        for lid, state in (snapshot.get("identities") or {}).items():
+            base = approved.get(lid) or {}
+            extra_cols = [c for c in (state.get("allowed_collections") or []) if c not in (base.get("allowed_collections") or [])]
+            if extra_cols or (state.get("document_service_invoke") and not base.get("document_service_invoke")):
+                warnings.append(
+                    f"WARNING: rollback restores non-approved entitlements on '{lid}' - this re-introduces the vulnerable scenario state."
+                )
+            if state.get("custom_claims", {}) != base.get("custom_claims", {}):
+                warnings.append(f"WARNING: rollback restores custom claims drift on '{lid}'.")
+            if not state.get("disabled") and not state.get("block_elevated_claims") and int(state.get("session_min_auth_time") or 0) == 0:
+                warnings.append(f"WARNING: rollback clears session restrictions for '{lid}'; retained ID tokens may regain access.")
         preview = {"incident_id": incident_id, "action_id": req.action_id, "operations": [describe_op(o, env) for o in ops],
                    "warnings": warnings, "environment_revision": revision}
         if req.preview_only or not req.operation_token:

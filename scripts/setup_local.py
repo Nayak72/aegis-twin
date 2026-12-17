@@ -1,7 +1,7 @@
-"""One-time local setup: Python venv + backend deps, npm deps, .env from .env.example.
+"""One-time local setup: Python venv + backend deps, npm deps, and offline Fixture .env.
 
 Usage: python scripts/setup_local.py
-No GCP credentials are needed or read for Fixture mode.
+No Firebase credentials are required for Fixture mode.
 """
 import shutil
 import subprocess
@@ -30,10 +30,12 @@ def main():
         print("npm not found - install Node.js 20+ to run the dashboard")
     env = ROOT / ".env"
     if not env.exists():
-        shutil.copy(ROOT / ".env.example", env)
-        print("created .env from .env.example (fixture mode, dry-run)")
-    print("\nDone. Start the backend:  backend/.venv/Scripts/python -m uvicorn app.main:app --app-dir backend --port 8000")
-    print("Start the frontend:      npm --prefix frontend run dev   ->  http://localhost:5173")
+        shutil.copy(ROOT / ".env.fixture.example", env)
+        print("created .env from .env.fixture.example (offline Fixture mode)")
+    print("\nDone.")
+    print("Windows startup:  .\\start.ps1 -Mode fixture")
+    print("For Live Firebase Spark:  backend\\.venv\\Scripts\\python.exe scripts\\setup_firebase.py")
+    print("                          .\\start.ps1 -Mode firebase")
 
 
 if __name__ == "__main__":

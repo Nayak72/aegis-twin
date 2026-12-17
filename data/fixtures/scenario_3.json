@@ -1,35 +1,27 @@
 {
-  "id": "unauthorized_cloud_run_invocation",
+  "id": "unauthorized_document_invocation",
   "number": 3,
-  "title": "Unauthorized Cloud Run invocation",
-  "description": "An unauthorized run.invoker binding allows the reporting identity to invoke the private Cloud Run Document Service, exposing downstream Firestore and Cloud Storage records.",
+  "title": "Unauthorized local Document Service invocation",
+  "description": "An unapproved entitlement grants the reporting identity permission to invoke the locally hosted Document Service, indirectly exposing genuine Firestore customer_records and sensitive_documents via the protected runtime identity.",
   "affected_identity": "reports",
-  "critical_targets": [
-    "sensitive-bucket",
-    "firestore-db"
-  ],
-  "expected_result": "Unauthorized Cloud Run invocation is blocked while Document Service and Reporting Service remain operational.",
+  "critical_targets": ["customer-records", "sensitive-documents"],
+  "expected_result": "Unauthorized invocation entitlement is revoked from aegistwin-reports; authorized document-caller and Document Service remain operational (0% disruption).",
   "setup_operations": [
     {
-      "op": "add_iam_binding_member",
-      "target": "document-service",
-      "target_type": "cloud_run",
-      "resource_name": "//run.googleapis.com/projects/${project_id}/locations/${region}/services/${document_service}",
-      "role": "roles/run.invoker",
-      "member": "serviceAccount:${reports_sa_email}",
-      "description": "Controlled scenario deviation granting Cloud Run invoker access to reports SA"
+      "op": "grant_document_service_access",
+      "target": "reports",
+      "target_type": "lab_entitlements",
+      "document_service_invoke": true,
+      "description": "Temporarily grant Document Service invocation entitlement to aegistwin-reports"
     }
   ],
   "events_file": "scenario_3_events.json",
   "controlled_activity": [
     {
       "identity": "reports",
-      "call": "cloud_run_invoke",
-      "customer_ids": [
-        "CUST001",
-        "CUST002",
-        "CUST003"
-      ]
+      "call": "document_service_process",
+      "resource": "document-service",
+      "customer_id": "CUST001"
     }
   ],
   "expected_evidence_categories": [
@@ -37,5 +29,5 @@
     "unexpected_resource_access",
     "critical_data_access"
   ],
-  "reset_requirements": "Restore approved Cloud Run invoker IAM policy and verify authorized caller succeeds."
+  "reset_requirements": "Revoke Document Service invocation entitlement from aegistwin-reports and verify reports returns HTTP 403 while document-caller succeeds."
 }

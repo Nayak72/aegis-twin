@@ -1,8 +1,8 @@
-"""Legitimate application service dependency evaluation for GCP."""
+"""Legitimate application service dependency evaluation for Firebase Spark."""
 from __future__ import annotations
 
 from ..schemas import Environment
-from .permissions import ALLOW, UNKNOWN, authorize, authorize_any
+from .permissions import ALLOW, UNKNOWN, authorize
 
 SERVICE_STATUSES = ("operational", "degraded", "unavailable", "stopped", "unknown")
 
@@ -13,15 +13,15 @@ def evaluate_requirement(env: Environment, req) -> dict:
     if principal is None or resource is None:
         return {"id": req.id, "status": "UNKNOWN", "reason": "principal or resource missing from environment"}
     if req.requires_active_identity and principal.disabled:
-        return {"id": req.id, "status": "FAIL", "reason": f"service account {principal.email} is disabled"}
+        return {"id": req.id, "status": "FAIL", "reason": f"Firebase user {principal.email} is disabled"}
 
-    if resource.type == "GCS_BUCKET":
-        objs = [k for k in resource.objects if not req.object_prefix or k.startswith(req.object_prefix)]
-        if not objs:
+    if resource.type == "FIRESTORE_COLLECTION":
+        prefix = getattr(req, "document_prefix", None)
+        docs = [d for d in resource.document_ids if not prefix or d.startswith(prefix)]
+        if not docs:
             result = authorize(env, req.principal, req.permission, req.resource).decision
         else:
-            # All matching approved objects must succeed
-            decisions = [authorize(env, req.principal, req.permission, req.resource, object_name=o).decision for o in objs]
+            decisions = [authorize(env, req.principal, req.permission, req.resource, object_name=d).decision for d in docs]
             if all(d == ALLOW for d in decisions):
                 result = ALLOW
             elif any(d == ALLOW for d in decisions) and UNKNOWN not in decisions:

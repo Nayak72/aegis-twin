@@ -248,7 +248,7 @@ def _snapshot(db, row: ScenarioRunRow, stage: str, graph: dict, revision: str | 
     if incident is None and row.incident_id:
         incident = db.get(IncidentRow, row.incident_id)
     services = [{"id": n["data"]["id"], "label": n["data"].get("label"), "status": n["data"].get("status")}
-                for n in graph.get("nodes", []) if n["data"].get("type") == "APPLICATION_SERVICE"]
+                for n in graph.get("nodes", []) if n["data"].get("type") in ("APPLICATION_SERVICE", "BUSINESS_SERVICE")]
     env_obj = extra.pop("env", None)
     if "discovery_complete" not in extra:
         # Topology completeness only: advisories (e.g. unreadable member-account SCPs) and policy-modelling warnings
@@ -268,7 +268,7 @@ def _snapshot(db, row: ScenarioRunRow, stage: str, graph: dict, revision: str | 
                                run_id=row.run_id, scenario_id=row.scenario_id, stage=stage, environment_revision=revision,
                                simulation_id=extra.pop("simulation_id", None), strategy_id=extra.pop("strategy_id", None),
                                evidence_revision=evidence_revision(incident), threat_context_revision=threat_context_revision(incident),
-                               source_type=extra.pop("source_type", "fixture" if row.mode == "fixture" else "gcp"),
+                               source_type=extra.pop("source_type", "fixture" if row.mode == "fixture" else "firebase"),
                                graph_json=json.dumps(graph, default=str),
                                details_json=json.dumps({**extra, "services": services}, default=str))
     db.add(snap)
@@ -335,7 +335,7 @@ def _scenario_scope(sc: dict | None) -> set[str]:
         for k in ("resource", "target_sa", "identity"):
             if a.get(k):
                 out.add(a[k])
-        if a.get("call") == "cloud_run_invoke":
+        if a.get("call") in ("cloud_run_invoke", "document_service_process", "document_service_process_burst"):
             out.add("document-service")
     return out
 
@@ -543,7 +543,7 @@ def refresh_attack_snapshot(rt: Runtime, db, row: ScenarioRunRow, sc: dict | Non
 
 
 def reconcile_unfinished(rt: Runtime) -> list[str]:
-    """Startup: runs interrupted mid-operation are marked FAILED + recovery required. No GCP call is repeated."""
+    """Startup: runs interrupted mid-operation are marked FAILED + recovery required. No Firebase call is repeated."""
     env_id = rt.settings.environment_id
     fixed = []
     with session_scope() as db:
@@ -1145,6 +1145,22 @@ def _switch_plan(rt: Runtime, scenario_id: str, env, cutoff=None) -> dict:
     cutoff = cutoff or utcnow()
     restore, notes = restoration_plan(env, rt.lab, True, sessions, cutoff=cutoff)
     setup = [ChangeOp(**rt.lab.render(o)) for o in sc["setup_operations"]]
+    if scenario_id == "risky_privileged_session":
+        rep = env.identity("reports")
+        if rep and rep.block_elevated_claims:
+            # Keep monotonic min_auth_time to permanently block older tokens while allowing the new fresh session
+            setup.insert(
+                0,
+                ChangeOp(
+                    op="restrict_firebase_sessions",
+                    target="reports",
+                    target_type="session_controls",
+                    resource_name=rep.resource_name,
+                    min_auth_time=max(int(rep.session_min_auth_time or 0), int(cutoff.timestamp())),
+                    block_elevated_claims=False,
+                    description="Preserve min_auth_time against older tokens while permitting fresh Scenario 2 sign-in",
+                ),
+            )
     digest = _digest({"restore": [o.model_dump(mode="json") for o in restore], "setup": [o.model_dump(mode="json") for o in setup],
                       "previous_run": prev_id, "scenario": scenario_id})
     return {"restore": restore, "setup": setup, "notes": notes, "sessions": sessions, "previous_run": prev_id, "cutoff": cutoff,
@@ -1232,11 +1248,11 @@ def stage_restore_baseline(
 
 
 def stage_verify_baseline(rt: Runtime, before_env, sessions: list) -> tuple[Any, dict]:
-    """Extracted Stage Helper: fresh discovery + actual/model baseline check."""
+    """Extracted Stage Helper: fresh discovery + actual/model baseline check against the restored env."""
     from .lab_reset import actual_verification, verify_reset
 
     env = rt.environment(fresh=True)
-    actual = actual_verification(rt, before_env, sessions)
+    actual = actual_verification(rt, env, sessions)
     check = verify_reset(env, rt.lab, True, sessions, actual=actual, fixture=rt.settings.is_fixture)
     return env, check
 
@@ -1445,7 +1461,7 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest) -> dict:
     sc = _scenario(rt, scenario_id)
     fixture = rt.settings.is_fixture
     if not fixture and not (req.operation_token and req.approved_by and req.acknowledge):
-        raise bad_request("approval_required", "Live GCP mode requires a previewed operation token, approved_by and acknowledge")
+        raise bad_request("approval_required", "Live Firebase mode requires an authorized preview token, approved_by and acknowledge")
     with rt.exclusive("scenario_workspace.run"):
         if not fixture and not rt.settings.dry_run:
             pre = scenario_service.live_preconditions(rt, sc)
@@ -1478,14 +1494,13 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest) -> dict:
             plan = {"restore": ops[:n], "setup": ops[n:], "sessions": sessions, "previous_run": prev_run, "digest": frozen["op_digest"]}
         prev_id = plan["previous_run"]
         if not fixture and rt.settings.dry_run:
-            return {"scenario_id": scenario_id, "mode": "gcp", "status": "DRY_RUN", "dry_run": True, "changes_made": False,
+            return {"scenario_id": scenario_id, "mode": "firebase", "status": "DRY_RUN", "dry_run": True, "changes_made": False,
                     "run_id": None, "run": None,
                     "planned_restoration": [describe_op(o, env) for o in plan["restore"]],
                     "planned_setup": [describe_op(o, env) for o in plan["setup"]],
                     "setup_results": rt.adapter.apply_changes(plan["setup"], dry_run=True), "baseline_restoration": [],
                     "preconditions": scenario_service.live_preconditions(rt, sc),
-                    "note": "Dry run (AEGIS_DRY_RUN=true): the operations were previewed only. No GCP configuration was "
-                            "changed, no activity ran and the active run was not archived."}
+                    "note": "Dry run (AEGIS_DRY_RUN=true): operations previewed only; no Firebase Spark state was changed."}
         restored = stage_restore_baseline(rt, env, plan["restore"], req.approved_by,
                                           automatic=f"baseline restoration before activating {scenario_id}")
         if plan["restore"] and not results_match_operations(plan["restore"], restored):
@@ -1814,7 +1829,7 @@ def rollback(rt: Runtime, scenario_id: str, body: dict, preview_only: bool) -> d
     if preview_only:
         return _rollback_locked(rt, sc, scenario_id, body, True, None)
     if not rt.settings.is_fixture and rt.settings.dry_run:
-        raise conflict("dry_run_blocked", "AEGIS_DRY_RUN=true fails closed in Live GCP mode.")
+        raise conflict("dry_run_blocked", "AEGIS_DRY_RUN=true fails closed in Live Firebase mode.")
     import secrets as _secrets
     rb_id = f"rb-{_secrets.token_hex(8)}"
     with session_scope() as db:
@@ -1946,7 +1961,7 @@ def build_report(rt: Runtime, db, row: ScenarioRunRow) -> dict:
         "rollback_reset": {"rollback": d.get("rollback"), "archive_reason": d.get("archive_reason"),
                            "ended_at": d.get("ended_at"), "downstream_sessions": d.get("downstream_sessions", [])},
         "limitations_safety": {"limitations": base.get("limitations"), "mode": row.mode,
-                               "report_type": "SIMULATED (fixture mode)" if row.mode == "fixture" else "LIVE GCP",
+                               "report_type": "SIMULATED (fixture mode)" if row.mode == "fixture" else "LIVE FIREBASE SPARK",
                                "conclusion": base.get("conclusion") or f"Run is in status {row.status}."},
     }
     report = {"project": rt.settings.app_name, "scenario_id": row.scenario_id, "run_id": row.run_id,

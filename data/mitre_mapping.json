@@ -1,5 +1,5 @@
 {
-  "source": "MITRE ATT&CK Enterprise (Cloud / IaaS platform). Technique IDs and names verified against https://attack.mitre.org/ for Google Cloud Platform semantics.",
+  "source": "MITRE ATT&CK Enterprise (Cloud / Web Application identity & data collection semantics mapped to Firebase Authentication, Firestore Security Rules, and local Document Service).",
   "techniques": [
     {
       "id": "T1078.004",
@@ -16,7 +16,7 @@
         "unexpected_source",
         "ioc_match"
       ],
-      "justification": "Operations were performed using valid Google Cloud service account identities outside their documented behavioral baseline."
+      "justification": "Operations were performed using valid Firebase Authentication user accounts outside their documented behavioral baseline."
     },
     {
       "id": "T1550.001",
@@ -27,9 +27,10 @@
       ],
       "url": "https://attack.mitre.org/techniques/T1550/001/",
       "triggers": [
-        "unexpected_impersonation"
+        "unexpected_privilege_escalation",
+        "stale_claim_session_reuse"
       ],
-      "justification": "A service account minted and used a short-lived impersonated access token via the IAM Credentials API to pivot to another identity's resources."
+      "justification": "An already-minted Firebase ID token containing elevated or stale custom claims remained usable until explicit session revocation or token expiry."
     },
     {
       "id": "T1530",
@@ -39,10 +40,10 @@
       ],
       "url": "https://attack.mitre.org/techniques/T1530/",
       "triggers": [
-        "sensitive_gcs_success",
-        "cloud_run_exposed_storage"
+        "sensitive_firestore_success",
+        "document_service_exposed_firestore"
       ],
-      "justification": "Sensitive synthetic objects were read from a Cloud Storage bucket directly or indirectly through the Cloud Run document-processing service."
+      "justification": "Synthetic sensitive records or documents were retrieved from Cloud Firestore directly or via the locally hosted Document Service."
     },
     {
       "id": "T1098.003",
@@ -55,8 +56,8 @@
       "triggers": [
         "policy_deviation_grant"
       ],
-      "justification": "An unapproved GCP IAM role binding was added to grant access beyond the approved least-privilege baseline."
+      "justification": "An unapproved Firebase Security Rules grant, custom claim, or Document Service entitlement was added beyond the approved baseline."
     }
   ],
-  "unmapped_note": "Direct Firestore reads and private Cloud Run invocations without impersonation or storage exposure are recorded as observed evidence and indirect attack-path steps."
+  "unmapped_note": "Firestore Security Rules govern client/REST document access and are distinct from GCP infrastructure IAM; the Document Service is locally hosted and connected to genuine Firestore data."
 }

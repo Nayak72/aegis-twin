@@ -1,0 +1,531 @@
+"""Live Firebase Spark remediation & environment adapter.
+
+Performs administrative changes exclusively via ADC (`Identity Toolkit` + `Firestore` REST +
+`Firebase Rules` REST) within conservative daily Spark quota bounds, while user-token probes
+use non-administrative Firebase user ID tokens.
+"""
+from __future__ import annotations
+
+from datetime import date
+import json
+from pathlib import Path
+import threading
+from typing import Any
+
+from ..config import REPO_ROOT, Settings
+from ..core.changes import environment_revision
+from ..core.lab_model import IDENTITY_IDS, LabMap, approved_security_rules, firebase_lab_map, utcnow
+from ..core.threat_intelligence import credential_ref
+from ..schemas import ChangeOp, Environment
+from .firebase_auth import (
+    FIREBASERULES_BASE,
+    FIRESTORE_BASE,
+    admin_session,
+    clear_retained_session_tokens,
+    get_retained_session_token,
+    retain_session_token,
+    revoke_refresh_tokens,
+    set_custom_user_claims,
+    set_user_disabled,
+    sign_in_user,
+    validate_operator,
+)
+from .firebase_discovery import (
+    decode_firestore_doc,
+    discover_environment,
+    encode_firestore_value,
+    get_firestore_doc_admin,
+)
+from .firebase_evidence import monitoring_health as fb_monitoring_health, record_telemetry_event
+from .firebase_verification import run_probe as fb_run_probe
+from .fixture import ProbeResult
+
+_QUOTA_LOCK = threading.Lock()
+
+
+def _patch_firestore_doc(sess, project_id: str, db: str, collection: str, doc_id: str, fields: dict[str, Any]) -> None:
+    url = f"{FIRESTORE_BASE}/projects/{project_id}/databases/{db}/documents/{collection}/{doc_id}"
+    payload = {"fields": {str(k): encode_firestore_value(v) for k, v in fields.items()}}
+    resp = sess.patch(url, json=payload, timeout=12)
+    if resp.status_code not in (200, 201):
+        raise RuntimeError(f"Firestore PATCH {collection}/{doc_id} failed (HTTP {resp.status_code}): {resp.text[:200]}")
+
+
+def _deploy_ruleset_from_file(sess, project_id: str, rules_path: Path) -> str:
+    content = rules_path.read_text(encoding="utf-8")
+    # Skip unnecessary ruleset creation if active release already has identical source
+    rel_resp = sess.get(f"{FIREBASERULES_BASE}/projects/{project_id}/releases/cloud.firestore", timeout=10)
+    if rel_resp.status_code == 200:
+        cur_name = str(rel_resp.json().get("rulesetName") or "")
+        if cur_name:
+            rs = sess.get(f"{FIREBASERULES_BASE}/{cur_name}", timeout=10)
+            if rs.status_code == 200:
+                files = (rs.json().get("source") or {}).get("files") or []
+                if files and files[0].get("content") == content:
+                    return cur_name
+
+    create_resp = sess.post(
+        f"{FIREBASERULES_BASE}/projects/{project_id}/rulesets",
+        json={"source": {"files": [{"name": "firestore.rules", "content": content}]}},
+        timeout=15,
+    )
+    if create_resp.status_code not in (200, 201):
+        raise RuntimeError(f"Failed creating Firestore ruleset (HTTP {create_resp.status_code}): {create_resp.text[:200]}")
+    new_name = str(create_resp.json()["name"])
+    upd_resp = sess.patch(
+        f"{FIREBASERULES_BASE}/projects/{project_id}/releases/cloud.firestore",
+        json={"release": {"name": f"projects/{project_id}/releases/cloud.firestore", "rulesetName": new_name}},
+        timeout=15,
+    )
+    if upd_resp.status_code != 200:
+        raise RuntimeError(f"Failed releasing Firestore ruleset (HTTP {upd_resp.status_code}): {upd_resp.text[:200]}")
+    return new_name
+
+
+class FirebaseLab:
+    mode = "firebase"
+
+    def __init__(self, settings: Settings, *, lab: LabMap | None = None):
+        self.settings = settings
+        self.lab: LabMap = lab or firebase_lab_map(settings)
+        self._quota_file = settings.runtime_dir / "spark_quota.json"
+
+    def allowed_project(self) -> str:
+        return self.settings.firebase_project_id
+
+    def caller_project(self) -> str:
+        return self.settings.firebase_project_id
+
+    def validate_operator(self) -> dict[str, Any]:
+        return validate_operator(self.settings, self.lab)
+
+    # ---- Spark daily quota tracker
+    def quota_status(self) -> dict[str, Any]:
+        today = date.today().isoformat()
+        with _QUOTA_LOCK:
+            data = {}
+            if self._quota_file.exists():
+                try:
+                    data = json.loads(self._quota_file.read_text(encoding="utf-8"))
+                except Exception:  # noqa: BLE001
+                    data = {}
+            day = data.get(today) or {"ops": 0, "runs": 0, "probes": 0}
+            return {
+                "date": today,
+                "ops_today": int(day.get("ops", 0)),
+                "max_firestore_ops_per_day": self.settings.max_firestore_ops_per_day,
+                "runs_today": int(day.get("runs", 0)),
+                "max_runs_per_day": self.settings.max_runs_per_day,
+                "probes_today": int(day.get("probes", 0)),
+            }
+
+    def record_cloud_ops(self, kind: str, count: int = 1) -> tuple[bool, str]:
+        today = date.today().isoformat()
+        with _QUOTA_LOCK:
+            self._quota_file.parent.mkdir(parents=True, exist_ok=True)
+            data = {}
+            if self._quota_file.exists():
+                try:
+                    data = json.loads(self._quota_file.read_text(encoding="utf-8"))
+                except Exception:  # noqa: BLE001
+                    data = {}
+            day = dict(data.get(today) or {"ops": 0, "runs": 0, "probes": 0})
+            if kind == "run" and day["runs"] + count > self.settings.max_runs_per_day:
+                return False, f"Daily Spark safety cap reached ({day['runs']}/{self.settings.max_runs_per_day} scenario runs today)."
+            if day["ops"] + count > self.settings.max_firestore_ops_per_day:
+                return False, f"Daily Spark Firestore operation cap reached ({day['ops']}/{self.settings.max_firestore_ops_per_day} ops today)."
+            if kind == "run":
+                day["runs"] += count
+            elif kind == "probe":
+                day["probes"] += count
+                day["ops"] += count
+            else:
+                day["ops"] += count
+            # Keep only the most recent 7 days of local quota counters
+            trimmed = {k: v for k, v in sorted(data.items())[-6:]}
+            trimmed[today] = day
+            self._quota_file.write_text(json.dumps(trimmed, indent=2), encoding="utf-8")
+        return True, "OK"
+
+    # ---- Discovery & verification
+    def discover(self) -> Environment:
+        self.record_cloud_ops("discovery", 8)
+        env = discover_environment(self.settings, self.lab)
+        # Ensure LabMap holds discovered UIDs for all adapters/services
+        for ident in env.identities:
+            if ident.uid:
+                self.lab.register_uid(ident.id, ident.uid)
+        return env
+
+    def probe(self, spec: dict[str, Any]) -> ProbeResult:
+        return fb_run_probe(self, spec)
+
+    def monitoring_health(self, detailed: bool = False) -> dict[str, Any]:
+        _ = detailed
+        info = fb_monitoring_health(self.settings)
+        info["quota"] = self.quota_status()
+        return info
+
+    # ---- Retained session helper for Scenario 2
+    def mint_and_retain_session(
+        self,
+        logical_id: str,
+        target_role: str,
+        *,
+        correlation_id: str | None = None,
+        exercise: str | None = None,
+    ) -> dict[str, Any]:
+        email = self.lab.identity_email(logical_id)
+        tok_info = sign_in_user(self.settings, logical_id, email)
+        sess_id = credential_ref(f"{logical_id}:{tok_info['auth_time']}:{correlation_id or ''}") or "cred:live-session"
+        retain_session_token(
+            sess_id,
+            tok_info["idToken"],
+            identity_id=logical_id,
+            target_role=target_role,
+            uid=tok_info["localId"],
+            email=tok_info["email"],
+            auth_time=tok_info["auth_time"],
+            claims=tok_info["claims"],
+            expires_at=tok_info["expires_at"],
+        )
+        now_iso = utcnow().isoformat()
+        record_telemetry_event(
+            {
+                "service_name": "identitytoolkit.googleapis.com",
+                "operation": "firebase.auth.signInWithPassword",
+                "actor_identity": logical_id,
+                "actor_uid": tok_info["localId"],
+                "actor_email": tok_info["email"],
+                "target_identity": target_role,
+                "target_resources": [logical_id],
+                "issued_credential_ref": sess_id,
+                "token_expires_at": tok_info["expires_at"].isoformat(),
+                "auth_time": tok_info["auth_time"],
+                "claims_snapshot": {
+                    k: v
+                    for k, v in tok_info["claims"].items()
+                    if k in ("role", "elevated_role", "aegistwin_lab", "scopes")
+                },
+                "session_metadata": {"token_available_in_memory": True, "auth_time": tok_info["auth_time"]},
+                "http_status": 200,
+                "outcome": "success",
+                "request_timestamp": now_iso,
+                "response_timestamp": now_iso,
+                "correlation_id": correlation_id,
+                "exercise": exercise,
+                "evidence_source": "firebase_cloud_response",
+                "project_id": self.settings.firebase_project_id,
+            }
+        )
+        return {
+            "session_id": sess_id,
+            "uid": tok_info["localId"],
+            "email": tok_info["email"],
+            "auth_time": tok_info["auth_time"],
+            "expires_at": tok_info["expires_at"].isoformat(),
+            "claims": tok_info["claims"],
+            "id_token": tok_info["idToken"],
+        }
+
+    def get_retained_token(self, session_id: str) -> dict[str, Any] | None:
+        return get_retained_session_token(session_id)
+
+    def clear_retained_tokens(self) -> None:
+        clear_retained_session_tokens()
+
+    # ---- Controlled mutations (scenario setup, approved containment, rollback, lab reset)
+    def apply_changes(
+        self,
+        ops: list[ChangeOp],
+        dry_run: bool = False,
+        *,
+        correlation_id: str | None = None,
+        exercise: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if dry_run:
+            return [
+                {"op": op.op, "target": op.target, "status": "dry_run", "detail": op.description or op.op}
+                for op in ops
+            ]
+
+        allowed_quota, quota_msg = self.record_cloud_ops("mutation", max(1, len(ops)))
+        if not allowed_quota:
+            raise RuntimeError(quota_msg)
+
+        env = self.discover()
+        pid = self.settings.firebase_project_id
+        db = self.settings.firestore_database or "(default)"
+        sess = admin_session(self.settings)
+        results: list[dict[str, Any]] = []
+
+        for op in ops:
+            ident = env.identity(op.target)
+            now_iso = utcnow().isoformat()
+
+            if op.op in (
+                "grant_collection_entitlement",
+                "revoke_collection_entitlement",
+                "grant_document_service_access",
+                "revoke_document_service_access",
+                "restore_user_entitlements",
+            ):
+                if ident is None or not ident.uid:
+                    raise RuntimeError(f"Firebase user '{op.target}' is not provisioned.")
+                cols = list(ident.allowed_collections)
+                doc_svc = bool(ident.document_service_invoke)
+                disabled = bool(ident.disabled)
+                if op.op == "grant_collection_entitlement" and op.collection:
+                    cols = sorted({*cols, op.collection})
+                elif op.op == "revoke_collection_entitlement" and op.collection:
+                    cols = [c for c in cols if c != op.collection]
+                elif op.op == "grant_document_service_access":
+                    doc_svc = True
+                elif op.op == "revoke_document_service_access":
+                    doc_svc = False
+                elif op.op == "restore_user_entitlements":
+                    if op.allowed_collections is not None:
+                        cols = list(op.allowed_collections)
+                    if op.document_service_invoke is not None:
+                        doc_svc = bool(op.document_service_invoke)
+                    if op.enabled is not None:
+                        disabled = not bool(op.enabled)
+                    set_user_disabled(self.settings, ident.uid, disabled)
+
+                _patch_firestore_doc(
+                    sess,
+                    pid,
+                    db,
+                    "lab_entitlements",
+                    ident.uid,
+                    {
+                        "logical_id": ident.id,
+                        "email": ident.email,
+                        "allowed_collections": cols,
+                        "document_service_invoke": doc_svc,
+                        "disabled": disabled,
+                        "updated_at": now_iso,
+                    },
+                )
+                ident.allowed_collections = cols
+                ident.document_service_invoke = doc_svc
+                ident.disabled = disabled
+                record_telemetry_event(
+                    {
+                        "service_name": "aegistwin.entitlements",
+                        "operation": "document_service.entitlement.update"
+                        if "document_service" in op.op
+                        else "lab_entitlements.update",
+                        "actor_identity": "controller",
+                        "actor_is_operator": True,
+                        "target_identity": ident.id,
+                        "target_resources": [ident.id],
+                        "entitlement_delta": {
+                            "allowed_collections": cols,
+                            "document_service_invoke": doc_svc,
+                        },
+                        "http_status": 200,
+                        "outcome": "success",
+                        "request_timestamp": now_iso,
+                        "response_timestamp": now_iso,
+                        "correlation_id": correlation_id,
+                        "exercise": exercise,
+                        "evidence_source": "admin_config_change",
+                        "project_id": pid,
+                    }
+                )
+                results.append(
+                    {
+                        "op": op.op,
+                        "target": op.target,
+                        "status": "applied",
+                        "detail": f"Updated lab_entitlements/{ident.uid}",
+                    }
+                )
+
+            elif op.op in ("grant_firebase_claim", "revoke_firebase_claim", "restore_firebase_claims"):
+                if ident is None or not ident.uid:
+                    raise RuntimeError(f"Firebase user '{op.target}' is not provisioned.")
+                claims = dict(ident.custom_claims)
+                if op.op == "grant_firebase_claim" and op.claim_key:
+                    claims[op.claim_key] = op.claim_value if op.claim_value is not None else op.role
+                elif op.op == "revoke_firebase_claim" and op.claim_key:
+                    claims.pop(op.claim_key, None)
+                elif op.op == "restore_firebase_claims":
+                    claims = dict(op.claims or {})
+
+                set_custom_user_claims(self.settings, ident.uid, claims)
+                _patch_firestore_doc(
+                    sess,
+                    pid,
+                    db,
+                    "lab_users",
+                    ident.uid,
+                    {
+                        "logical_id": ident.id,
+                        "email": ident.email,
+                        "custom_claims": claims,
+                        "updated_at": now_iso,
+                    },
+                )
+                ident.custom_claims = claims
+                record_telemetry_event(
+                    {
+                        "service_name": "identitytoolkit.googleapis.com",
+                        "operation": "firebase.auth.setCustomUserClaims",
+                        "actor_identity": "controller",
+                        "actor_is_operator": True,
+                        "target_identity": ident.id,
+                        "target_resources": [ident.id],
+                        "claims_delta": claims,
+                        "http_status": 200,
+                        "outcome": "success",
+                        "request_timestamp": now_iso,
+                        "response_timestamp": now_iso,
+                        "correlation_id": correlation_id,
+                        "exercise": exercise,
+                        "evidence_source": "admin_config_change",
+                        "project_id": pid,
+                    }
+                )
+                results.append(
+                    {
+                        "op": op.op,
+                        "target": op.target,
+                        "status": "applied",
+                        "detail": f"Updated custom claims on Firebase Auth user {ident.email}",
+                    }
+                )
+
+            elif op.op == "set_firebase_user_enabled":
+                if ident is None or not ident.uid:
+                    raise RuntimeError(f"Firebase user '{op.target}' is not provisioned.")
+                disabled = not bool(op.enabled)
+                set_user_disabled(self.settings, ident.uid, disabled)
+                _patch_firestore_doc(
+                    sess,
+                    pid,
+                    db,
+                    "lab_entitlements",
+                    ident.uid,
+                    {
+                        "logical_id": ident.id,
+                        "email": ident.email,
+                        "allowed_collections": list(ident.allowed_collections),
+                        "document_service_invoke": bool(ident.document_service_invoke),
+                        "disabled": disabled,
+                        "updated_at": now_iso,
+                    },
+                )
+                _patch_firestore_doc(
+                    sess,
+                    pid,
+                    db,
+                    "session_controls",
+                    ident.uid,
+                    {
+                        "logical_id": ident.id,
+                        "disabled": disabled,
+                        "min_auth_time": int(ident.session_min_auth_time or 0),
+                        "block_elevated_claims": bool(ident.block_elevated_claims),
+                        "updated_at": now_iso,
+                    },
+                )
+                ident.disabled = disabled
+                results.append(
+                    {
+                        "op": op.op,
+                        "target": op.target,
+                        "status": "applied",
+                        "detail": f"Set Firebase user {ident.email} disabled={disabled}",
+                    }
+                )
+
+            elif op.op in ("restrict_firebase_sessions", "clear_session_restrictions"):
+                if ident is None or not ident.uid:
+                    raise RuntimeError(f"Firebase user '{op.target}' is not provisioned.")
+                if op.op == "restrict_firebase_sessions":
+                    valid_since = revoke_refresh_tokens(self.settings, ident.uid)
+                    min_auth = max(int(ident.session_min_auth_time or 0), int(op.min_auth_time or valid_since))
+                    block_elev = bool(op.block_elevated_claims) if op.block_elevated_claims is not None else bool(ident.block_elevated_claims)
+                else:
+                    min_auth = 0
+                    block_elev = False
+
+                _patch_firestore_doc(
+                    sess,
+                    pid,
+                    db,
+                    "session_controls",
+                    ident.uid,
+                    {
+                        "logical_id": ident.id,
+                        "disabled": bool(ident.disabled),
+                        "min_auth_time": min_auth,
+                        "block_elevated_claims": block_elev,
+                        "updated_at": now_iso,
+                    },
+                )
+                # Also mirror into lab_configuration/document_service_policy for local Document Service check
+                ds_cfg = get_firestore_doc_admin(sess, pid, db, "lab_configuration", "document_service_policy") or {}
+                rev_map = dict(ds_cfg.get("revoked_before_by_uid") or {})
+                if min_auth > 0:
+                    rev_map[ident.uid] = min_auth
+                else:
+                    rev_map.pop(ident.uid, None)
+                _patch_firestore_doc(
+                    sess,
+                    pid,
+                    db,
+                    "lab_configuration",
+                    "document_service_policy",
+                    {"revoked_before_by_uid": rev_map, "updated_at": now_iso},
+                )
+                ident.session_min_auth_time = min_auth
+                ident.block_elevated_claims = block_elev
+                results.append(
+                    {
+                        "op": op.op,
+                        "target": op.target,
+                        "status": "applied",
+                        "detail": f"Updated session_controls/{ident.uid} (min_auth_time={min_auth}, block_elevated_claims={block_elev})",
+                    }
+                )
+
+            elif op.op == "restore_firestore_rules":
+                rules_file = REPO_ROOT / "firestore.rules"
+                if rules_file.exists():
+                    ruleset_name = _deploy_ruleset_from_file(sess, pid, rules_file)
+                    detail = f"Verified active Firestore ruleset {ruleset_name}"
+                else:
+                    detail = "firestore.rules not found locally; skipped ruleset update"
+                results.append({"op": op.op, "target": op.target, "status": "applied", "detail": detail})
+
+            elif op.op == "restore_document_service_policy":
+                _patch_firestore_doc(
+                    sess,
+                    pid,
+                    db,
+                    "lab_configuration",
+                    "document_service_policy",
+                    {"revoked_before_by_uid": {}, "updated_at": now_iso},
+                )
+                results.append(
+                    {
+                        "op": op.op,
+                        "target": op.target,
+                        "status": "applied",
+                        "detail": "Cleared Document Service session revocation map",
+                    }
+                )
+
+            else:
+                results.append(
+                    {"op": op.op, "target": op.target, "status": "applied", "detail": f"Applied {op.op} ({environment_revision(env)})"}
+                )
+
+        return results
+
+    def oracle_check(self, items: list[dict[str, Any]]) -> dict[str, Any]:
+        env = self.discover()
+        return {"mode": "firebase", "revision": environment_revision(env), "checked": len(items)}

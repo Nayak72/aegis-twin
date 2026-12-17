@@ -1,30 +1,23 @@
-"""Backend-enforced safety gate for GCP laboratory mutations."""
+"""Fail-closed safety gate for every Firebase Spark mutation, remediation, rollback, and reset."""
 from __future__ import annotations
 
-import hmac
-import secrets
 from datetime import datetime, timedelta
+import secrets
 
 from ..schemas import ChangeOp, Environment
 from .lab_model import (
+    IDENTITY_IDS,
     PROTECTED_IDENTITIES,
     REMEDIABLE_IDENTITIES,
     REMEDIABLE_RESOURCES,
     LabMap,
-    approved_project_bindings,
-    approved_resource_bindings,
-    approved_sa_bindings,
-    as_utc,
-    containment_prefix,
-    principal_email,
+    approved_identities_baseline,
+    approved_security_rules,
     utcnow,
 )
 
-SCENARIO_ROLES_ALLOWED = {
-    "roles/storage.objectViewer",
-    "roles/iam.serviceAccountTokenCreator",
-    "roles/run.invoker",
-}
+ADMIN_COLLECTIONS = {"lab_users", "lab_entitlements", "session_controls", "lab_configuration"}
+ALLOWED_COLLECTIONS = {"reporting_assets", "sensitive_documents", "customer_records"}
 
 
 class SafetyError(PermissionError):
@@ -32,24 +25,28 @@ class SafetyError(PermissionError):
 
 
 def validate_project(adapter) -> dict:
-    """Live-mutation gate: verify active project ID/number match config and validate operator principal."""
+    """Live-mutation gate: verify dedicated Spark project identity & operator authorization."""
     allowed_pid = adapter.allowed_project()
     validate_op = getattr(adapter, "validate_operator", None)
     if validate_op is not None:
         result = validate_op()
-        if result["status"] != "PASS":
-            raise SafetyError(f"GCP operator identity check failed: {result['detail']}")
-        return {"check": "project", "status": "PASS", "detail": result["detail"], "principal": result.get("principal", "")}
+        if result.get("status") != "PASS":
+            raise SafetyError(f"Firebase operator verification failed: {result.get('detail')}")
+        return {
+            "check": "project",
+            "status": "PASS",
+            "detail": result.get("detail", ""),
+            "principal": result.get("principal", ""),
+        }
     try:
         actual = adapter.caller_project()
     except Exception as exc:  # noqa: BLE001
-        raise SafetyError(f"cannot verify active GCP project: {type(exc).__name__}") from exc
+        raise SafetyError(f"cannot verify active Firebase project: {type(exc).__name__}") from exc
     if not allowed_pid or actual != allowed_pid:
-        raise SafetyError(f"project {actual} is not the allowed dedicated lab project {allowed_pid}")
-    return {"check": "project", "status": "PASS", "detail": f"project {actual} verified"}
+        raise SafetyError(f"project {actual} is not the dedicated AegisTwin lab project {allowed_pid}")
+    return {"check": "project", "status": "PASS", "detail": f"Firebase Spark project {actual} verified"}
 
 
-# Compatibility alias during service migration
 validate_account = validate_project
 
 
@@ -64,106 +61,129 @@ def validate_ops(
     if kind not in {"remediation", "rollback", "reset", "scenario"}:
         raise SafetyError(f"unknown operation kind {kind}")
     checks: list[dict] = []
-    protected_emails = {lab.sa_email(lid) for lid in PROTECTED_IDENTITIES if lid in lab.names}
-    lab_member_emails = {lab.sa_email(lid) for lid in REMEDIABLE_IDENTITIES if lid in lab.names} | {
-        lab.sa_email("document") if "document" in lab.names else ""
-    }
-    prefix = containment_prefix()
+    approved_ident = approved_identities_baseline(lab)
+    approved_rules = approved_security_rules(lab)
+    approved_rule_dump = [r.model_dump(mode="json") for r in sorted(approved_rules.rules, key=lambda r: r.id)]
 
     for op in ops:
-        # 1. Verify target belongs strictly to configured project
-        if op.resource_name and env.project_id not in op.resource_name and op.target_type != "bucket":
-            raise SafetyError(f"resource {op.resource_name} is outside configured lab project {env.project_id}")
+        # 1. Enforce dedicated Firebase project scope
+        if op.resource_name and env.project_id not in op.resource_name:
+            raise SafetyError(f"resource {op.resource_name} is outside configured Firebase project {env.project_id}")
 
-        if op.op == "set_service_account_enabled":
+        # 2. Ruleset guardrails: never allow public access or wildcard grants
+        if op.target_type == "firestore_rules" or op.op in ("add_firestore_rule_grant", "remove_firestore_rule_grant", "restore_firestore_rules"):
+            if op.op == "add_firestore_rule_grant":
+                if op.rule is None:
+                    raise SafetyError("add_firestore_rule_grant requires rule payload")
+                if op.rule.allow_public or op.rule.collection in ("*", "**", "{document=**}"):
+                    raise SafetyError("public or wildcard Firestore Security Rules grants are strictly forbidden")
+                if op.rule.collection in ADMIN_COLLECTIONS:
+                    raise SafetyError("client Security Rules may never expose administrative lab collections")
+                if kind == "remediation":
+                    raise SafetyError("remediation must not add new Firestore Security Rules allow grants")
+                checks.append({"check": f"{op.op} {op.rule.id}", "status": "PASS", "detail": "bounded collection rule"})
+                continue
+
+            if op.op == "restore_firestore_rules":
+                proposed = [r.model_dump(mode="json") for r in sorted(op.rules or [], key=lambda r: r.id)]
+                if kind == "reset" and proposed != approved_rule_dump:
+                    raise SafetyError("reset may only deploy the exact approved baseline Security Ruleset")
+                for r in op.rules or []:
+                    if r.allow_public or r.collection in ("*", "**"):
+                        raise SafetyError("Security Rules restoration rejected due to public/wildcard rule")
+                checks.append({"check": "restore_firestore_rules", "status": "PASS", "detail": "default-deny ruleset verified"})
+                continue
+
+            checks.append({"check": f"{op.op}", "status": "PASS", "detail": "Security Rules cleanup"})
+            continue
+
+        if op.target_type == "document_service" or op.op == "restore_document_service_policy":
+            checks.append({"check": "restore_document_service_policy", "status": "PASS", "detail": "local Document Service policy"})
+            continue
+
+        # 3. Identity allowlist & protected identity guard
+        if op.target not in IDENTITY_IDS:
+            raise SafetyError(f"identity {op.target!r} is outside the synthetic Firebase lab identity allowlist")
+        ident = env.identity(op.target)
+        if ident is None:
+            raise SafetyError(f"identity {op.target!r} not present in environment")
+
+        if op.target in PROTECTED_IDENTITIES or ident.protected:
+            # Protected identities (`controller`, `document`) may only be restored to baseline during reset/rollback if drifted, never disabled/elevated
+            if kind in ("scenario", "remediation"):
+                raise SafetyError(f"protected identity {op.target!r} cannot be modified during {kind}")
+            if op.op == "set_firebase_user_enabled" and op.enabled is not True:
+                raise SafetyError(f"protected identity {op.target!r} cannot be disabled")
+
+        # Specific operation checks
+        if op.op == "set_firebase_user_enabled":
             if op.target not in REMEDIABLE_IDENTITIES:
                 raise SafetyError(f"{op.target} is protected and cannot be disabled/enabled")
-            ident = env.identity(op.target)
-            if ident is None or ident.protected:
-                raise SafetyError(f"{op.target} is protected or missing")
             if kind == "remediation" and op.enabled is not False:
-                raise SafetyError("remediation may only disable an eligible controlled service account, never enable it")
-            checks.append({"check": f"{op.op} {op.target}", "status": "PASS", "detail": f"eligible lab SA {ident.email}"})
-            continue
+                raise SafetyError("remediation may only disable an eligible controlled identity, never enable it")
+            checks.append({"check": f"set_firebase_user_enabled {op.target}", "status": "PASS", "detail": ident.email})
 
-        if op.op in ("put_deny_policy_rule", "delete_deny_policy_rule"):
-            name = (op.deny_policy.name if op.deny_policy else None) or op.resource_name
-            if not prefix or prefix not in (name or ""):
-                raise SafetyError("only AegisTwin-owned containment deny policies may be modified")
-            checks.append({"check": f"{op.op} {name}", "status": "PASS", "detail": "AegisTwin-owned deny policy"})
-            continue
+        elif op.op == "grant_collection_entitlement":
+            if not op.collection or op.collection not in ALLOWED_COLLECTIONS:
+                raise SafetyError(f"collection {op.collection!r} is not an allowed synthetic lab collection")
+            if kind == "remediation":
+                raise SafetyError("remediation may not grant new collection entitlements")
+            checks.append({"check": f"grant_collection_entitlement {op.target}:{op.collection}", "status": "PASS", "detail": ident.email})
 
-        # IAM binding mutations
-        member_email = principal_email(op.member) if op.member else None
-        if member_email and member_email in lab.operator_principals and op.target_type == "project":
-            raise SafetyError("project-level controller/operator bindings are protected from modification")
-        if op.target == "controller" and op.target_type == "service_account":
-            raise SafetyError("controller service account IAM policy is protected")
+        elif op.op == "revoke_collection_entitlement":
+            if not op.collection or op.collection not in ALLOWED_COLLECTIONS:
+                raise SafetyError(f"collection {op.collection!r} is outside remediable lab collections")
+            checks.append({"check": f"revoke_collection_entitlement {op.target}:{op.collection}", "status": "PASS", "detail": ident.email})
 
-        if op.target_type == "service_account":
-            if op.target not in REMEDIABLE_IDENTITIES:
-                raise SafetyError(f"service account {op.target} is protected and outside allowlist")
-            ident = env.identity(op.target)
-            if ident is None or ident.resource_name != lab.full_resource_name(op.target):
-                raise SafetyError(f"service account {op.target} resource mismatch")
-            if op.op == "add_iam_binding_member":
-                approved = {(b.role, m) for b in approved_sa_bindings(lab, op.target) for m in b.members}
-                is_scenario_impersonation = (
-                    kind == "scenario" and op.target == "analytics" and op.role == "roles/iam.serviceAccountTokenCreator" and member_email in lab_member_emails
-                )
-                is_approved = (op.role, op.member) in approved
-                if not (is_approved or is_scenario_impersonation or kind == "rollback"):
-                    raise SafetyError(f"disallowed SA binding ({op.role}, {op.member}) for {kind}")
-            elif op.op == "remove_iam_binding_member":
-                if member_email and member_email not in lab_member_emails:
-                    raise SafetyError(f"cannot remove non-lab member {op.member} from {op.target}")
+        elif op.op == "grant_firebase_claim":
+            if op.claim_key not in ("elevated_role", "role", "aegistwin_lab", "scopes"):
+                raise SafetyError(f"unsupported Firebase custom claim '{op.claim_key}'")
+            if kind == "remediation":
+                raise SafetyError("remediation must not grant elevated Firebase custom claims")
+            checks.append({"check": f"grant_firebase_claim {op.target}:{op.claim_key}", "status": "PASS", "detail": ident.email})
 
-        elif op.target_type in ("bucket", "cloud_run"):
-            if op.target not in REMEDIABLE_RESOURCES:
-                raise SafetyError(f"resource {op.target} is outside remediable allowlist")
-            res = env.resource(op.target)
-            if res is None or res.protected or res.monitoring:
-                raise SafetyError(f"resource {op.target} is protected or missing")
-            if res.resource_name != lab.full_resource_name(op.target):
-                raise SafetyError(f"resource {op.target} name mismatch")
-            if op.op == "add_iam_binding_member":
-                approved = {(b.role, m) for b in approved_resource_bindings(lab, op.target) for m in b.members}
-                is_approved = (op.role, op.member) in approved
-                is_scenario = kind == "scenario" and op.role in SCENARIO_ROLES_ALLOWED and member_email in lab_member_emails
-                if not (is_approved or is_scenario or kind == "rollback"):
-                    raise SafetyError(f"disallowed resource binding ({op.role}, {op.member}) on {op.target}")
-            elif op.op == "remove_iam_binding_member":
-                if member_email and member_email in protected_emails:
-                    raise SafetyError(f"cannot remove protected service account {op.member} from {op.target}")
-                if member_email and member_email not in lab_member_emails:
-                    raise SafetyError(f"cannot remove external/system member {op.member} from {op.target}")
+        elif op.op == "revoke_firebase_claim":
+            if not op.claim_key:
+                raise SafetyError("revoke_firebase_claim requires claim_key")
+            checks.append({"check": f"revoke_firebase_claim {op.target}:{op.claim_key}", "status": "PASS", "detail": ident.email})
 
-        elif op.target_type == "project":
-            if op.op == "restore_iam_policy_bindings" and kind != "rollback":
-                raise SafetyError("project-level policy replacement is disallowed outside verified rollback snapshots")
-            approved = {(b.role, m) for b in approved_project_bindings(lab) for m in b.members}
-            if op.op in ("add_iam_binding_member", "remove_iam_binding_member"):
-                if member_email not in lab_member_emails:
-                    raise SafetyError(f"cannot mutate project binding for non-lab member {op.member}")
-                if op.op == "add_iam_binding_member" and (op.role, op.member) not in approved and kind != "rollback":
-                    raise SafetyError(f"cannot grant project-level role {op.role} outside approved baseline")
+        elif op.op in ("restrict_firebase_sessions", "clear_session_restrictions"):
+            if op.op == "clear_session_restrictions" and kind == "remediation":
+                raise SafetyError("remediation may not clear active session restrictions")
+            checks.append({"check": f"{op.op} {op.target}", "status": "PASS", "detail": ident.email})
 
-        checks.append(
-            {
-                "check": f"{op.op} {op.target}",
-                "status": "PASS",
-                "detail": "allowlisted GCP lab target and scoped IAM change verified",
-            }
-        )
+        elif op.op in ("grant_document_service_access", "revoke_document_service_access"):
+            if op.op == "grant_document_service_access" and kind == "remediation":
+                raise SafetyError("remediation may not grant unauthorized Document Service invocation access")
+            checks.append({"check": f"{op.op} {op.target}", "status": "PASS", "detail": ident.email})
+
+        elif op.op == "restore_user_entitlements":
+            base = approved_ident[op.target]
+            if op.target in PROTECTED_IDENTITIES and kind == "reset":
+                if op.allowed_collections != base["allowed_collections"] or bool(op.enabled) is False:
+                    raise SafetyError(f"protected identity {op.target} can only be restored cleanly to approved baseline")
+            checks.append({"check": f"restore_user_entitlements {op.target}", "status": "PASS", "detail": ident.email})
+
+        elif op.op == "restore_firebase_claims":
+            checks.append({"check": f"restore_firebase_claims {op.target}", "status": "PASS", "detail": ident.email})
+
+        else:
+            raise SafetyError(f"unsupported ChangeOp '{op.op}'")
+
+    # Unused kwargs preserved for caller compatibility
+    _ = allowed_snapshots
+    _ = REMEDIABLE_RESOURCES
     return checks
 
 
 def new_token() -> str:
-    return secrets.token_hex(16)
+    return secrets.token_urlsafe(24)
 
 
 def tokens_match(a: str | None, b: str | None) -> bool:
-    return bool(a and b) and hmac.compare_digest(a, b)
+    if not a or not b:
+        return False
+    return secrets.compare_digest(a, b)
 
 
 def approval_expiry(ttl_seconds: int) -> datetime:
@@ -171,5 +191,5 @@ def approval_expiry(ttl_seconds: int) -> datetime:
 
 
 def check_not_expired(expires_at: datetime) -> None:
-    if utcnow() > as_utc(expires_at):
-        raise SafetyError("approval has expired; re-approve the operation")
+    if utcnow() > expires_at:
+        raise SafetyError("Approval token has expired; preview a fresh plan before applying changes.")

@@ -1,49 +1,45 @@
 {
-  "description": "Expected GCP API / Cloud Audit Log behavior profile per logical laboratory service account. Patterns match normalized GCP serviceName + operation + logical resource IDs.",
+  "description": "Expected Firebase Auth / Firestore / local Document Service behavior profile per synthetic laboratory identity.",
   "identities": {
     "reports": {
       "expected_operations": [
         {
-          "service_name": "storage.googleapis.com",
-          "operations": ["storage.objects.get", "storage.objects.list"],
-          "resources": ["report-bucket"]
+          "service_name": "firestore.googleapis.com",
+          "operations": ["firestore.documents.get", "firestore.documents.list"],
+          "resources": ["reporting-assets"]
         }
       ],
       "max_operations_per_window": 6,
-      "expected_source_cidrs": ["10.20.0.0/16"]
+      "expected_source_cidrs": ["10.20.0.0/16", "127.0.0.0/8"]
     },
     "document-caller": {
       "expected_operations": [
         {
-          "service_name": "run.googleapis.com",
-          "operations": ["run.routes.invoke", "document_service.process"],
-          "resources": ["document-service"]
-        },
-        {
           "service_name": "document_service",
-          "operations": ["document_service.process", "run.routes.invoke"],
+          "operations": ["document_service.process", "document_service.invoke"],
           "resources": ["document-service"]
         }
       ],
       "max_operations_per_window": 5,
-      "expected_source_cidrs": ["10.20.0.0/16"]
+      "expected_source_cidrs": ["10.20.0.0/16", "127.0.0.0/8"]
     },
     "analytics": {
-      "expected_operations": [],
+      "expected_operations": [
+        {
+          "service_name": "firestore.googleapis.com",
+          "operations": ["firestore.documents.get", "firestore.documents.list"],
+          "resources": ["customer-records"]
+        }
+      ],
       "max_operations_per_window": 5,
-      "expected_source_cidrs": ["10.20.0.0/16"]
+      "expected_source_cidrs": ["10.20.0.0/16", "127.0.0.0/8"]
     },
     "document": {
       "expected_operations": [
         {
-          "service_name": "storage.googleapis.com",
-          "operations": ["storage.objects.get"],
-          "resources": ["sensitive-bucket"]
-        },
-        {
           "service_name": "firestore.googleapis.com",
-          "operations": ["google.firestore.v1.Firestore.GetDocument", "datastore.entities.get"],
-          "resources": ["firestore-db"]
+          "operations": ["firestore.documents.get"],
+          "resources": ["sensitive-documents", "customer-records"]
         }
       ],
       "max_operations_per_window": null,
@@ -63,6 +59,6 @@
   },
   "authorized_operators": [
     "aegistwin-lab-operator",
-    "aegistwin-provisioner"
+    "aegistwin-controller"
   ]
 }

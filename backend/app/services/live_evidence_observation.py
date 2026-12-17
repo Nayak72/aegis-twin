@@ -68,8 +68,8 @@ def reconcile_interrupted():
 
 
 def start(rt, scenario_id, run_id, key):
-    if rt.settings.mode != "gcp" or rt.settings.dry_run:
-        raise conflict("live_observation_mode_required", "Live evidence observation requires Live GCP mode.")
+    if rt.settings.mode != "firebase" or rt.settings.dry_run:
+        raise conflict("live_observation_mode_required", "Live evidence observation requires Live Firebase mode.")
     if rt.settings.live_evidence_timeout_seconds <= 0 or rt.settings.live_evidence_poll_seconds <= 0:
         raise conflict("invalid_evidence_wait_settings", "Evidence timeout and poll interval must be positive.")
     scenario_workspace._scenario(rt, scenario_id)
@@ -81,8 +81,8 @@ def start(rt, scenario_id, run_id, key):
                     raise conflict("idempotency_conflict", "This key belongs to a different evidence observation.")
                 return _view(prior)
             run = db.scalars(select(ScenarioRunRow).where(ScenarioRunRow.run_id == run_id)).first()
-            if not run or run.scenario_id != scenario_id or run.mode != "gcp" or not run.active or run.archived:
-                raise conflict("active_gcp_run_required", "Evidence observation requires the selected active Live GCP run.")
+            if not run or run.scenario_id != scenario_id or run.mode != "firebase" or not run.active or run.archived:
+                raise conflict("active_firebase_run_required", "Evidence observation requires the selected active Live Firebase run.")
             running = db.scalars(select(EvidenceObservationRow).where(EvidenceObservationRow.run_id == run_id,
                                                                        EvidenceObservationRow.status == "RUNNING")).first()
             if running:

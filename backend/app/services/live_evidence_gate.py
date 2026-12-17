@@ -1,7 +1,7 @@
-"""Conservative evidence prerequisite for Live GCP workflow progression.
+"""Conservative evidence prerequisite for Live Firebase Spark workflow progression.
 
 Reads authoritative EventRow, IncidentRow, and ScenarioRunRow columns, checking
-provider == 'gcp', run scoping, and correlation against recorded controlled activity.
+provider == 'firebase', run scoping, and correlation against recorded controlled activity.
 """
 from __future__ import annotations
 
@@ -15,14 +15,14 @@ from ..models import EventRow, IncidentRow, ScenarioRunRow
 
 def _operation_matches(event: EventRow, expected: dict) -> bool:
     exp_op = expected.get("operation") or expected.get("event_name") or ""
-    exp_svc = expected.get("service_name") or expected.get("event_source") or ""
     if event.event_name == exp_op:
-        if event.event_source == exp_svc:
-            return True
-        # Trusted document_service application log and Cloud Run request log both correlate to Cloud Run invoke
-        if exp_svc in ("document_service", "run.googleapis.com") and event.event_source in ("document_service", "run.googleapis.com"):
-            return True
-    if exp_op == "run.routes.invoke" and event.event_name == "document_service.process":
+        return True
+    if exp_op in ("firestore.get", "firestore_get") and event.event_name == "firestore.documents.get":
+        return True
+    if exp_op in ("document_service.process", "document_service.invoke") and event.event_name in (
+        "document_service.process",
+        "document_service.invoke",
+    ):
         return True
     return False
 
@@ -37,7 +37,7 @@ def _correlation_progress(db, env_id: str, scenario_id: str, run_id: str, reques
             EventRow.run_id == run_id,
             EventRow.scenario_id == scenario_id,
             EventRow.data_source == "live",
-            EventRow.provider == "gcp",
+            EventRow.provider == "firebase",
             EventRow.outcome == "success",
         )
     ).all():
@@ -54,11 +54,11 @@ def _correlation_progress(db, env_id: str, scenario_id: str, run_id: str, reques
 
 
 def readiness(scenario_id: str, run_id: str) -> dict:
-    """Require an active Live GCP run and wholly live, run-attributed GCP detection evidence."""
+    """Require an active Live Firebase run and live, run-attributed Firebase detection evidence."""
     with session_scope() as db:
         run = db.scalars(select(ScenarioRunRow).where(ScenarioRunRow.run_id == run_id)).first()
-        if not run or run.scenario_id != scenario_id or run.mode != "gcp" or not run.active or run.archived:
-            return {"ready": False, "reason": "active_gcp_run_required"}
+        if not run or run.scenario_id != scenario_id or run.mode != "firebase" or not run.active or run.archived:
+            return {"ready": False, "reason": "active_firebase_run_required"}
         env_id = run.environment_id
         try:
             run_details = json.loads(run.details_json or "{}")
@@ -100,7 +100,7 @@ def readiness(scenario_id: str, run_id: str) -> dict:
             or incident.environment_id != env_id
             or incident.run_id != run_id
             or incident.scenario_id != scenario_id
-            or incident.mode != "gcp"
+            or incident.mode != "firebase"
         ):
             return {"ready": False, "reason": "matching_detection_required", **progress}
 
@@ -113,7 +113,7 @@ def readiness(scenario_id: str, run_id: str) -> dict:
         ).all()
         ids = set()
         for related in incidents:
-            if related.scenario_id != scenario_id or related.mode != "gcp":
+            if related.scenario_id != scenario_id or related.mode != "firebase":
                 return {"ready": False, "reason": "matching_detection_required", **progress}
             try:
                 evidence = json.loads(related.evidence_json or "{}")
@@ -128,7 +128,7 @@ def readiness(scenario_id: str, run_id: str) -> dict:
 
         events = db.scalars(select(EventRow).where(EventRow.environment_id == env_id, EventRow.event_id.in_(ids))).all()
         if len(events) != len(ids) or any(
-            e.data_source != "live" or e.provider != "gcp" or e.run_id != run_id or e.scenario_id != scenario_id for e in events
+            e.data_source != "live" or e.provider != "firebase" or e.run_id != run_id or e.scenario_id != scenario_id for e in events
         ):
             return {"ready": False, "reason": "live_attributed_support_required", **progress}
         if correlated != set(request_ids):

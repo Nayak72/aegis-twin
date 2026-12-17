@@ -1,20 +1,22 @@
-"""Starts and stops the GCP Pub/Sub event consumer and Cloud Logging API fallback poller."""
+"""Starts, polls, and drains trusted Firebase Spark + local Document Service evidence into SQLite."""
 from __future__ import annotations
 
 import json
 import logging
+import threading
+import time
 
 from sqlalchemy import func, select
 
+from ..adapters.firebase_evidence import FirebaseEvidenceCollector
 from ..core.lab_model import utcnow
 from ..core.threat_intelligence import parse_time
 from ..database import session_scope
-from ..models import EventRow, MonitoringCheckpointRow, OperationRow
+from ..models import EventRow, OperationRow
 from . import incident_service as inc
 from .runtime import Runtime
 
 log = logging.getLogger("aegistwin.listener")
-CHECKPOINT_KIND = "cloud_logging_poll_checkpoint"
 
 
 def _since_start(rt: Runtime, records: list[dict]) -> list[dict]:
@@ -22,7 +24,7 @@ def _since_start(rt: Runtime, records: list[dict]) -> list[dict]:
         return records
     kept = []
     for r in records:
-        ts = r.get("timestamp") or r.get("receiveTimestamp")
+        ts = r.get("request_timestamp") or r.get("timestamp") or r.get("event_time")
         try:
             if ts and parse_time(ts) >= rt.monitor_not_before:
                 kept.append(r)
@@ -30,7 +32,6 @@ def _since_start(rt: Runtime, records: list[dict]) -> list[dict]:
                 kept.append(r)
         except (KeyError, ValueError, TypeError):
             kept.append(r)
-    rt.monitor["skipped_pre_start_history"] = rt.monitor.get("skipped_pre_start_history", 0) + len(records) - len(kept)
     return kept
 
 
@@ -61,106 +62,85 @@ def _init_not_before(rt: Runtime) -> None:
                 rt.monitor_not_before = None
                 return
             start = parse_time(start)
-        inc.record_operation(db, "monitor_start", "live-gcp-monitoring", {"not_before": start.isoformat()}, status="RECORDED")
+        inc.record_operation(db, "monitor_start", "firebase-spark-instrumentation", {"not_before": start.isoformat()}, status="RECORDED")
     rt.monitor_not_before = start
 
 
+class _CollectorLoop:
+    def __init__(self, collector: FirebaseEvidenceCollector, interval_seconds: float = 1.0):
+        self.collector = collector
+        self.interval_seconds = interval_seconds
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> bool:
+        if self._thread is not None and self._thread.is_alive():
+            return True
+        self.collector.start()
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="aegistwin-firebase-telemetry", daemon=True)
+        self._thread.start()
+        return True
+
+    def stop(self) -> None:
+        self._stop.set()
+        self.collector.stop()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2)
+
+    def poll_once(self) -> int:
+        return self.collector.poll_once()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.collector.poll_once()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Firebase telemetry drain error: %s", exc)
+            self._stop.wait(self.interval_seconds)
+
+
 def start_listener(rt: Runtime) -> bool:
-    if rt.settings.is_fixture or not rt.settings.event_poll_enabled:
+    if rt.settings.is_fixture:
         return False
     _init_not_before(rt)
-    _start_logging_poller(rt)
-    if not rt.settings.pubsub_subscription or rt.consumer is not None:
-        return False
+    if rt.consumer is not None:
+        return True
 
-    from ..adapters.gcp_events import PubSubEventConsumer
+    def handle(records, _source=None):
+        filtered = _since_start(rt, records)
+        if not filtered:
+            return 0
+        res = inc.ingest_records(rt, filtered, "live")
+        rt.monitor["events_ingested"] = int(rt.monitor.get("events_ingested", 0)) + int(res.get("stored", 0))
+        rt.monitor["last_received_at"] = utcnow().isoformat()
+        return int(res.get("stored", 0))
 
-    def handle(records):
-        return inc.ingest_records(rt, _since_start(rt, records), "live")
-
-    def failure(message_id: str, reason: str):
-        with session_scope() as db:
-            inc.record_operation(db, "event_failure", message_id, {"reason": reason}, status="RECORDED")
-
-    rt.consumer = PubSubEventConsumer(
-        subscriber_client=rt.adapter.subscriber_client(),
-        subscription_path=rt.adapter.subscription_path(),
-        project_id=rt.settings.gcp_project_id,
-        on_records=handle,
-        on_failure=failure,
-        monitor_state=rt.monitor,
-    )
-    started = rt.consumer.start()
-    log.info("Pub/Sub pull consumer started=%s subscription=%s", started, rt.settings.pubsub_subscription)
+    collector = FirebaseEvidenceCollector(rt.settings, lab=rt.lab, ingest_fn=handle)
+    loop = _CollectorLoop(collector, interval_seconds=1.0)
+    started = loop.start()
+    rt.consumer = loop
+    rt.log_poller = collector
+    rt.monitor["connected"] = started
+    log.info("Firebase telemetry collector started=%s project=%s", started, rt.settings.firebase_project_id)
     return started
 
 
-def _start_logging_poller(rt: Runtime) -> None:
-    if getattr(rt, "log_poller", None) is not None:
-        return
-    from ..adapters.gcp_events import CloudLoggingPoller
-    from .drift import check_drift
+def poll_now(rt: Runtime) -> dict:
+    collected = 0
+    if rt.consumer is not None:
+        collected += int(rt.consumer.poll_once() or 0)
+    if rt.settings.drift_check_enabled and not rt.settings.is_fixture:
+        from .drift import check_drift
 
-    env_id = rt.settings.environment_id
-    ckpt_key = rt.settings.gcp_project_id or "default"
-
-    def handle(records):
-        return inc.ingest_records(rt, _since_start(rt, records), "live")
-
-    def load():
-        return load_poller_checkpoint(env_id, ckpt_key)
-
-    def save(state):
-        save_poller_checkpoint(env_id, ckpt_key, state)
-
-    rt.log_poller = CloudLoggingPoller(
-        logging_client=rt.adapter.logging_client(),
-        project_id=rt.settings.gcp_project_id,
-        on_records=handle,
-        monitor_state=rt.monitor,
-        poll_seconds=rt.settings.audit_log_poll_seconds,
-        extra_tick=(lambda: check_drift(rt)) if rt.settings.drift_check_enabled else None,
-        load_checkpoint=load,
-        save_checkpoint=save,
-        not_before=lambda: rt.monitor_not_before,
-    )
-    rt.log_poller.start()
-    log.info("Cloud Logging fallback poller started for project %s", rt.settings.gcp_project_id)
-
-
-def load_poller_checkpoint(env_id: str, key: str) -> dict | None:
-    with session_scope() as db:
-        row = db.scalars(
-            select(MonitoringCheckpointRow).where(
-                MonitoringCheckpointRow.environment_id == env_id,
-                MonitoringCheckpointRow.source == CHECKPOINT_KIND,
-                MonitoringCheckpointRow.checkpoint_key == key,
-            )
-        ).first()
-        return json.loads(row.cursor) if (row and row.cursor) else None
-
-
-def save_poller_checkpoint(env_id: str, key: str, state: dict) -> None:
-    with session_scope() as db:
-        row = db.scalars(
-            select(MonitoringCheckpointRow).where(
-                MonitoringCheckpointRow.environment_id == env_id,
-                MonitoringCheckpointRow.source == CHECKPOINT_KIND,
-                MonitoringCheckpointRow.checkpoint_key == key,
-            )
-        ).first()
-        serialized = json.dumps(state, default=str)
-        if row is None:
-            db.add(MonitoringCheckpointRow(environment_id=env_id, source=CHECKPOINT_KIND, checkpoint_key=key, cursor=serialized))
-        else:
-            row.cursor = serialized
-            row.updated_at = utcnow()
+        d = check_drift(rt)
+    else:
+        d = {"drift_findings": 0}
+    return {"telemetry_ingested": collected, "drift": d, "monitor": dict(rt.monitor)}
 
 
 def stop_listener(rt: Runtime) -> None:
-    if getattr(rt, "log_poller", None) is not None:
-        rt.log_poller.stop()
-        rt.log_poller = None
     if rt.consumer is not None:
         rt.consumer.stop()
         rt.consumer = None
+    rt.log_poller = None

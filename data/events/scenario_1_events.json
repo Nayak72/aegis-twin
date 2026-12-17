@@ -1,244 +1,53 @@
 {
   "dataset": "scenario_1",
-  "provider": "gcp",
-  "description": "Reporting service account reads sensitive GCS objects after excessive role grant.",
-  "labels": {
-    "expect_incident": true,
-    "scenario_id": "excessive_storage_access"
-  },
-  "note": "Synthetic GCP Cloud Audit Log / Cloud Run records. ${...} placeholders rendered per active LabMap.",
+  "provider": "firebase",
+  "description": "Scenario 1: Reporting identity receives excessive sensitive_documents entitlement and reads sensitive Firestore documents.",
+  "labels": {"expect_incident": true, "scenario_id": "excessive_firestore_access"},
   "records": [
     {
       "_offset_seconds": 0,
-      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Factivity",
-      "insertId": "fx-scenario_1-0000-52efd910",
-      "timestamp": "OFFSET+0",
-      "resource": {
-        "type": "gcs_bucket",
-        "labels": {
-          "project_id": "${project_id}",
-          "bucket_name": "${sensitive_bucket}"
-        }
-      },
-      "protoPayload": {
-        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
-        "serviceName": "storage.googleapis.com",
-        "methodName": "SetIamPolicy",
-        "resourceName": "//storage.googleapis.com/projects/_/buckets/${sensitive_bucket}",
-        "authenticationInfo": {
-          "principalEmail": "${controller_sa_email}"
-        },
-        "authorizationInfo": [
-          {
-            "resource": "//storage.googleapis.com/projects/_/buckets/${sensitive_bucket}",
-            "permission": "resourcemanager.projects.setIamPolicy",
-            "granted": true
-          }
-        ],
-        "requestMetadata": {
-          "callerIp": "10.20.0.15",
-          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
-        },
-        "status": {
-          "code": 0
-        },
-        "serviceData": {
-          "policyDelta": {
-            "bindingDeltas": [
-              {
-                "action": "ADD",
-                "role": "roles/storage.objectViewer",
-                "member": "serviceAccount:${reports_sa_email}"
-              }
-            ]
-          }
-        }
-      }
+      "service_name": "aegistwin.entitlements",
+      "operation": "lab_entitlements.update",
+      "actor_identity": "controller",
+      "actor_email": "${controller_email}",
+      "actor_is_operator": true,
+      "target_identity": "reports",
+      "target_resources": ["reports"],
+      "entitlement_delta": {"allowed_collections": ["reporting_assets", "sensitive_documents"]},
+      "http_status": 200,
+      "outcome": "success",
+      "source_ip": "127.0.0.1",
+      "evidence_source": "fixture_simulation"
     },
     {
-      "_offset_seconds": 20,
-      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
-      "insertId": "fx-scenario_1-0001-98ab4eed",
-      "timestamp": "OFFSET+20",
-      "resource": {
-        "type": "gcs_bucket",
-        "labels": {
-          "project_id": "${project_id}",
-          "bucket_name": "${report_bucket}",
-          "location": "${region}"
-        }
-      },
-      "protoPayload": {
-        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
-        "serviceName": "storage.googleapis.com",
-        "methodName": "storage.objects.get",
-        "resourceName": "projects/_/buckets/${report_bucket}/objects/reports/report-2026-01.csv",
-        "authenticationInfo": {
-          "principalEmail": "${reports_sa_email}"
-        },
-        "authorizationInfo": [
-          {
-            "resource": "projects/_/buckets/${report_bucket}/objects/reports/report-2026-01.csv",
-            "permission": "storage.objects.get",
-            "granted": true
-          }
-        ],
-        "requestMetadata": {
-          "callerIp": "10.20.0.15",
-          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
-        },
-        "status": {
-          "code": 0
-        }
-      }
+      "_offset_seconds": 12,
+      "service_name": "firestore.googleapis.com",
+      "operation": "firestore.documents.get",
+      "actor_identity": "reports",
+      "actor_email": "${reports_email}",
+      "collection": "sensitive_documents",
+      "document_id": "customer001.json",
+      "target_resources": ["sensitive-documents"],
+      "http_status": 200,
+      "outcome": "success",
+      "source_ip": "127.0.0.1",
+      "user_agent": "aegistwin-firebase-probe/3.0",
+      "evidence_source": "fixture_simulation"
     },
     {
-      "_offset_seconds": 40,
-      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
-      "insertId": "fx-scenario_1-0002-3203121c",
-      "timestamp": "OFFSET+40",
-      "resource": {
-        "type": "gcs_bucket",
-        "labels": {
-          "project_id": "${project_id}",
-          "bucket_name": "${sensitive_bucket}",
-          "location": "${region}"
-        }
-      },
-      "protoPayload": {
-        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
-        "serviceName": "storage.googleapis.com",
-        "methodName": "storage.objects.list",
-        "resourceName": "projects/_/buckets/${sensitive_bucket}",
-        "authenticationInfo": {
-          "principalEmail": "${reports_sa_email}"
-        },
-        "authorizationInfo": [
-          {
-            "resource": "projects/_/buckets/${sensitive_bucket}",
-            "permission": "storage.objects.list",
-            "granted": true
-          }
-        ],
-        "requestMetadata": {
-          "callerIp": "203.0.113.45",
-          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
-        },
-        "status": {
-          "code": 0
-        }
-      }
-    },
-    {
-      "_offset_seconds": 48,
-      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
-      "insertId": "fx-scenario_1-0003-b7815238",
-      "timestamp": "OFFSET+48",
-      "resource": {
-        "type": "gcs_bucket",
-        "labels": {
-          "project_id": "${project_id}",
-          "bucket_name": "${sensitive_bucket}",
-          "location": "${region}"
-        }
-      },
-      "protoPayload": {
-        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
-        "serviceName": "storage.googleapis.com",
-        "methodName": "storage.objects.get",
-        "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
-        "authenticationInfo": {
-          "principalEmail": "${reports_sa_email}"
-        },
-        "authorizationInfo": [
-          {
-            "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
-            "permission": "storage.objects.get",
-            "granted": true
-          }
-        ],
-        "requestMetadata": {
-          "callerIp": "203.0.113.45",
-          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
-        },
-        "status": {
-          "code": 0
-        }
-      }
-    },
-    {
-      "_offset_seconds": 51,
-      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
-      "insertId": "fx-scenario_1-0004-26effc0a",
-      "timestamp": "OFFSET+51",
-      "resource": {
-        "type": "gcs_bucket",
-        "labels": {
-          "project_id": "${project_id}",
-          "bucket_name": "${sensitive_bucket}",
-          "location": "${region}"
-        }
-      },
-      "protoPayload": {
-        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
-        "serviceName": "storage.googleapis.com",
-        "methodName": "storage.objects.get",
-        "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer002.json",
-        "authenticationInfo": {
-          "principalEmail": "${reports_sa_email}"
-        },
-        "authorizationInfo": [
-          {
-            "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer002.json",
-            "permission": "storage.objects.get",
-            "granted": true
-          }
-        ],
-        "requestMetadata": {
-          "callerIp": "203.0.113.45",
-          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
-        },
-        "status": {
-          "code": 0
-        }
-      }
-    },
-    {
-      "_offset_seconds": 54,
-      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
-      "insertId": "fx-scenario_1-0005-a237710e",
-      "timestamp": "OFFSET+54",
-      "resource": {
-        "type": "gcs_bucket",
-        "labels": {
-          "project_id": "${project_id}",
-          "bucket_name": "${sensitive_bucket}",
-          "location": "${region}"
-        }
-      },
-      "protoPayload": {
-        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
-        "serviceName": "storage.googleapis.com",
-        "methodName": "storage.objects.get",
-        "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer003.json",
-        "authenticationInfo": {
-          "principalEmail": "${reports_sa_email}"
-        },
-        "authorizationInfo": [
-          {
-            "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer003.json",
-            "permission": "storage.objects.get",
-            "granted": true
-          }
-        ],
-        "requestMetadata": {
-          "callerIp": "203.0.113.45",
-          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
-        },
-        "status": {
-          "code": 0
-        }
-      }
+      "_offset_seconds": 22,
+      "service_name": "firestore.googleapis.com",
+      "operation": "firestore.documents.get",
+      "actor_identity": "reports",
+      "actor_email": "${reports_email}",
+      "collection": "sensitive_documents",
+      "document_id": "customer002.json",
+      "target_resources": ["sensitive-documents"],
+      "http_status": 200,
+      "outcome": "success",
+      "source_ip": "127.0.0.1",
+      "user_agent": "aegistwin-firebase-probe/3.0",
+      "evidence_source": "fixture_simulation"
     }
   ]
 }

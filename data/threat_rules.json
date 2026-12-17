@@ -1,6 +1,6 @@
 {
-  "version": 2,
-  "provider": "gcp",
+  "version": 3,
+  "provider": "firebase",
   "severity_thresholds": {
     "Low": 0,
     "Medium": 30,
@@ -10,7 +10,7 @@
   "evidence_weights": {
     "unexpected_identity_behavior": 20,
     "unexpected_resource_access": 30,
-    "unexpected_impersonation": 30,
+    "unexpected_privilege_escalation": 30,
     "policy_deviation": 40,
     "critical_data_access": 40,
     "request_burst": 20,
@@ -29,31 +29,31 @@
       "id": "R01",
       "name": "Unexpected identity behaviour",
       "evidence": "unexpected_identity_behavior",
-      "description": "A controlled service account performs or attempts an operation inconsistent with its approved profile, exceeds its rate threshold, or originates outside expected CIDRs."
+      "description": "A synthetic Firebase identity performs or attempts an operation inconsistent with its approved profile, exceeds its rate threshold, or originates outside expected networks."
     },
     {
       "id": "R02",
-      "name": "Risky service account impersonation",
-      "evidence": "unexpected_impersonation",
-      "description": "A controlled service account calls GenerateAccessToken / GenerateIdToken / delegation APIs to impersonate another service account outside baseline."
+      "name": "Privilege escalation and residual session exposure",
+      "evidence": "unexpected_privilege_escalation",
+      "description": "A Firebase identity obtains an elevated custom claim or residual unexpired ID token carrying stale elevated claims to access restricted Firestore data."
     },
     {
       "id": "R03",
-      "name": "Unauthorized policy deviation",
+      "name": "Unauthorized Security Rules or entitlement deviation",
       "evidence": "policy_deviation",
-      "description": "A designated lab IAM binding, service account policy, or Cloud Run invoker policy deviates from the approved baseline outside authorized application maintenance."
+      "description": "Firestore Security Rules, lab_entitlements, Firebase custom claims, or local Document Service entitlements deviate from the approved Spark baseline outside authorized maintenance."
     },
     {
       "id": "R04",
-      "name": "Unexpected protected-resource access",
+      "name": "Unexpected protected Firestore access",
       "evidence": "unexpected_resource_access",
-      "description": "Abnormal read or access attempt against sensitive Cloud Storage objects or protected Firestore customer data."
+      "description": "Abnormal read or query against protected sensitive_documents or customer_records Firestore collections."
     },
     {
       "id": "R05",
-      "name": "Unexpected privileged workload invocation",
+      "name": "Unauthorized local Document Service invocation",
       "evidence": "unexpected_resource_access",
-      "description": "Unauthorized or anomalous private Cloud Run invocation enabling indirect exposure to downstream Firestore and Cloud Storage resources."
+      "description": "Unauthorized invocation of the locally hosted Document Service exposing genuine Firestore customer_records and sensitive_documents."
     },
     {
       "id": "R06",
@@ -64,43 +64,31 @@
   ],
   "scenario_patterns": [
     {
-      "scenario_id": "risky_service_account_impersonation",
-      "title": "Risky service account impersonation and Firestore exposure",
-      "classification": "Privilege escalation via unauthorized service account impersonation",
-      "requires": [
-        "R02"
-      ],
+      "scenario_id": "risky_privileged_session",
+      "title": "Privilege escalation and residual authenticated-session exposure",
+      "classification": "Privilege escalation via elevated Firebase custom claims and stale ID token reuse",
+      "requires": ["R02"],
       "or_impersonation_session": true
     },
     {
-      "scenario_id": "unauthorized_cloud_run_invocation",
-      "title": "Unauthorized Cloud Run invocation and indirect data exposure",
-      "classification": "Unauthorized IAM invoker binding enabling indirect workload data exposure",
-      "requires": [
-        "R05"
-      ],
-      "requires_targets_any": [
-        "document-service"
-      ]
+      "scenario_id": "unauthorized_document_invocation",
+      "title": "Unauthorized local Document Service invocation",
+      "classification": "Unauthorized entitlement enabling invocation of local Document Service connected to genuine Firestore data",
+      "requires": ["R05"],
+      "requires_targets_any": ["document-service"]
     },
     {
-      "scenario_id": "excessive_storage_access",
-      "title": "Excessive Cloud Storage access",
-      "classification": "Over-privileged reporting identity reading sensitive Cloud Storage objects",
-      "requires": [
-        "R04"
-      ],
-      "requires_targets_any": [
-        "sensitive-bucket"
-      ]
+      "scenario_id": "excessive_firestore_access",
+      "title": "Excessive Firestore permissions",
+      "classification": "Over-privileged reporting identity reading sensitive_documents via entitlement/rule deviation",
+      "requires": ["R04"],
+      "requires_targets_any": ["sensitive-documents", "customer-records"]
     },
     {
       "scenario_id": "abnormal_data_collection",
       "title": "Abnormal legitimate data collection",
-      "classification": "Abnormal bulk retrieval through an authorized Cloud Run invocation path",
-      "requires": [
-        "R06"
-      ]
+      "classification": "Abnormal bulk retrieval through the authorized local Document Service path",
+      "requires": ["R06"]
     }
   ],
   "indicator_classifications": [
@@ -110,7 +98,7 @@
     },
     {
       "indicator": "unexpected_source",
-      "classification": "Controlled service account credential used from unexpected network"
+      "classification": "Firebase identity credential used from unexpected network"
     }
   ]
 }

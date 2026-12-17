@@ -242,7 +242,7 @@ def generate_workflow_report(
         snap_outcome = terminal_outcome or wf.outcome or snap_status
         snap_stage = "REPORT_READY" if terminal_status or wf.stage in ("GENERATING_REPORT", "REPORT_READY") else wf.stage
         auths = _sanitize_auth_records(db, env_id, workflow_id)
-        mode_label = "Fixture (modelled offline)" if wf.mode == "fixture" else "Live GCP"
+        mode_label = "Fixture (modelled offline)" if wf.mode == "fixture" else "Live Firebase Spark"
 
         if run_row is not None:
             base = ws.build_report(rt, db, run_row)
@@ -391,7 +391,7 @@ def get_workflow_report(rt, workflow_id: str) -> tuple[dict, str]:
             "scenario_id": wf.scenario_id,
             "environment_id": wf.environment_id,
             "mode": wf.mode,
-            "report_type": "Fixture (modelled offline)" if wf.mode == "fixture" else "Live GCP",
+            "report_type": "Fixture (modelled offline)" if wf.mode == "fixture" else "Live Firebase Spark",
             "report_status": wf.report_status,
             "pending": wf.report_status == "PENDING",
             "final": False,

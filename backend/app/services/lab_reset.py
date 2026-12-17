@@ -1,10 +1,8 @@
-"""Allowlisted GCP Lab Reset through LabController ownership & OperationIntent journaling.
+"""Allowlisted Firebase Spark Lab Reset through LabController ownership & OperationIntent journaling.
 
-Reset restores the approved least-privilege GCP baseline (distinct from rollback).
-Temporary impersonation tokens cannot be individually revoked by removing Token Creator;
-if known unexpired tokens exist for a target service account, reset keeps (or applies)
-service account disablement protection until tokens expire and reports
-RESET_VERIFIED_WITH_TEMPORARY_PROTECTION instead of falsely re-enabling exposure.
+Reset restores approved least-privilege Firebase entitlements, custom claims, Document Service
+access, and Firestore Security Rules while preserving temporary session restrictions whenever
+retained ID tokens with stale elevated claims remain within lifetime.
 """
 from __future__ import annotations
 
@@ -20,8 +18,7 @@ from ..core.attack_analysis import analyze
 from ..core.changes import (
     describe_op,
     environment_revision,
-    restore_containment_deny_ops,
-    restore_policy_ops,
+    restore_baseline_ops,
     results_match_operations,
 )
 from ..core.dependencies import evaluate_services
@@ -38,7 +35,7 @@ from .runtime import Runtime
 
 
 def known_sessions(now=None, environment_id: str | None = None) -> list:
-    """Short-lived impersonation token metadata from scenario runs still within lifetime (never raw secrets)."""
+    """Retained Firebase ID token session metadata still within lifetime (never raw JWTs)."""
     now = now or utcnow()
     out, seen = [], set()
     with session_scope() as db:
@@ -58,28 +55,19 @@ def reset_ops(
     lab,
     reenable_service_accounts: bool,
     keep_disabled_sas: frozenset | set = frozenset(),
+    preserve_session_protection: bool = False,
 ) -> list[ChangeOp]:
-    """Build baseline restoration ChangeOps (read-modify-write IAM bindings + safe SA status)."""
-    ops: list[ChangeOp] = []
-    for target in ("project",) + tuple(sorted(REMEDIABLE_RESOURCES)) + tuple(sorted(REMEDIABLE_IDENTITIES)):
-        ops += restore_policy_ops(env, lab, target)
-    ops += restore_containment_deny_ops(env)
-    for target in sorted(REMEDIABLE_IDENTITIES):
-        ident = env.identity(target)
-        if ident is None or ident.protected:
-            continue
-        if reenable_service_accounts and ident.disabled and target not in keep_disabled_sas:
-            ops.append(
-                ChangeOp(
-                    op="set_service_account_enabled",
-                    target=target,
-                    target_type="service_account",
-                    resource_name=ident.resource_name,
-                    enabled=True,
-                    description=f"Re-enable controlled service account {ident.email}",
-                )
-            )
-    return ops
+    """Build Firebase Spark baseline restoration ChangeOps."""
+    ops = restore_baseline_ops(env, lab, preserve_session_protection=preserve_session_protection)
+    filtered: list[ChangeOp] = []
+    for op in ops:
+        if op.op == "restore_user_entitlements" and op.enabled is True:
+            cur = env.identity(op.target)
+            if cur and cur.disabled and (not reenable_service_accounts or op.target in keep_disabled_sas):
+                # Keep disabled status while preserving allowed_collections / document_service_invoke restoration
+                op = op.model_copy(update={"enabled": False})
+        filtered.append(op)
+    return filtered
 
 
 def session_exposure(env, sessions, now=None) -> list[dict]:
@@ -93,8 +81,8 @@ def session_exposure(env, sessions, now=None) -> list[dict]:
         out.append(
             {
                 "session": s.id,
-                "target_service_account": s.target_service_account,
-                "source_identity": s.source_identity,
+                "target_service_account": s.identity_id,
+                "source_identity": s.identity_id,
                 "expires_at": s.expires_at.isoformat() if s.expires_at else None,
                 "reachable_critical": res["reachable_critical"],
                 "unknown_critical": res["unknown_critical"],
@@ -130,36 +118,43 @@ def restoration_plan(
     now=None,
     cutoff: datetime | None = None,
 ) -> tuple[list[ChangeOp], list[str]]:
-    """Plan GCP baseline restoration while preventing premature re-enablement of SAs with unexpired tokens."""
+    """Plan Firebase Spark baseline restoration while preserving temporary session protection if elevated tokens exist."""
     now = now or utcnow()
     sessions = known_sessions(now, environment_id=env.environment_id) if sessions is None else sessions
     active_targets = {
-        s.target_service_account
+        s.identity_id
         for s in sessions
-        if s.active_at(now) and env.identity(s.target_service_account) is not None
+        if s.active_at(now) and env.identity(s.identity_id) is not None
     }
-    ops = reset_ops(env, lab, reenable_service_accounts, keep_disabled_sas=active_targets)
+    ops = reset_ops(
+        env,
+        lab,
+        reenable_service_accounts,
+        preserve_session_protection=bool(active_targets),
+    )
     notes: list[str] = []
     if active_targets:
         from ..core.changes import apply_ops
 
         after = apply_ops(env.model_copy(deep=True), ops)
-        still_exposed = {x["target_service_account"] for x in session_exposure(after, sessions, now) if x["reachable_critical"] or x["unknown_critical"]}
-        for target_sa_id in sorted(still_exposed):
-            ident = after.identity(target_sa_id)
-            if ident and not ident.disabled and target_sa_id in REMEDIABLE_IDENTITIES:
+        still_exposed = {x["source_identity"] for x in session_exposure(after, sessions, now) if x["reachable_critical"] or x["unknown_critical"]}
+        revoke_ts = int(now.timestamp())
+        for lid in sorted(still_exposed):
+            ident = after.identity(lid)
+            if ident and lid in REMEDIABLE_IDENTITIES:
                 ops.append(
                     ChangeOp(
-                        op="set_service_account_enabled",
-                        target=target_sa_id,
-                        target_type="service_account",
+                        op="restrict_firebase_sessions",
+                        target=lid,
+                        target_type="session_controls",
                         resource_name=ident.resource_name,
-                        enabled=False,
-                        description=f"Keep/disable {ident.email} temporarily while short-lived impersonated tokens remain unexpired",
+                        min_auth_time=revoke_ts,
+                        block_elevated_claims=True,
+                        description=f"Enforce session_controls protection on {ident.email} while retained ID tokens remain within lifetime",
                     )
                 )
         notes.append(
-            f"Temporary protection retained on {', '.join(sorted(active_targets))} until known short-lived impersonation tokens expire."
+            f"Temporary session_controls protection retained on {', '.join(sorted(active_targets))} until known elevated ID tokens expire."
         )
     return ops, notes
 
@@ -276,7 +271,7 @@ def actual_verification(rt: Runtime, env_before, sessions, retries: int | None =
             return "FAIL" if "FAIL" in st else ("UNKNOWN" if "UNKNOWN" in st else "PASS")
 
         return {
-            "method": "simulated probes (fixture)" if fixture else "live GCP probes via controlled identities",
+            "method": "simulated probes (fixture)" if fixture else "live Firebase user-token probes against Cloud Firestore & local Document Service",
             "services": services,
             "service_status": agg(services),
             "sessions": session_checks,
@@ -286,23 +281,48 @@ def actual_verification(rt: Runtime, env_before, sessions, retries: int | None =
         inc._close_operation_window(window_id)
 
 
-def _session_probe_specs(env_before, sessions) -> list[dict]:
+def _session_probe_specs(env_after, sessions) -> list[dict]:
     specs = []
-    for x in session_exposure(env_before, sessions):
+    seen_sess: set[str] = set()
+    for x in session_exposure(env_after, sessions):
         sess = next((s for s in sessions if s.id == x["session"]), None)
         for target in x["reachable_critical"]:
+            seen_sess.add(x["session"])
+            col = "customer_records" if target == "customer-records" else "sensitive_documents"
+            doc_id = "CUST001" if col == "customer_records" else "customer001.json"
             specs.append(
                 {
-                    "principal": None,
+                    "principal": x["source_identity"],
                     "session": sess,
                     "start": f"session:{x['session']}",
                     "target": target,
                     "resource": target,
-                    "kind": "impersonation_token_use",
-                    "collection": "customers",
-                    "customer_id": "CUST001",
+                    "kind": "retained_token_use",
+                    "collection": col,
+                    "document_id": doc_id,
                     "expect": "contained",
-                    "label": f"{x['target_service_account']} token -> {target}",
+                    "label": f"{x['source_identity']} retained ID token -> {col}/{doc_id}",
+                }
+            )
+    # Even when the post-restoration digital twin already shows the retained token contained,
+    # probe any unexpired elevated session directly to prove Firestore/auth denial independently.
+    now = utcnow()
+    for sess in sessions:
+        if sess.id in seen_sess or not sess.active_at(now):
+            continue
+        if (sess.claims_snapshot or {}).get("elevated_role") or sess.target_role:
+            specs.append(
+                {
+                    "principal": sess.identity_id,
+                    "session": sess,
+                    "start": f"session:{sess.id}",
+                    "target": "customer-records",
+                    "resource": "customer-records",
+                    "kind": "retained_token_use",
+                    "collection": "customer_records",
+                    "document_id": "CUST001",
+                    "expect": "contained",
+                    "label": f"{sess.identity_id} retained ID token -> customer_records/CUST001",
                 }
             )
     return specs
@@ -318,15 +338,24 @@ def verify_reset(
     fixture: bool = True,
 ) -> dict:
     now = now or utcnow()
-    active_targets = {s.target_service_account for s in sessions if s.active_at(now) and env.identity(s.target_service_account) is not None}
-    # A credential can expire after the restoration plan was frozen. Keep an
-    # already-disabled target protected for this verification, rather than
-    # reporting a failed restore solely because expiry crossed the boundary.
+    active_targets = {s.identity_id for s in sessions if s.active_at(now) and env.identity(s.identity_id) is not None}
     protected_targets = active_targets | {
-        s.target_service_account for s in sessions
-        if env.identity(s.target_service_account) is not None and env.identity(s.target_service_account).disabled
+        s.identity_id
+        for s in sessions
+        if env.identity(s.identity_id) is not None
+        and (
+            env.identity(s.identity_id).disabled
+            or env.identity(s.identity_id).block_elevated_claims
+            or int(env.identity(s.identity_id).session_min_auth_time or 0) > 0
+        )
     }
-    remaining = reset_ops(env, lab, reenable_service_accounts, keep_disabled_sas=protected_targets)
+    remaining = reset_ops(
+        env,
+        lab,
+        reenable_service_accounts,
+        keep_disabled_sas=protected_targets,
+        preserve_session_protection=bool(protected_targets),
+    )
     exposure = session_exposure(env, sessions, now)
     services = evaluate_services(env)
 
@@ -338,22 +367,27 @@ def verify_reset(
     )
     svc = "PASS" if all(s["status"] == "PASS" for s in services) else ("UNKNOWN" if any(s["status"] == "UNKNOWN" for s in services) else "FAIL")
     warnings = [
-        f"Temporary credential {x['session']} ({x['target_service_account']}, issued to {x['source_identity']}) can still reach {', '.join(x['reachable_critical'] or x['unknown_critical'])}"
+        f"Retained ID token {x['session']} ({x['source_identity']}) can still reach {', '.join(x['reachable_critical'] or x['unknown_critical'])}"
         for x in exposure
         if x["reachable_critical"] or x["unknown_critical"]
     ]
     temporary_protection = bool(
-        protected_targets and any(env.identity(sa) and env.identity(sa).disabled for sa in protected_targets)
+        protected_targets
+        and any(
+            (i := env.identity(lid)) is not None
+            and (i.disabled or i.block_elevated_claims or int(i.session_min_auth_time or 0) > 0)
+            for lid in protected_targets
+        )
     )
     if temporary_protection:
         warnings.append(
-            f"Temporary SA disablement retained on {', '.join(sorted(protected_targets))}; re-enable only after verifying credential expiry."
+            f"Temporary session_controls protection retained on {', '.join(sorted(protected_targets))} while elevated ID tokens remain within lifetime."
         )
     contained = contained if sessions else "NOT_APPLICABLE"
     model_ok = config == "PASS" and contained in ("PASS", "NOT_APPLICABLE") and svc == "PASS"
     if actual is None:
         actual_status, actual_avail = "UNKNOWN", "UNKNOWN"
-        level = "model only — actual verification unavailable"
+        level = "model only - actual verification unavailable"
     else:
         actual_avail = actual["service_status"]
         actual_status = actual["session_status"]
@@ -364,7 +398,7 @@ def verify_reset(
     if actual is not None and actual_avail == "FAIL":
         warnings.append("Live check: a legitimate service failed verification.")
     if actual is not None and actual_status == "FAIL":
-        warnings.append("Live check: an already-issued impersonation token can still access protected data.")
+        warnings.append("Live check: a retained Firebase ID token can still access protected data.")
     if actual is None or "UNKNOWN" in (actual_avail, actual_status):
         warnings.append("Actual verification unavailable or inconclusive.")
     if not guardrails_known:
@@ -687,7 +721,7 @@ def execute(rt: Runtime, req: ResetRequest, *, operator_ctx=None) -> dict:
         )
         try:
             after = rt.environment(fresh=True)
-            actual = actual_verification(rt, env, sessions)
+            actual = actual_verification(rt, after, sessions)
         except Exception as exc:  # noqa: BLE001
             scenario_workspace.mark_recovery("reset", f"post-restoration discovery/verification failed: {type(exc).__name__}: {exc}", env_id)
             out_inc = {
@@ -782,7 +816,7 @@ def execute(rt: Runtime, req: ResetRequest, *, operator_ctx=None) -> dict:
                     db,
                     env_id,
                     verified=True,
-                    status="BASELINE_WITH_TEMPORARY_PROTECTION" if temp_prot else "BASELINE_VERIFIED",
+                    status="BASELINE_WITH_SESSION_PROTECTION" if temp_prot else "BASELINE_VERIFIED",
                     baseline_revision=environment_revision(after),
                     temporary_protection=temp_prot,
                     details={"reset_id": reset_id, "temporary_protection": temp_prot},

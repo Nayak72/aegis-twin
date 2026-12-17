@@ -29,9 +29,9 @@ def build_adapter(settings: Settings):
         from .adapters.fixture import FixtureLab
 
         return FixtureLab(settings)
-    from .adapters.gcp_remediation import GcpLab
+    from .adapters.firebase_remediation import FirebaseLab
 
-    return GcpLab(settings)
+    return FirebaseLab(settings)
 
 
 def create_app(settings: Settings | None = None, adapter=None) -> FastAPI:
@@ -46,7 +46,7 @@ def create_app(settings: Settings | None = None, adapter=None) -> FastAPI:
             settings.database_url,
             environment_id=settings.environment_id,
             mode=settings.mode,
-            region=settings.gcp_region,
+            region=settings.region,
             legacy_database_path=settings.legacy_database_path,
         )
         rt = Runtime(settings, adapter or build_adapter(settings))
@@ -69,8 +69,11 @@ def create_app(settings: Settings | None = None, adapter=None) -> FastAPI:
         except ServiceError:
             pass  # surfaced honestly through /api/status
         if hasattr(rt.adapter, "validate_operator"):
-            try:  # read-only GCP identity check; the result (never credentials) is shown in /api/status and gates live mutations
+            try:  # read-only Firebase Spark project & ADC identity check; result surfaced via /api/status
+                import time
+
                 result = rt.adapter.validate_operator()
+                rt.adapter._operator_check = (time.monotonic(), result)
                 if result["status"] != "PASS":
                     log.warning("operator identity validation %s: %s", result["status"], result["detail"])
             except Exception as exc:  # noqa: BLE001
@@ -81,8 +84,8 @@ def create_app(settings: Settings | None = None, adapter=None) -> FastAPI:
         stop_listener(rt)
         set_runtime(None)
 
-    app = FastAPI(title="AegisTwin API", version="1.0.0", lifespan=lifespan,
-                  description="Threat intelligence-driven counterfactual containment planning for an isolated GCP lab.")
+    app = FastAPI(title="AegisTwin API", version="2.0.0", lifespan=lifespan,
+                  description="Threat intelligence-driven counterfactual containment planning for AegisTwin Firebase Spark.")
     cors_origins = sorted(auth_service.allowed_origins(settings))
     app.add_middleware(
         CORSMiddleware,
@@ -124,6 +127,9 @@ def create_app(settings: Settings | None = None, adapter=None) -> FastAPI:
     for r in (auth, environment, events, incidents, scenarios, simulation, remediation, reports):
         app.include_router(r.router)
     app.include_router(scenarios.workflows_router)
+    from lab.document_service.main import create_document_service_router
+
+    app.include_router(create_document_service_router(settings), prefix="/document-service")
     return app
 
 

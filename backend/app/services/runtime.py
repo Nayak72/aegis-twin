@@ -1,4 +1,4 @@
-"""Process-wide runtime: settings, GCP/Fixture adapter, cached environment and monitoring status."""
+"""Process-wide runtime: settings, Firebase Spark / Fixture adapter, cached environment and monitoring status."""
 from __future__ import annotations
 
 import logging
@@ -37,8 +37,8 @@ class Runtime:
         self._disc_seq = 0
         self._cached_seq = 0
         self.monitor = {
-            "source": "fixture-replay" if settings.is_fixture else "pubsub+cloud-logging",
-            "connected": settings.is_fixture,
+            "source": "fixture_simulation" if settings.is_fixture else "firebase_cloud_response+local_document_service",
+            "connected": True,
             "last_event_time": None,
             "last_received_at": None,
             "last_error": None,
@@ -46,9 +46,9 @@ class Runtime:
             "messages_received": 0,
             "backlog_count": 0,
             "note": (
-                "Fixture mode replays prerecorded Cloud Audit Log and Cloud Run entries offline."
+                "Offline Fixture mode replays local Firebase-oriented scenarios without network requests."
                 if settings.is_fixture
-                else "Cloud Audit Logs -> Cloud Logging Sink -> Pub/Sub pull subscription with Cloud Logging API fallback."
+                else "Collects actual Firebase Auth/Firestore HTTP outcomes and locally hosted Document Service telemetry (not Google Cloud Audit Logs)."
             ),
         }
         self.consumer = None
@@ -192,17 +192,19 @@ class Runtime:
         cloud_status = "not_applicable"
         if not self.settings.is_fixture:
             cloud_status = "connected" if env is not None and self.last_discovery_error is None else "disconnected"
+        quota = self.adapter.quota_status() if hasattr(self.adapter, "quota_status") else None
         return {
             "app": self.settings.app_name,
-            "provider": "gcp",
+            "provider": "firebase",
             "mode": self.settings.mode,
             "dry_run": self.settings.dry_run,
-            "execution": "fixture (simulated lab state)" if self.settings.is_fixture else ("dry-run" if self.settings.dry_run else "LIVE GCP"),
+            "execution": "fixture (simulated lab state)" if self.settings.is_fixture else ("dry-run" if self.settings.dry_run else "LIVE FIREBASE SPARK"),
             "cloud_connection": cloud_status,
             "last_discovery": env.discovered_at.isoformat() if env and env.discovered_at else None,
             "last_discovery_error": self.last_discovery_error,
             "environment_revision": environment_revision(env) if env else None,
             "monitoring": dict(self.monitor),
+            "quota": quota,
             "server_time": utcnow().isoformat(),
             "config": self.settings.public_dict(),
             "execution_mode": self.execution_mode(env),
@@ -213,32 +215,32 @@ class Runtime:
         }
 
     def execution_mode(self, env=None) -> dict:
-        """Strictly two canonical execution modes: 'fixture' (Fixture) or 'gcp' (Live GCP)."""
+        """Strictly two canonical execution modes: 'fixture' (Fixture) or 'firebase' (Live Firebase)."""
         env = env if env is not None else self._env
         if self.settings.is_fixture:
             return {
                 "id": "fixture",
                 "label": "Fixture",
-                "provider": "gcp",
+                "provider": "firebase",
                 "changes_cloud": False,
                 "cloud_connection": "not_applicable",
                 "dry_run_blocked": False,
-                "detail": "Offline simulated GCP lab state and fixture events; zero GCP API calls or credentials used.",
+                "detail": "Offline Firebase Spark simulation and local fixture datasets; zero network calls or credentials used.",
             }
         disconnected = env is None or self.last_discovery_error is not None
         ident = self.identity_status()
         id_failed = ident.get("status") in ("FAIL", "UNKNOWN") and ident.get("checked")
         dry_blocked = bool(self.settings.dry_run)
         if disconnected or id_failed:
-            detail = "GCP discovery or operator principal validation is unavailable; execution is blocked until connection recovers."
+            detail = "Firebase Spark discovery or ADC operator verification is unavailable; execution is blocked until connected."
         elif dry_blocked:
-            detail = "AEGIS_DRY_RUN=true fails closed in Live GCP mode; set AEGIS_DRY_RUN=false after validating project prerequisites."
+            detail = "AEGIS_DRY_RUN=true fails closed in Live Firebase mode; set AEGIS_DRY_RUN=false after verifying Firebase prerequisites."
         else:
-            detail = "Authorized operations mutate resources strictly within the dedicated GCP lab project."
+            detail = "Authorized operations mutate synthetic lab state strictly within Firebase Spark project aegistwin-firebase-lab (billing disabled)."
         return {
-            "id": "gcp",
-            "label": "Live GCP",
-            "provider": "gcp",
+            "id": "firebase",
+            "label": "Live Firebase",
+            "provider": "firebase",
             "changes_cloud": not (disconnected or id_failed or dry_blocked),
             "cloud_connection": "disconnected" if (disconnected or id_failed) else "connected",
             "dry_run_blocked": dry_blocked,
@@ -250,14 +252,15 @@ class Runtime:
         if self.settings.is_fixture or not hasattr(self.adapter, "validate_operator"):
             return {"status": "NOT_APPLICABLE", "checked": False}
         if not cached:
-            return {"status": "UNKNOWN", "checked": False, "detail": "GCP principal identity not validated yet"}
+            return {"status": "UNKNOWN", "checked": False, "detail": "Firebase ADC principal identity not validated yet"}
         checked_at, result = cached
         return {
             "status": result["status"],
             "checked": True,
             "detail": result["detail"],
-            "caller_principal": result.get("caller_principal"),
+            "caller_principal": result.get("principal") or result.get("caller_principal"),
             "project_id": result.get("project_id"),
+            "plan": result.get("plan", "spark"),
             "age_seconds": round(time.monotonic() - checked_at),
         }
 

@@ -410,12 +410,14 @@ def preview(
             # this pauses at WAITING_FOR_CONTAINMENT_AUTHORIZATION.
             "allowed_targets": sorted(ws._scenario_scope(sc)),
             "allowed_operation_types": [
-                "add_iam_binding_member",
-                "remove_iam_binding_member",
-                "restore_iam_policy_bindings",
-                "set_service_account_enabled",
-                "put_deny_policy_rule",
-                "delete_deny_policy_rule",
+                "revoke_collection_entitlement",
+                "restore_user_entitlements",
+                "revoke_firebase_claim",
+                "restore_firebase_claims",
+                "restrict_firebase_sessions",
+                "revoke_document_service_access",
+                "set_firebase_user_enabled",
+                "restore_firestore_rules",
             ],
         },
         "disruption_disclosure": disruption_disclosure,
@@ -514,6 +516,7 @@ def start(
                     "scope_mode": scope_mode,
                     "operator_name": operator_ctx.operator_name if operator_ctx else "fixture-operator",
                     "auth_method": operator_ctx.auth_method if operator_ctx else "fixture_local",
+                    "operator_session_id": operator_ctx.session_id if operator_ctx else None,
                 },
                 default=str,
             ),
@@ -525,26 +528,26 @@ def start(
         # Immediate workflow-level report entry (supports run_id=null!)
         report_service.create_pending_revision(db, rt, wf_row)
 
-        # In Live GCP mode, if preview + explicit operator confirmation provided up front, store bounded server-side auth
+        # In Live Firebase mode, if preview + explicit operator confirmation provided up front, store bounded server-side auth
         if not rt.settings.is_fixture and acknowledge and approved_by and preview_id:
             prv = db.get(WorkflowPreviewRow, preview_id)
             if prv is None or prv.environment_id != env_id or prv.scenario_id != scenario_id or as_utc(prv.expires_at) <= now:
                 raise conflict("preview_invalid_or_expired", "Workflow preview is missing or expired; preview again.")
             pjson = json.loads(prv.plan_json)
-            op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "PASS", "caller_principal": ""}
+            op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "PASS", "principal": ""}
             if op_check.get("status") != "PASS":
-                raise ServiceError(403, "gcp_operator_invalid", op_check.get("detail") or "GCP operator validation failed.")
+                raise ServiceError(403, "firebase_operator_invalid", op_check.get("detail") or "Firebase operator validation failed.")
             exp = now + timedelta(seconds=rt.settings.approval_ttl_seconds)
-            principal = op_check.get("caller_principal") or ""
+            principal = op_check.get("principal") or op_check.get("caller_principal") or ""
             db.add(
                 WorkflowAuthorizationRow(
                     id=f"auth-{secrets.token_hex(10)}",
                     environment_id=env_id,
                     workflow_id=wf_id,
                     purpose="scenario_activation",
-                    project_id=rt.settings.gcp_project_id,
-                    account_id=rt.settings.gcp_project_id,
-                    region=rt.settings.gcp_region,
+                    project_id=rt.settings.firebase_project_id,
+                    account_id=rt.settings.firebase_project_id,
+                    region=rt.settings.region,
                     operator_session_id=operator_ctx.session_id if operator_ctx else None,
                     operator_name=operator_ctx.operator_name if operator_ctx else approved_by,
                     cloud_principal=principal,
@@ -569,9 +572,9 @@ def start(
                         environment_id=env_id,
                         workflow_id=wf_id,
                         purpose="containment",
-                        project_id=rt.settings.gcp_project_id,
-                        account_id=rt.settings.gcp_project_id,
-                        region=rt.settings.gcp_region,
+                        project_id=rt.settings.firebase_project_id,
+                        account_id=rt.settings.firebase_project_id,
+                        region=rt.settings.region,
                         operator_session_id=operator_ctx.session_id if operator_ctx else None,
                         operator_name=operator_ctx.operator_name if operator_ctx else approved_by,
                         cloud_principal=principal,
@@ -631,17 +634,52 @@ def resume_workflow(rt, workflow_id: str) -> None:
         if wf is None or wf.status in TERMINAL_WORKFLOW_STATUSES:
             return
         details = json.loads(wf.details_json or "{}")
+        sess_id = details.get("operator_session_id")
+        sess_valid = auth_service.session_is_active(sess_id) if sess_id else True
         op_ctx = auth_service.OperatorContext(
-            authenticated=True,
+            authenticated=sess_valid,
             operator_name=details.get("operator_name") or "resumed-operator",
             auth_method=details.get("auth_method") or ("fixture_local" if wf.mode == "fixture" else "shared_operator_secret"),
-            session_id=None,
+            session_id=sess_id,
             is_simulated=(wf.mode == "fixture"),
         )
         _spawn_worker(rt, wf.scenario_id, wf.id, wf.fencing_token, op_ctx, resume_from_stage=wf.stage)
 
 
+def watch_auth_wait(rt, workflow_id: str) -> None:
+    """Watch restored WAITING_FOR_AUTHORIZATION deadline after a restart so workflows never hang indefinitely."""
+    def _watch():
+        env_id = rt.settings.environment_id
+        ev = _wake_event(workflow_id)
+        while not _shutdown_requested:
+            with session_scope() as db:
+                wf = db.get(ScenarioWorkflowRow, workflow_id)
+                if wf is None or wf.status != "WAITING_FOR_AUTHORIZATION":
+                    return
+                deadline = as_utc(wf.authorization_deadline_at)
+                has_run = bool(wf.run_id)
+            if deadline is None:
+                return
+            remaining = (deadline - utcnow()).total_seconds()
+            if remaining <= 0:
+                _finalize_terminal(
+                    rt, env_id, workflow_id, status="TIMED_OUT", outcome="TIMED_OUT",
+                    error_code="authorization_timed_out",
+                    error_message="Operator authorization wait deadline elapsed after restart.",
+                    stage_status="FAILED", recovery_required=has_run,
+                )
+                with session_scope() as db:
+                    lab_controller.release_workflow_reservation(db, env_id, workflow_id)
+                return
+            ev.wait(min(remaining, 2.0))
+            if ev.is_set():
+                ev.clear()
+
+    threading.Thread(target=_watch, name=f"aegistwin-authwatch-{workflow_id[:8]}", daemon=True).start()
+
+
 lab_controller.register_resume_handler(resume_workflow)
+lab_controller.register_auth_wait_handler(watch_auth_wait)
 
 
 def _perform_worker(
@@ -662,6 +700,13 @@ def _perform_worker(
         if exc.code == "workflow_cancelled":
             _finalize_terminal(rt, env_id, workflow_id, status="CANCELLED", outcome="CANCELLED",
                                error_code="workflow_cancelled", error_message=exc.message, stage_status="CANCELLED")
+        elif exc.code == "authorization_timed_out":
+            with session_scope() as db:
+                cur = db.get(ScenarioWorkflowRow, workflow_id)
+                has_run = bool(cur and cur.run_id)
+            _finalize_terminal(rt, env_id, workflow_id, status="TIMED_OUT", outcome="TIMED_OUT",
+                               error_code="authorization_timed_out", error_message=exc.message,
+                               stage_status="FAILED", recovery_required=has_run)
         elif exc.code == "ownership_lost":
             log.info("workflow %s yielded ownership cleanly", workflow_id)
             keep_reservation_for_pause = True  # already transferred or released by coordinator
@@ -844,28 +889,32 @@ def _perform_stages(
     if not past("VALIDATING_ENVIRONMENT"):
         check_alive()
         _update_workflow_fields(env_id, workflow_id, status="RUNNING")
-        # Scenario 2 needs the same service account that protects earlier issued
-        # credentials. Wait for their actual expiry before restoring/re-enabling
-        # it; never manufacture revocation by deleting session metadata.
-        if scenario_id == "risky_service_account_impersonation":
+        # Scenario 2 needs unblocked session state before creating a fresh stale elevated session;
+        # wait only if an unprotected active elevated session exists without session_controls.
+        env = rt.environment(fresh=True)
+        if scenario_id == "risky_privileged_session":
             from .lab_reset import known_sessions
+            rep = env.identity("reports")
             deadline = time.monotonic() + rt.settings.authorization_wait_timeout_seconds
             while True:
                 check_alive()
-                sessions = [s for s in known_sessions(environment_id=env_id) if s.target_service_account == "analytics"]
+                sessions = [
+                    s for s in known_sessions(environment_id=env_id)
+                    if s.identity_id == "reports" and (s.target_role == "analytics" or (s.claims_snapshot or {}).get("elevated_role"))
+                    and not (rep and (rep.disabled or rep.block_elevated_claims or rep.session_min_auth_time >= s.auth_time))
+                ]
                 if not sessions:
                     break
                 if any(s.expires_at is None for s in sessions) or time.monotonic() >= deadline:
                     _finalize_terminal(rt, env_id, workflow_id, status="BLOCKED", outcome="BLOCKED",
                                        error_code="temporary_credential_active",
-                                       error_message="An earlier analytics credential is still active or has unknown expiry; temporary protection remains in place.",
+                                       error_message="An unprotected elevated Firebase session is still active; enforce session_controls or reset.",
                                        stage_status="BLOCKED", recovery_required=False)
                     return False
                 if _shutdown_requested:
                     return True
                 _wake_event(workflow_id).wait(0.5)
                 _wake_event(workflow_id).clear()
-        env = rt.environment(fresh=True)
         env_rev = environment_revision(env)
         if not fixture:
             op_res = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "FAIL", "detail": "no validate_operator"}
@@ -1667,10 +1716,10 @@ def authorize(
     if not rt.settings.is_fixture:
         if operator_ctx is None or not operator_ctx.authenticated:
             raise ServiceError(401, "operator_session_required", "Authenticated operator session is required.")
-        op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "PASS", "caller_principal": ""}
+        op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "PASS", "principal": ""}
         if op_check.get("status") != "PASS":
-            raise ServiceError(403, "gcp_operator_invalid", op_check.get("detail") or "GCP operator validation failed.")
-        gcp_principal = op_check.get("caller_principal") or ""
+            raise ServiceError(403, "firebase_operator_invalid", op_check.get("detail") or "Firebase operator validation failed.")
+        gcp_principal = op_check.get("principal") or op_check.get("caller_principal") or ""
     else:
         gcp_principal = "fixture:local"
 

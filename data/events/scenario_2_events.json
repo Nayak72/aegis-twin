@@ -1,187 +1,57 @@
 {
   "dataset": "scenario_2",
-  "provider": "gcp",
-  "description": "Reporting identity impersonates analytics SA to mint token and read Firestore.",
-  "labels": {
-    "expect_incident": true,
-    "scenario_id": "risky_service_account_impersonation"
-  },
-  "note": "Synthetic GCP Cloud Audit Log / Cloud Run records. ${...} placeholders rendered per active LabMap.",
+  "provider": "firebase",
+  "description": "Scenario 2: Elevated custom claim granted to reports, genuine Firebase ID token retained, and used against customer_records.",
+  "labels": {"expect_incident": true, "scenario_id": "risky_privileged_session"},
   "records": [
     {
       "_offset_seconds": 0,
-      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Factivity",
-      "insertId": "fx-scenario_2-0000-e24ddc46",
-      "timestamp": "OFFSET+0",
-      "resource": {
-        "type": "service_account",
-        "labels": {
-          "project_id": "${project_id}",
-          "email_id": "${analytics_sa_email}"
-        }
-      },
-      "protoPayload": {
-        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
-        "serviceName": "storage.googleapis.com",
-        "methodName": "SetIamPolicy",
-        "resourceName": "projects/${project_id}/serviceAccounts/${analytics_sa_email}",
-        "authenticationInfo": {
-          "principalEmail": "${controller_sa_email}"
-        },
-        "authorizationInfo": [
-          {
-            "resource": "projects/${project_id}/serviceAccounts/${analytics_sa_email}",
-            "permission": "resourcemanager.projects.setIamPolicy",
-            "granted": true
-          }
-        ],
-        "requestMetadata": {
-          "callerIp": "10.20.0.15",
-          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
-        },
-        "status": {
-          "code": 0
-        },
-        "serviceData": {
-          "policyDelta": {
-            "bindingDeltas": [
-              {
-                "action": "ADD",
-                "role": "roles/iam.serviceAccountTokenCreator",
-                "member": "serviceAccount:${reports_sa_email}"
-              }
-            ]
-          }
-        }
-      }
+      "service_name": "identitytoolkit.googleapis.com",
+      "operation": "firebase.auth.setCustomUserClaims",
+      "actor_identity": "controller",
+      "actor_email": "${controller_email}",
+      "actor_is_operator": true,
+      "target_identity": "reports",
+      "target_resources": ["reports"],
+      "claims_delta": {"role": "reports", "aegistwin_lab": true, "elevated_role": "analytics"},
+      "http_status": 200,
+      "outcome": "success",
+      "source_ip": "127.0.0.1",
+      "evidence_source": "fixture_simulation"
     },
     {
-      "_offset_seconds": 35,
-      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
-      "insertId": "fx-scenario_2-0001-a52f3acc",
-      "timestamp": "OFFSET+35",
-      "resource": {
-        "type": "service_account",
-        "labels": {
-          "project_id": "${project_id}",
-          "email_id": "${analytics_sa_email}"
-        }
-      },
-      "protoPayload": {
-        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
-        "serviceName": "iamcredentials.googleapis.com",
-        "methodName": "GenerateAccessToken",
-        "resourceName": "projects/${project_id}/serviceAccounts/${analytics_sa_email}",
-        "authenticationInfo": {
-          "principalEmail": "${reports_sa_email}"
-        },
-        "authorizationInfo": [
-          {
-            "resource": "projects/${project_id}/serviceAccounts/${analytics_sa_email}",
-            "permission": "iam.serviceAccounts.getAccessToken",
-            "granted": true
-          }
-        ],
-        "requestMetadata": {
-          "callerIp": "203.0.113.45",
-          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
-        },
-        "status": {
-          "code": 0
-        },
-        "response": {
-          "expireTime": "OFFSET+75"
-        }
-      },
-      "_token_ref": "imp-fx-token-01"
+      "_offset_seconds": 8,
+      "service_name": "identitytoolkit.googleapis.com",
+      "operation": "firebase.auth.signInWithPassword",
+      "actor_identity": "reports",
+      "actor_email": "${reports_email}",
+      "target_identity": "analytics",
+      "target_resources": ["reports"],
+      "issued_credential_ref": "cred:fx-elevated-sess-01",
+      "claims_snapshot": {"role": "reports", "aegistwin_lab": true, "elevated_role": "analytics"},
+      "session_metadata": {"token_available_in_memory": true},
+      "http_status": 200,
+      "outcome": "success",
+      "source_ip": "127.0.0.1",
+      "user_agent": "aegistwin-firebase-auth/3.0",
+      "evidence_source": "fixture_simulation"
     },
     {
-      "_offset_seconds": 45,
-      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
-      "insertId": "fx-scenario_2-0002-61b4501f",
-      "timestamp": "OFFSET+45",
-      "resource": {
-        "type": "audited_resource",
-        "labels": {
-          "project_id": "${project_id}",
-          "database_id": "${firestore_db}"
-        }
-      },
-      "protoPayload": {
-        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
-        "serviceName": "firestore.googleapis.com",
-        "methodName": "google.firestore.v1.Firestore.GetDocument",
-        "resourceName": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST001",
-        "authenticationInfo": {
-          "principalEmail": "${analytics_sa_email}",
-          "serviceAccountDelegationInfo": [
-            {
-              "firstPartyPrincipal": {
-                "principalEmail": "${reports_sa_email}"
-              }
-            }
-          ]
-        },
-        "authorizationInfo": [
-          {
-            "resource": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST001",
-            "permission": "datastore.entities.get",
-            "granted": true
-          }
-        ],
-        "requestMetadata": {
-          "callerIp": "203.0.113.45",
-          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
-        },
-        "status": {
-          "code": 0
-        }
-      },
-      "_used_token_ref": "imp-fx-token-01"
-    },
-    {
-      "_offset_seconds": 50,
-      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
-      "insertId": "fx-scenario_2-0003-a596025d",
-      "timestamp": "OFFSET+50",
-      "resource": {
-        "type": "audited_resource",
-        "labels": {
-          "project_id": "${project_id}",
-          "database_id": "${firestore_db}"
-        }
-      },
-      "protoPayload": {
-        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
-        "serviceName": "firestore.googleapis.com",
-        "methodName": "google.firestore.v1.Firestore.GetDocument",
-        "resourceName": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST002",
-        "authenticationInfo": {
-          "principalEmail": "${analytics_sa_email}",
-          "serviceAccountDelegationInfo": [
-            {
-              "firstPartyPrincipal": {
-                "principalEmail": "${reports_sa_email}"
-              }
-            }
-          ]
-        },
-        "authorizationInfo": [
-          {
-            "resource": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST002",
-            "permission": "datastore.entities.get",
-            "granted": true
-          }
-        ],
-        "requestMetadata": {
-          "callerIp": "203.0.113.45",
-          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
-        },
-        "status": {
-          "code": 0
-        }
-      },
-      "_used_token_ref": "imp-fx-token-01"
+      "_offset_seconds": 18,
+      "service_name": "firestore.googleapis.com",
+      "operation": "firestore.documents.get",
+      "actor_identity": "reports",
+      "actor_email": "${reports_email}",
+      "collection": "customer_records",
+      "document_id": "CUST001",
+      "target_resources": ["customer-records"],
+      "credential_ref": "cred:fx-elevated-sess-01",
+      "claims_snapshot": {"role": "reports", "aegistwin_lab": true, "elevated_role": "analytics"},
+      "http_status": 200,
+      "outcome": "success",
+      "source_ip": "127.0.0.1",
+      "user_agent": "aegistwin-firebase-probe/3.0",
+      "evidence_source": "fixture_simulation"
     }
   ]
 }

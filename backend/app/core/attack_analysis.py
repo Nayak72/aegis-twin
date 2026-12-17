@@ -1,4 +1,4 @@
-"""Attack-path and blast-radius analysis over the GCP security digital twin."""
+"""Attack-path and blast-radius analysis over the Firebase Spark security digital twin."""
 from __future__ import annotations
 
 from collections import deque
@@ -19,6 +19,8 @@ def attack_subgraph(g: nx.MultiDiGraph) -> nx.DiGraph:
     for u, v, data in g.edges(data=True):
         if data.get("type") not in ATTACK_EDGES:
             continue
+        if data.get("status") not in ("allow", "unknown"):
+            continue
         if sub.has_edge(u, v):
             if data["status"] == "allow":
                 sub[u][v]["status"] = "allow"
@@ -38,7 +40,7 @@ def attack_subgraph(g: nx.MultiDiGraph) -> nx.DiGraph:
 
 
 def _start_label(node: dict) -> str:
-    if node.get("type") == "IMPERSONATION_SESSION":
+    if node.get("type") == "AUTH_SESSION":
         return f"{node['label']} (issued to {node.get('issued_to')})"
     return node.get("label", "")
 
@@ -49,6 +51,7 @@ def analyze(
     observed_resources: set[str] | None = None,
     now: datetime | None = None,
 ) -> dict:
+    _ = now
     observed_resources = observed_resources or set()
     sub = attack_subgraph(g)
     reachable: dict[str, str] = {}
@@ -60,12 +63,15 @@ def analyze(
             continue
         node = g.nodes[s]
         if not node.get("credential_active", True):
-            if node.get("status") == "sa_disabled":
-                reason = "target service account disabled"
-            elif node["type"] == "IMPERSONATION_SESSION":
-                reason = "temporary token expired"
+            st = node.get("status")
+            if st == "disabled":
+                reason = "Firebase user disabled"
+            elif st == "contained":
+                reason = "Firebase session blocked by session_controls"
+            elif node["type"] == "AUTH_SESSION":
+                reason = "Firebase ID token expired"
             else:
-                reason = "service account disabled"
+                reason = "identity or session restricted"
             starts_info.append({"id": s, "type": node["type"], "label": _start_label(node), "usable": False, "reason": reason})
             continue
         starts_info.append(
@@ -74,7 +80,7 @@ def analyze(
                 "type": node["type"],
                 "label": _start_label(node),
                 "usable": True,
-                "reason": "active identity or unexpired temporary token",
+                "reason": "active Firebase user or retained ID token",
             }
         )
         active_starts.append(s)
@@ -135,20 +141,25 @@ def analyze(
                 if count >= MAX_PATHS_PER_TARGET:
                     break
 
+    collections_reachable = of_type("FIRESTORE_COLLECTION")
+    services_reachable = of_type("LOCAL_DOCUMENT_SERVICE")
     return {
         "start_nodes": starts_info,
-        "reachable_resources": sorted(n for n in reachable if g.nodes[n]["type"] in ("GCS_BUCKET", "FIRESTORE_DATABASE", "CLOUD_RUN_SERVICE")),
-        "reachable_buckets": of_type("GCS_BUCKET"),
-        "reachable_databases": of_type("FIRESTORE_DATABASE"),
-        "reachable_services": of_type("CLOUD_RUN_SERVICE"),
-        "reachable_identities": of_type("SERVICE_ACCOUNT"),
+        "reachable_resources": sorted(
+            n for n in reachable if g.nodes[n]["type"] in ("FIRESTORE_COLLECTION", "LOCAL_DOCUMENT_SERVICE")
+        ),
+        "reachable_collections": collections_reachable,
+        "reachable_buckets": collections_reachable,  # backward-compatible UI key if any component checks count
+        "reachable_databases": collections_reachable,
+        "reachable_services": services_reachable,
+        "reachable_identities": of_type("FIREBASE_USER"),
         "reachable_critical": critical_allow,
         "unknown_critical": critical_unknown,
         "critical_evidence": {n: "observed" if n in observed_resources else "predicted" for n in critical_allow},
         "blast_radius_count": len(critical_allow),
         "paths": paths,
         "summary": {
-            "resources_reachable": sum(len(of_type(t)) for t in ("GCS_BUCKET", "FIRESTORE_DATABASE", "CLOUD_RUN_SERVICE")),
+            "resources_reachable": len(collections_reachable) + len(services_reachable),
             "paths": len(paths),
         },
     }

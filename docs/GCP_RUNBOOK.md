@@ -2,7 +2,7 @@
 
 Use this runbook for the dedicated synthetic-data lab. Fixture execution and mocked-GCP tests run without a real cloud project. **Real GCP provisioning, live authorization, evidence, containment and reset remain unverified until tested in the target project.** Review [migration status](GCP_MIGRATION_STATUS.md), [setup prerequisites](GCP_SETUP.md) and the [IAM model](GCP_IAM_MODEL.md) before proceeding.
 
-Live scenario mutation is currently blocked: discovery cannot yet establish whether principal-scoped access boundaries apply. Implement and verify that discovery before using this runbook for live activation or reset; do not override the uncertainty gate.
+Live scenario mutation remains blocked whenever PAB discovery cannot establish a complete, empty binding result for the standalone project's controlled accounts. Existing PAB bindings and organization/folder ancestry require further discovery and modeling; do not override the uncertainty gate. The new standalone search itself requires genuine GCP verification.
 
 ## 1. Prepare and check the environment
 

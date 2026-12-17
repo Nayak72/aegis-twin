@@ -36,7 +36,7 @@ def execute_cli_reset(opener, api: str, *, reenable_sas: bool, coordinate_workfl
     preview = call(opener, api, "/api/lab/reset/preview", {"reenable_service_accounts": reenable_sas})
     print(f"mode={preview['mode']} dry_run_blocked={preview.get('dry_run_blocked', preview.get('dry_run'))}")
     if preview.get("dry_run_blocked"):
-        print("Reset blocked: AEGIS_DRY_RUN=true is enabled in Live GCP mode.")
+        print("Reset blocked: AEGIS_DRY_RUN=true is enabled in Live Firebase mode.")
         return None
     if preview["already_baseline"]:
         print("Lab configuration matches approved baseline (0 restoration ops); verification & archival will still execute.")
@@ -56,7 +56,7 @@ def execute_cli_reset(opener, api: str, *, reenable_sas: bool, coordinate_workfl
         return None
 
     csrf = None
-    if preview["mode"] == "gcp":
+    if preview["mode"] == "firebase":
         op_sec = secret or os.environ.get("AEGIS_OPERATOR_SECRET") or os.environ.get("AEGIS_API_TOKEN")
         if not op_sec and not auto_confirm:
             op_sec = getpass.getpass("Operator secret (AEGIS_OPERATOR_SECRET): ")

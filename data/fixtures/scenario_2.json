@@ -1,40 +1,42 @@
 {
-  "id": "risky_service_account_impersonation",
+  "id": "risky_privileged_session",
   "number": 2,
-  "title": "Risky service account impersonation",
-  "description": "The reporting identity is granted Token Creator on the analytics service account, mints a short-lived access token, and accesses synthetic Firestore customer records.",
+  "title": "Privilege escalation and residual authenticated-session exposure",
+  "description": "The reporting Firebase user receives an elevated custom claim (elevated_role: analytics), signs in to retain a genuine Firebase ID token carrying that stale claim, and reads protected customer_records. Demonstrates that removing the custom claim does not block the retained ID token until dynamic session_controls are enforced.",
   "affected_identity": "reports",
-  "critical_targets": [
-    "firestore-db"
-  ],
-  "expected_result": "New impersonation attempts and access through remaining unexpired tokens are contained while legitimate services stay operational.",
+  "critical_targets": ["customer-records"],
+  "expected_result": "Removing custom claim alone leaves retained ID token active; session-aware containment restricts session_controls and blocks retained token reuse while preserving fresh Reporting Service logins.",
   "setup_operations": [
     {
-      "op": "add_iam_binding_member",
-      "target": "analytics",
-      "target_type": "service_account",
-      "resource_name": "projects/${project_id}/serviceAccounts/${analytics_sa_email}",
-      "role": "roles/iam.serviceAccountTokenCreator",
-      "member": "serviceAccount:${reports_sa_email}",
-      "description": "Controlled scenario deviation allowing reports SA to impersonate analytics SA"
+      "op": "grant_firebase_claim",
+      "target": "reports",
+      "target_type": "firebase_user",
+      "claim_key": "elevated_role",
+      "claim_value": "analytics",
+      "role": "analytics",
+      "description": "Grant temporary elevated_role=analytics custom claim to aegistwin-reports"
     }
   ],
   "events_file": "scenario_2_events.json",
   "controlled_activity": [
     {
       "identity": "reports",
-      "call": "impersonate_then_firestore_get",
-      "target_sa": "analytics",
-      "customer_ids": [
-        "CUST001",
-        "CUST002"
-      ]
+      "call": "sign_in_and_retain_token",
+      "target_role": "analytics"
+    },
+    {
+      "identity": "reports",
+      "call": "firestore_get_with_retained_token",
+      "collection": "customer_records",
+      "resource": "customer-records",
+      "keys": ["CUST001"]
     }
   ],
   "expected_evidence_categories": [
     "policy_deviation",
-    "unexpected_impersonation",
+    "unexpected_privilege_escalation",
+    "unexpected_resource_access",
     "critical_data_access"
   ],
-  "reset_requirements": "Remove Token Creator binding and maintain temporary protection until known impersonated tokens expire."
+  "reset_requirements": "Restore approved custom claims, retain or verify session controls only if retained token cannot regain elevated access, and confirm baseline Reporting Service login works."
 }

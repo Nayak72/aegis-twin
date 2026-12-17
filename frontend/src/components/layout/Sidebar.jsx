@@ -48,8 +48,8 @@ export default function Sidebar({ collapsed, onToggle, onSearch, mobile, onNavig
   const mode = status?.mode
   const connState = status?.cloud_connection
   const conn = statusError ? ['bad', 'Backend unreachable'] : !status ? ['off', 'Connecting'] : mode === 'fixture' ? ['info', 'Fixture lab'] :
-    connState === 'connected' ? ['ok', 'GCP connected'] : ['bad', 'GCP disconnected']
-  const region = status?.config?.gcp_region || status?.config?.region
+    connState === 'connected' ? ['ok', 'Firebase connected'] : ['bad', 'Firebase disconnected']
+  const region = status?.config?.firebase_project_id || status?.config?.region
   return (
     <aside aria-label="Primary" className={cx('flex flex-col h-full bg-sidebar border-r border-line-subtle transition-[width] duration-200 ease-[var(--ease-standard)]',
       collapsed ? 'w-14' : 'w-[220px]', mobile && 'w-[260px]')}>
@@ -73,8 +73,8 @@ export default function Sidebar({ collapsed, onToggle, onSearch, mobile, onNavig
             <div className="t-label px-2 pt-1 pb-1">Lab environment</div>
             <div className="px-2 space-y-1.5 text-xs">
               <StatusDot tone={conn[0]}>{conn[1]}</StatusDot>
-              <div className="flex justify-between text-muted"><span>Execution</span><span className={cx('font-medium', mode === 'gcp' && !status?.dry_run ? 'text-bad' : 'text-fg2')}>{mode === 'fixture' ? 'Simulated' : status?.dry_run ? 'Dry run' : status ? 'Live' : '—'}</span></div>
-              {region && <div className="flex justify-between text-muted"><span>Region</span><span className="mono text-fg2">{region}</span></div>}
+              <div className="flex justify-between text-muted"><span>Execution</span><span className={cx('font-medium', mode === 'firebase' && !status?.dry_run ? 'text-bad' : 'text-fg2')}>{mode === 'fixture' ? 'Simulated' : status?.dry_run ? 'Dry run' : status ? 'Live Spark' : '—'}</span></div>
+              {region && <div className="flex justify-between text-muted"><span>Project</span><span className="mono text-fg2 truncate max-w-[120px]">{region}</span></div>}
             </div>
             <button type="button" onClick={reset.open} className="w-full mt-1 flex items-center gap-2 h-8 rounded-md px-2 text-[13px] text-fg2 hover:bg-hover hover:text-fg">
               <RotateCcw size={15} className="text-muted" aria-hidden />Reset lab…

@@ -1,279 +1,193 @@
-"""GCP threat intelligence engine: Cloud Audit Log / Cloud Run normalization, attribution, and R01-R06 rules."""
+"""Firebase Spark threat intelligence normalization, R01-R06 correlation, and session extraction."""
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 import hashlib
 import ipaddress
 import json
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
-from fnmatch import fnmatchcase
+import re
 from typing import Any
 
-from ..schemas import ImpersonationSession
-from .lab_model import IDENTITY_IDS, LabMap, approved_resource_bindings, approved_sa_bindings, as_utc, knowledge, principal_email
+from ..schemas import AuthSession
+from .lab_model import IDENTITY_IDS, LabMap, approved_identities_baseline, principal_email
 
 SERVICE_SHORT = {
-    "storage.googleapis.com": "Cloud Storage",
-    "firestore.googleapis.com": "Firestore",
-    "run.googleapis.com": "Cloud Run",
-    "iam.googleapis.com": "Cloud IAM",
-    "iamcredentials.googleapis.com": "IAM Credentials",
-    "document_service": "Document Service",
+    "identitytoolkit.googleapis.com": "Firebase Auth",
+    "firestore.googleapis.com": "Cloud Firestore",
+    "firebaserules.googleapis.com": "Security Rules",
+    "document_service": "Document Service (Local)",
+    "aegistwin.entitlements": "Lab Entitlements",
 }
 
-SENSITIVE_KEYS = {
-    "access_token",
-    "accessToken",
-    "id_token",
-    "idToken",
-    "refresh_token",
-    "private_key",
-    "authorization",
-    "Authorization",
-    "token",
-    "secret",
-    "password",
-}
+SENSITIVE_FIELDS = ("authorization", "id_token", "access_token", "refresh_token", "password", "secret", "private_key")
 
 
 def parse_time(value: str | datetime) -> datetime:
     if isinstance(value, datetime):
-        return as_utc(value)
-    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
 def credential_ref(identifier: str | None) -> str | None:
     if not identifier:
         return None
-    return "cred-" + hashlib.sha256(identifier.encode()).hexdigest()[:12]
+    digest = hashlib.sha256(identifier.encode()).hexdigest()[:12]
+    return f"cred:{digest}"
 
 
 def _redact(obj: Any) -> Any:
     if isinstance(obj, dict):
-        out = {}
-        for k, v in obj.items():
-            if k in SENSITIVE_KEYS:
-                out[k] = "[REDACTED]"
-            else:
-                out[k] = _redact(v)
-        return out
+        return {
+            k: ("***REDACTED***" if any(s in k.lower() for s in SENSITIVE_FIELDS) else _redact(v))
+            for k, v in obj.items()
+        }
     if isinstance(obj, list):
         return [_redact(v) for v in obj]
+    if isinstance(obj, str) and obj.startswith("eyJ") and len(obj) > 40:
+        return "***REDACTED_JWT***"
     return obj
 
 
-def _extract_iam_delta_members(proto: dict) -> list[dict[str, str]]:
-    """Extract binding deltas from Cloud IAM SetIamPolicy audit payloads."""
-    out: list[dict[str, str]] = []
-    sd = proto.get("serviceData") or {}
-    pdiff = sd.get("policyDelta") or {}
-    for bd in pdiff.get("bindingDeltas") or []:
-        if bd.get("role") and bd.get("member"):
-            out.append({"action": bd.get("action", "ADD"), "role": bd["role"], "member": bd["member"]})
-    if out:
-        return out
-    req = proto.get("request") or {}
-    pol = req.get("policy") or {}
-    for b in pol.get("bindings") or []:
-        for m in b.get("members") or []:
-            out.append({"action": "SET", "role": b.get("role", ""), "member": m})
-    return out
-
-
-def _canonical_operation(service_name: str, method_name: str, authz_info: list[dict], json_payload: dict) -> str:
-    if authz_info:
-        perm = authz_info[0].get("permission")
-        if perm:
-            return perm
-    if method_name:
-        if method_name == "GenerateAccessToken":
-            return "iam.serviceAccounts.getAccessToken"
-        if method_name == "GenerateIdToken":
-            return "iam.serviceAccounts.getOpenIdToken"
-        return method_name
-    if json_payload.get("event"):
-        return str(json_payload["event"])
-    return f"{service_name}:unknown"
-
-
-def _canonical_event_id(record: dict, service_name: str, method_name: str, ts_iso: str, resource_name: str) -> str:
-    """Deterministic deduplication identity shared between Pub/Sub push/pull and Cloud Logging API fallback."""
+def _canonical_event_id(record: dict, service_name: str, operation: str, ts_iso: str, resource_name: str) -> str:
     if record.get("event_id"):
         return str(record["event_id"])
-    insert_id = record.get("insertId") or ""
-    log_name = record.get("logName") or ""
-    if insert_id:
-        raw = f"{log_name}|{insert_id}|{ts_iso}"
-        return "gcp-" + hashlib.sha256(raw.encode()).hexdigest()[:24]
-    raw = f"{service_name}|{method_name}|{ts_iso}|{resource_name}|{record.get('trace','')}"
-    return "gcp-" + hashlib.sha256(raw.encode()).hexdigest()[:24]
+    raw = f"{service_name}|{operation}|{ts_iso}|{resource_name}|{record.get('correlation_id') or ''}|{record.get('document_id') or ''}"
+    return "ev-" + hashlib.sha256(raw.encode()).hexdigest()[:20]
 
 
 def normalize(record: dict, lab: LabMap, received: datetime, data_source: str) -> dict:
-    """Normalize a Google Cloud Logging Entry (Audit Log or trusted application telemetry) into canonical form."""
-    proto = record.get("protoPayload") or {}
-    res_block = record.get("resource") or {}
-    res_labels = res_block.get("labels") or {}
-    json_payload = record.get("jsonPayload") or {}
-    http_req = record.get("httpRequest") or {}
+    """Normalize a Firebase cloud request outcome, local Document Service event, or admin operation record.
 
-    service_name = proto.get("serviceName") or (
-        "document_service" if (json_payload.get("service") == "document_service" or res_block.get("type") == "cloud_run_revision") else ""
+    Preserves exact provenance in `evidence_source` and never fabricates Google Cloud Audit Logs.
+    """
+    service_name = str(record.get("service_name") or record.get("event_source") or "firestore.googleapis.com")
+    operation = str(record.get("operation") or record.get("method_name") or record.get("event_name") or "")
+    method_name = str(record.get("method_name") or operation)
+
+    actor_uid = record.get("uid") or record.get("actor_uid") or ""
+    actor_email = record.get("actor_email") or record.get("principal_email") or ""
+    actor_identity = (
+        record.get("actor_identity")
+        or lab.identity_id_for_uid(actor_uid)
+        or lab.identity_id_for_email(actor_email)
+        or (actor_email or None)
     )
-    method_name = proto.get("methodName") or json_payload.get("event") or http_req.get("requestMethod") or ""
-    auth_info = proto.get("authenticationInfo") or {}
-    authz_info = proto.get("authorizationInfo") or []
-    req_meta = proto.get("requestMetadata") or {}
-    proto_res_name = proto.get("resourceName") or ""
+    if actor_identity in lab.identities and not actor_email:
+        actor_email = lab.identity_email(actor_identity)
+    if actor_identity in lab.identities and not actor_uid:
+        actor_uid = lab.identity_uid(actor_identity)
 
-    # Determine principal safely: audit authenticationInfo OR trusted OIDC-verified jsonPayload principal
-    actor_email = auth_info.get("principalEmail") or json_payload.get("authenticated_principal") or ""
-    actor_identity = lab.logical_for_name(actor_email) or (actor_email or None)
+    project_id = record.get("project_id") or lab.project_id
+    targets: list[str] = list(record.get("target_resources") or [])
+    res_name = str(record.get("resource_name") or record.get("resource") or "")
+    collection = str(record.get("collection") or "")
+    document_id = record.get("document_id") or record.get("object_key")
 
-    delegations = auth_info.get("serviceAccountDelegationInfo") or []
-    delegation_context = None
-    if delegations:
-        first_leg = (delegations[0].get("firstPartyPrincipal") or {}).get("principalEmail") or actor_email
-        delegation_context = {
-            "first_party_principal": lab.logical_for_name(first_leg) or first_leg,
-            "chain": delegations,
-        }
-
-    # Resolve project ID strictly from resource labels or proto resource name
-    project_id = (
-        res_labels.get("project_id")
-        or record.get("project_id")
-        or (proto_res_name.split("/")[1] if proto_res_name.startswith("projects/") and len(proto_res_name.split("/")) > 1 else None)
-    )
-
-    targets: list[str] = []
-    target_identity = None
-    object_key = None
-
-    bucket = res_labels.get("bucket_name") or record.get("bucket_name")
-    if bucket:
-        lid = lab.logical_for_name(bucket) or bucket
-        targets.append(lid)
-        if "/objects/" in proto_res_name:
-            object_key = proto_res_name.split("/objects/", 1)[1]
-    elif res_labels.get("service_name") or service_name in ("run.googleapis.com", "document_service"):
-        svc_name = res_labels.get("service_name") or json_payload.get("service_name") or lab.names.get("document-service")
-        if svc_name:
-            lid = lab.logical_for_name(svc_name) or svc_name
+    if not targets:
+        if service_name == "document_service":
+            targets.append("document-service")
+        elif collection:
+            lid = lab.resource_id_for_name(collection) or collection
             targets.append(lid)
-    elif service_name == "firestore.googleapis.com":
-        db_name = res_labels.get("database_id") or "(default)"
-        lid = "firestore-db" if db_name == lab.names.get("firestore-db", "(default)") else db_name
-        targets.append(lid)
-    elif service_name == "iamcredentials.googleapis.com":
-        lid = lab.logical_for_resource_name(proto_res_name)
-        if lid:
-            target_identity = lid
-            targets.append(lid)
-    elif proto_res_name:
-        lid = lab.logical_for_resource_name(proto_res_name)
-        if lid:
-            if lid in IDENTITY_IDS:
-                target_identity = lid
+        elif res_name:
+            lid = lab.resource_id_for_name(res_name) or lab.identity_id_for_principal(res_name) or res_name
             targets.append(lid)
 
-    if service_name in ("iam.googleapis.com", "cloudresourcemanager.googleapis.com", "storage.googleapis.com", "run.googleapis.com") and "SetIamPolicy" in method_name:
-        lid = lab.logical_for_resource_name(proto_res_name)
-        if lid and lid not in targets:
-            targets.append(lid)
-        if lid in IDENTITY_IDS:
-            target_identity = lid
+    target_identity = record.get("target_identity")
+    if not target_identity and targets and targets[0] in IDENTITY_IDS:
+        target_identity = targets[0]
 
-    # Outcome determination
-    status_block = proto.get("status") or {}
-    status_code = status_block.get("code")
-    http_status = http_req.get("status") or json_payload.get("status_code")
-    granted_flags = [a.get("granted") for a in authz_info if "granted" in a]
-    if granted_flags and False in granted_flags:
+    http_status = record.get("http_status")
+    firebase_error = record.get("firebase_error_code") or ""
+    explicit_outcome = record.get("outcome")
+    if explicit_outcome in ("success", "denied", "failure"):
+        outcome = explicit_outcome
+    elif http_status in (401, 403) or "PERMISSION_DENIED" in str(firebase_error).upper():
         outcome = "denied"
-    elif status_code in (7, "PERMISSION_DENIED") or http_status in (401, 403):
-        outcome = "denied"
-    elif status_code not in (None, 0, "OK") or (http_status and int(http_status) >= 400):
+    elif http_status is not None and int(http_status) >= 400:
         outcome = "failure"
     else:
         outcome = "success"
 
-    ts_raw = record.get("timestamp") or record.get("receiveTimestamp") or received.isoformat()
+    ts_raw = record.get("request_timestamp") or record.get("timestamp") or record.get("event_time") or received.isoformat()
     event_time = parse_time(ts_raw)
-    operation = _canonical_operation(service_name, method_name, authz_info, json_payload)
-    event_id = _canonical_event_id(record, service_name, operation, event_time.isoformat(), proto_res_name)
+    resp_ts = record.get("response_timestamp") or ts_raw
+    event_id = _canonical_event_id(record, service_name, operation, event_time.isoformat(), res_name or collection)
 
-    req_id = json_payload.get("correlation_id") or record.get("trace") or record.get("insertId")
-    cred_id = record.get("_token_ref") or ((proto.get("response") or {}).get("token_ref"))
-    token_exp = (proto.get("response") or {}).get("expireTime") or record.get("_token_expires_at")
+    evidence_source = str(
+        record.get("evidence_source")
+        or (
+            "fixture_simulation"
+            if data_source == "fixture"
+            else ("local_document_service" if service_name == "document_service" else "firebase_cloud_response")
+        )
+    )
 
     return {
         "event_id": event_id,
-        "request_id": req_id,
-        "correlation_id": json_payload.get("correlation_id") or record.get("_correlation_id"),
-        "trace": record.get("trace"),
-        "insert_id": record.get("insertId"),
-        "log_name": record.get("logName"),
+        "workflow_id": record.get("workflow_id"),
+        "run_id": record.get("run_id"),
+        "scenario_id": record.get("scenario_id"),
+        "environment_id": record.get("environment_id") or lab.environment_id,
+        "request_id": record.get("correlation_id") or event_id,
+        "correlation_id": record.get("correlation_id"),
         "event_time": event_time.isoformat(),
+        "request_timestamp": event_time.isoformat(),
+        "response_timestamp": parse_time(resp_ts).isoformat(),
         "received_time": received.isoformat(),
         "delay_seconds": round((received - event_time).total_seconds(), 1),
-        "provider": "gcp",
+        "provider": "firebase",
         "event_source": service_name,
         "service_name": service_name,
-        "service": SERVICE_SHORT.get(service_name, service_name or "GCP"),
+        "service": SERVICE_SHORT.get(service_name, service_name or "Firebase"),
         "event_name": operation,
         "operation": operation,
         "method_name": method_name,
         "actor_identity": actor_identity,
+        "actor_uid": actor_uid,
         "actor_email": actor_email or None,
-        "actor_name": principal_email(actor_email) or None,
-        "actor_is_operator": lab.is_operator(actor_email, None, project_id),
-        # Only well-defined policy reads are safe to discard as controller discovery.
-        # Token minting and other Get* operations may themselves change security state.
-        "read_only": method_name in {
-            "GetIamPolicy", "google.iam.admin.v1.GetIamPolicy",
-            "google.cloud.run.v2.Services.GetIamPolicy", "storage.buckets.getIamPolicy",
-        },
-        "delegation_context": delegation_context,
-        "credential_ref": record.get("_used_token_ref"),
-        "issued_credential_ref": cred_id,
-        "token_expires_at": token_exp,
+        "actor_name": principal_email(actor_email) or actor_identity,
+        "actor_is_operator": bool(record.get("actor_is_operator") or actor_identity == "controller"),
+        "read_only": operation in ("firestore.documents.discovery", "firebase.auth.getUser", "firestore.rules.get"),
+        "delegation_context": record.get("delegation_context"),
+        "credential_ref": record.get("credential_ref") or record.get("_used_token_ref"),
+        "issued_credential_ref": record.get("issued_credential_ref") or record.get("_token_ref"),
+        "token_expires_at": record.get("token_expires_at"),
+        "session_metadata": dict(record.get("session_metadata") or {}),
+        "claims_snapshot": dict(record.get("claims_snapshot") or {}),
+        "auth_time": record.get("auth_time"),
+        "authorization_revision": record.get("authorization_revision"),
         "target_identity": target_identity,
         "target_resources": targets,
-        "resource_name": proto_res_name,
-        "object_key": object_key,
-        "iam_deltas": _extract_iam_delta_members(proto) if "SetIamPolicy" in method_name else [],
-        "source_ip": req_meta.get("callerIp") or http_req.get("remoteIp"),
-        "user_agent": req_meta.get("callerSuppliedUserAgent") or http_req.get("userAgent"),
+        "collection": collection,
+        "document_id": document_id,
+        "object_key": document_id,
+        "resource_name": res_name or collection,
+        "entitlement_delta": record.get("entitlement_delta") or {},
+        "claims_delta": record.get("claims_delta") or {},
+        "http_status": http_status,
+        "firebase_error_code": firebase_error or None,
+        "source_ip": record.get("source_ip") or "127.0.0.1",
+        "user_agent": record.get("user_agent") or "",
         "project_id": project_id,
         "outcome": outcome,
         "data_source": data_source,
-        "raw_event_reference": f"{data_source}:{event_id}",
-        "exercise": record.get("_aegis_exercise"),
+        "evidence_source": evidence_source,
+        "raw_event_reference": f"{evidence_source}:{event_id}",
+        "exercise": record.get("_aegis_exercise") or record.get("exercise"),
         "attributed_exercise": record.get("attributed_exercise"),
-        "raw": _redact(
-            {
-                "logName": record.get("logName"),
-                "insertId": record.get("insertId"),
-                "timestamp": ts_raw,
-                "resource": res_block,
-                "protoPayload": proto,
-                "jsonPayload": json_payload,
-                "httpRequest": http_req,
-                "trace": record.get("trace"),
-            }
-        ),
+        "raw": _redact(dict(record)),
     }
 
 
 def in_scope(ev: dict, lab: LabMap) -> bool:
-    """Backend scope filter: only events from our dedicated project touching lab identities or resources."""
     if ev.get("project_id") and ev["project_id"] != lab.project_id:
         return False
-    lab_ids = set(IDENTITY_IDS) | set(lab.names)
+    valid_ids = set(IDENTITY_IDS) | set(lab.resources)
     return bool(
-        ev.get("actor_identity") in lab_ids
-        or set(ev.get("target_resources") or []) & lab_ids
+        ev.get("actor_identity") in valid_ids
+        or set(ev.get("target_resources") or []) & valid_ids
         or ev.get("actor_is_operator")
     )
 
@@ -281,144 +195,122 @@ def in_scope(ev: dict, lab: LabMap) -> bool:
 @dataclass
 class DetectionContext:
     lab: LabMap
+    rules: dict
+    expected: dict
+    mitre: dict
+    ioc: dict
+    expected_cidrs: list[str]
+    known_operations: list[dict] = field(default_factory=list)
+    boundaries: list[tuple[str, str]] = field(default_factory=list)
     burst_seconds: int = 60
     unexpected_threshold: int = 10
+    denied_threshold: int = 5
     merge_seconds: int = 900
-    operations: list[dict] = field(default_factory=list)
-    rules: dict = field(default_factory=lambda: knowledge("threat_rules.json"))
-    expected: dict = field(default_factory=lambda: knowledge("expected_behavior.json"))
-    mitre: dict = field(default_factory=lambda: knowledge("mitre_mapping.json"))
-    iocs: list = field(default_factory=lambda: knowledge("ioc.json")["indicators"])
-    boundaries: list = field(default_factory=list)
-    source_cidrs_override: list = field(default_factory=list)
-
-    @property
-    def denied_threshold(self) -> int:
-        return self.rules["thresholds"]["denied_operations"]
 
 
 def _recorded(ev: dict) -> bool:
-    return bool(ev.get("exercise")) or ev.get("data_source") in ("replay", "fixture")
+    return ev.get("read_only") is not True
 
 
 def _match_operation(ev: dict, ctx: DetectionContext) -> dict | None:
-    t = parse_time(ev["event_time"])
-    best = None
-    for op in ctx.operations:
-        if ev.get("data_source") == "replay":
-            continue
-        if ev.get("exercise") and op.get("exercise") != ev["exercise"]:
-            continue
-        start, end = parse_time(op["window_start"]), parse_time(op["window_end"])
-        if not (start <= t <= end):
-            continue
-        if any(all(ev.get(k) == v for k, v in m.items()) for m in op.get("match", [])):
-            if best is None or start > parse_time(best["window_start"]):
-                best = op
-    return best
+    if ev.get("correlation_id"):
+        for op in ctx.known_operations:
+            if op.get("correlation_id") == ev["correlation_id"]:
+                return op
+    return None
 
 
 def _expected(ev: dict, profile_id: str | None, ctx: DetectionContext) -> bool:
-    prof = ctx.expected["identities"].get(profile_id or "")
-    if prof is None:
+    if ev.get("delegation_context"):
         return False
-    targets = ev.get("target_resources") or ["*"]
-    svc = ev.get("service_name") or ev.get("event_source") or ""
-    op = ev.get("operation") or ev.get("event_name") or ""
-    for exp in prof.get("expected_operations", []):
-        if exp["service_name"] not in ("*", svc):
-            continue
-        if not any(fnmatchcase(op, pat) for pat in exp.get("operations", [])):
-            continue
-        if all(any(fnmatchcase(t, p) for p in exp["resources"]) for t in targets):
+    if ev.get("credential_ref") and not (ev.get("claims_snapshot") or {}).get("elevated_role") is None:
+        return False
+    prof = ctx.expected["identities"].get(profile_id or "", {})
+    if not prof:
+        return False
+    svc = ev.get("service_name") or ""
+    op = ev.get("operation") or ""
+    targets = set(ev.get("target_resources") or [])
+    for rule in prof.get("expected_operations", []):
+        svc_ok = rule["service_name"] in ("*", svc)
+        op_ok = "*" in rule["operations"] or op in rule["operations"]
+        res_ok = "*" in rule["resources"] or bool(targets & set(rule["resources"]))
+        if svc_ok and op_ok and res_ok:
             return True
     return False
 
 
-LABEL_TEXT = {
-    "controlled_setup": "recorded scenario setup",
-    "controlled_remediation": "recorded remediation",
-    "controlled_rollback": "recorded rollback",
-    "controlled_reset": "recorded lab reset",
-    "controlled_verification": "recorded verification probe",
-    "authorized_operator": "authorized operator",
-    "observed": "not a recorded operation",
-}
-
-
-def _changed_by(ev: dict) -> str:
-    if ev.get("data_source") == "drift":
-        return "found by configuration-drift check; actor unknown"
-    return f"changed by {ev.get('actor_email') or ev.get('actor_identity') or 'unknown actor'}"
-
-
 def _ip(value: str | None):
+    if not value:
+        return None
     try:
-        return ipaddress.ip_address(value) if value else None
+        return ipaddress.ip_address(value)
     except ValueError:
         return None
 
 
 def _ioc_match(ev: dict, ctx: DetectionContext) -> dict | None:
     ip = _ip(ev.get("source_ip"))
-    agent = (ev.get("user_agent") or "").lower()
-    for ind in ctx.iocs:
-        if ind["type"] == "ipv4-cidr" and ip is not None and ip in ipaddress.ip_network(ind["value"]):
+    ua = (ev.get("user_agent") or "").lower()
+    for ind in ctx.ioc.get("indicators", []):
+        if ind["type"] == "ipv4-cidr" and ip and ip in ipaddress.ip_network(ind["value"]):
             return ind
-        if ind["type"] == "user-agent-substring" and ind["value"].lower() in agent:
+        if ind["type"] == "user-agent-substring" and ind["value"].lower() in ua:
             return ind
     return None
 
 
-def _iam_delta_deviates(ev: dict, lab: LabMap) -> tuple[bool, list[str], list[str]]:
-    """Inspect SetIamPolicy deltas against approved resource/SA bindings."""
-    targets = ev.get("target_resources") or []
-    tgt = targets[0] if targets else None
-    if not tgt:
-        return False, [], []
-    if tgt in ("sensitive-bucket", "report-bucket", "document-service"):
-        approved = {(b.role, m) for b in approved_resource_bindings(lab, tgt) for m in b.members}
-    elif tgt in IDENTITY_IDS:
-        approved = {(b.role, m) for b in approved_sa_bindings(lab, tgt) for m in b.members}
-    else:
-        return False, [], []
+def _config_deviation(ev: dict, lab: LabMap) -> tuple[bool, list[str], list[str]]:
+    """Inspect entitlement, claim, or Security Rules change deltas against approved Firebase Spark baseline."""
+    approved = approved_identities_baseline(lab)
+    target = ev.get("target_identity") or (ev.get("target_resources") or [None])[0]
+    ent_delta = ev.get("entitlement_delta") or {}
+    claims_delta = ev.get("claims_delta") or {}
 
-    deltas = ev.get("iam_deltas") or []
-    non_approved_roots: list[str] = []
-    public_grant = False
-    for d in deltas:
-        pair = (d.get("role", ""), d.get("member", ""))
-        if pair[1] in ("allUsers", "allAuthenticatedUsers"):
-            public_grant = True
-        if d.get("action", "ADD") in ("ADD", "SET") and pair not in approved:
-            lid = lab.logical_for_name(pair[1])
-            non_approved_roots.append(lid or tgt)
-    return bool(non_approved_roots or public_grant), sorted(set(non_approved_roots)), (["public_grant"] if public_grant else [])
+    if not target or target not in approved:
+        return False, [], []
+    base = approved[target]
+
+    extra_cols = [c for c in (ent_delta.get("allowed_collections") or []) if c not in base["allowed_collections"]]
+    extra_doc_svc = bool(ent_delta.get("document_service_invoke")) and not base["document_service_invoke"]
+    extra_claims = [
+        k for k, v in claims_delta.items()
+        if k not in base["custom_claims"] or base["custom_claims"].get(k) != v
+    ]
+    if extra_cols or extra_doc_svc or extra_claims:
+        return True, [target], ["policy_deviation_grant"]
+    return False, [], []
 
 
 def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[str, str]]:
-    """Run GCP threat-intelligence detection rules R01-R06 and cluster into incident drafts."""
+    """Run Firebase Spark detection rules R01-R06 over normalized events and cluster into incidents."""
     events = sorted(events, key=lambda e: (e["event_time"], e["event_id"]))
     weights = ctx.rules["evidence_weights"]
     labels: dict[str, str] = {}
 
-    # Pre-scan issued impersonation token events
+    # Track issued Firebase ID tokens with elevated claims
     sessions: dict[str, dict] = {}
     for ev in events:
-        if ev.get("service_name") == "iamcredentials.googleapis.com" and ev.get("outcome") == "success" and ev.get("issued_credential_ref"):
+        claims = ev.get("claims_snapshot") or {}
+        if ev.get("issued_credential_ref") and ev.get("outcome") == "success" and claims.get("elevated_role"):
             issued = parse_time(ev["event_time"])
-            exp = parse_time(ev["token_expires_at"]) if ev.get("token_expires_at") else (issued + timedelta(minutes=15))
+            exp = parse_time(ev["token_expires_at"]) if ev.get("token_expires_at") else (issued + timedelta(hours=1))
             sessions[ev["issued_credential_ref"]] = {
-                "target_service_account": ev.get("target_identity") or "analytics",
-                "source_identity": ev.get("actor_identity") or "reports",
+                "identity_id": ev.get("actor_identity") or "reports",
+                "target_role": str(claims.get("elevated_role")),
+                "uid": ev.get("actor_uid") or "",
+                "email": ev.get("actor_email") or "",
+                "claims_snapshot": dict(claims),
+                "auth_time": int(ev.get("auth_time") or int(issued.timestamp())),
                 "issued_at": issued,
                 "expires_at": exp,
                 "event_id": ev["event_id"],
+                "token_available_in_memory": bool((ev.get("session_metadata") or {}).get("token_available_in_memory")),
             }
 
     def root_of(ev: dict) -> str | None:
         if ev.get("credential_ref") and ev["credential_ref"] in sessions:
-            return sessions[ev["credential_ref"]]["source_identity"]
+            return sessions[ev["credential_ref"]]["identity_id"]
         deleg = ev.get("delegation_context") or {}
         if deleg.get("first_party_principal") and deleg["first_party_principal"] in IDENTITY_IDS:
             return deleg["first_party_principal"]
@@ -428,9 +320,9 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
 
     def exercise_of(ev: dict) -> str:
         if ev.get("exercise"):
-            return ev["exercise"]
+            return str(ev["exercise"])
         if ev.get("attributed_exercise"):
-            return ev["attributed_exercise"]
+            return str(ev["attributed_exercise"])
         t = parse_time(ev["event_time"])
         current = "initial"
         for at, bid in bounds:
@@ -451,14 +343,19 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
             labels[ev["event_id"]] = "authorized_operator"
         else:
             labels[ev["event_id"]] = "observed"
+
         t = ev["event_time"]
 
-        # R03: IAM SetIamPolicy deviations on lab resources or SAs
-        if "SetIamPolicy" in (ev.get("method_name") or "") and ev.get("outcome") == "success":
-            deviates, affected_roots, extra_ind = _iam_delta_deviates(ev, ctx.lab)
+        # R03: Entitlement, custom claim, or Security Rules deviation outside baseline
+        if ev.get("operation") in (
+            "lab_entitlements.update",
+            "firebase.auth.setCustomUserClaims",
+            "document_service.entitlement.update",
+            "firestore.rules.deploy",
+        ) and ev.get("outcome") == "success":
+            deviates, affected_roots, extra_ind = _config_deviation(ev, ctx.lab)
             if deviates:
-                tgt = (ev.get("target_resources") or ["project"])[0]
-                for root in affected_roots or [tgt]:
+                for root in affected_roots:
                     evidence.append(
                         {
                             "rule": "R03",
@@ -467,34 +364,88 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
                             "time": t,
                             "root": root,
                             "indicators": ["policy_deviation_grant"] + extra_ind,
-                            "description": (
-                                f"SetIamPolicy on {tgt} deviates from the approved baseline ({_changed_by(ev)}; "
-                                f"{LABEL_TEXT.get(labels[ev['event_id']], labels[ev['event_id']])})"
-                            ),
-                            "actor": ev.get("actor_email") or ev.get("actor_identity"),
-                            "authorized_actor": labels[ev["event_id"]] != "observed",
+                            "description": f"Authorization baseline deviation applied to {root} ({ev['operation']}) outside maintenance",
                         }
                     )
+                    # If an elevated claim was minted onto a non-analytics user, flag R02 escalation setup too
+                    if (ev.get("claims_delta") or {}).get("elevated_role"):
+                        evidence.append(
+                            {
+                                "rule": "R02",
+                                "category": "unexpected_privilege_escalation",
+                                "event_id": ev["event_id"],
+                                "time": t,
+                                "root": root,
+                                "indicators": ["stale_claim_session_reuse"],
+                                "target": str(ev["claims_delta"]["elevated_role"]),
+                                "description": f"Elevated custom claim '{ev['claims_delta']['elevated_role']}' assigned to {root}",
+                            }
+                        )
             continue
 
-        if labels[ev["event_id"]] != "observed":
+        if not _recorded(ev):
+            continue
+        if op and op["kind"] in ("remediation", "rollback", "reset", "scenario_setup", "baseline_verification"):
+            continue
+        if ev.get("actor_is_operator") and (not op or op["kind"] in ("remediation", "rollback", "reset", "scenario_setup")):
             continue
 
         root = root_of(ev)
-        if not root:
+        if root is None:
             continue
-        per_root.setdefault((root, ev_exercise[ev["event_id"]]), []).append(ev)
-        profile = ev.get("actor_identity")
-        expected = _expected(ev, profile, ctx)
-        ev["_expected"] = expected
-        targets = ev.get("target_resources") or []
-        via = f" (impersonated token issued to {root})" if ev.get("credential_ref") in sessions else ""
+        prof = ctx.expected["identities"].get(root, {})
+        ex_id = ev_exercise[ev["event_id"]]
 
-        # Source context & local IOC match
+        # R02: Elevated ID token minted or stale elevated token reused
+        if ev.get("issued_credential_ref") and ev["issued_credential_ref"] in sessions:
+            sess_info = sessions[ev["issued_credential_ref"]]
+            evidence.append(
+                {
+                    "rule": "R02",
+                    "category": "unexpected_privilege_escalation",
+                    "event_id": ev["event_id"],
+                    "time": t,
+                    "root": root,
+                    "indicators": ["stale_claim_session_reuse"],
+                    "target": sess_info["target_role"],
+                    "description": f"{root} signed in and retained a Firebase ID token carrying elevated_role={sess_info['target_role']!r}",
+                }
+            )
+        elif ev.get("credential_ref") and ev["credential_ref"] in sessions:
+            sess_info = sessions[ev["credential_ref"]]
+            evidence.append(
+                {
+                    "rule": "R02",
+                    "category": "unexpected_privilege_escalation",
+                    "event_id": ev["event_id"],
+                    "time": t,
+                    "root": root,
+                    "indicators": ["stale_claim_session_reuse"],
+                    "target": sess_info["target_role"],
+                    "description": f"Retained ID token reused by {root} with elevated_role={sess_info['target_role']!r} ({ev['outcome']})",
+                }
+            )
+
+        # Network / IoC checks
+        net_allowed = prof.get("expected_source_cidrs") or ctx.expected_cidrs
         ip = _ip(ev.get("source_ip"))
-        ioc = _ioc_match(ev, ctx)
-        if ioc and (root, ev_exercise[ev["event_id"]], "ioc", ioc["value"]) not in seen_sources:
-            seen_sources.add((root, ev_exercise[ev["event_id"]], "ioc", ioc["value"]))
+        if not prof.get("service_account") and ip and net_allowed and not any(ip in ipaddress.ip_network(c) for c in net_allowed):
+            if (root, ex_id, ev.get("source_ip")) not in seen_sources:
+                seen_sources.add((root, ex_id, ev.get("source_ip")))
+                evidence.append(
+                    {
+                        "rule": "R01",
+                        "category": "unexpected_identity_behavior",
+                        "event_id": ev["event_id"],
+                        "time": t,
+                        "root": root,
+                        "indicators": ["unexpected_source"],
+                        "description": f"Request for {root} originated from unexpected IP {ev.get('source_ip')}",
+                    }
+                )
+
+        ind = _ioc_match(ev, ctx)
+        if ind:
             evidence.append(
                 {
                     "rule": "R01",
@@ -503,19 +454,16 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
                     "time": t,
                     "root": root,
                     "indicators": ["ioc_match"],
-                    "description": f"Source matches indicator {ioc['value']} – {ioc['label']} ({ioc['confidence']})",
+                    "description": f"Matches indicator {ind['value']} ({ind['label']})",
                 }
             )
-        cidrs = (ctx.expected["identities"].get(profile or "") or {}).get("expected_source_cidrs") or []
-        if cidrs and ctx.source_cidrs_override and not _recorded(ev):
-            cidrs = ctx.source_cidrs_override
-        if ip is not None and cidrs and not any(ip in ipaddress.ip_network(c) for c in cidrs) and (
-            root,
-            ev_exercise[ev["event_id"]],
-            "src",
-            str(ip),
-        ) not in seen_sources:
-            seen_sources.add((root, ev_exercise[ev["event_id"]], "src", str(ip)))
+
+        expected = _expected(ev, root, ctx)
+        ev["_expected"] = expected
+        per_root.setdefault((root, ex_id), []).append(ev)
+
+        if not expected:
+            via = " via retained elevated token" if ev.get("credential_ref") in sessions else ""
             evidence.append(
                 {
                     "rule": "R01",
@@ -523,107 +471,43 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
                     "event_id": ev["event_id"],
                     "time": t,
                     "root": root,
-                    "indicators": ["unexpected_source"],
-                    "description": f"{ev.get('actor_identity')}{via} operated from {ip}, outside expected CIDRs ({', '.join(cidrs)})",
+                    "indicators": [],
+                    "description": f"{root} executed unexpected operation {ev['operation']} ({ev['outcome']}){via}",
                 }
             )
-
-        # R02: Service account impersonation via IAM Credentials API
-        if ev.get("service_name") == "iamcredentials.googleapis.com":
-            evidence.append(
-                {
-                    "rule": "R02",
-                    "category": "unexpected_impersonation",
-                    "event_id": ev["event_id"],
-                    "time": t,
-                    "root": root,
-                    "indicators": ["unexpected_impersonation"],
-                    "description": (
-                        f"{ev.get('actor_identity')} {'minted temporary credential for' if ev['outcome'] == 'success' else 'attempted impersonation of'} "
-                        f"{ev.get('target_identity') or 'service account'}"
-                    ),
-                }
-            )
-            continue
-
-        if expected:
-            continue
-
-        # R01: unexpected operation
-        evidence.append(
-            {
-                "rule": "R01",
-                "category": "unexpected_identity_behavior",
-                "event_id": ev["event_id"],
-                "time": t,
-                "root": root,
-                "indicators": [],
-                "description": f"{ev['service']}:{ev['operation']} by {ev.get('actor_identity')}{via} is outside expected profile ({ev['outcome']})",
-            }
-        )
-
-        # R04 & R05: unexpected GCS / Firestore / Cloud Run access
-        for target in targets:
-            if ev.get("service_name") == "storage.googleapis.com" and target == "sensitive-bucket":
+            for target in ev.get("target_resources") or []:
+                is_doc_svc = target == "document-service"
+                rule_id = "R05" if is_doc_svc else "R04"
                 evidence.append(
                     {
-                        "rule": "R04",
+                        "rule": rule_id,
                         "category": "unexpected_resource_access",
                         "event_id": ev["event_id"],
                         "time": t,
                         "root": root,
                         "indicators": [],
                         "target": target,
-                        "description": (
-                            f"{'Read' if ev['outcome'] == 'success' else 'Attempted read'} of "
-                            f"{'sensitive object ' + ev['object_key'] if ev.get('object_key') else 'sensitive bucket'}{via} ({ev['outcome']})"
-                        ),
+                        "description": f"Unexpected {ev['service']}:{ev['operation']} against {target}{via} ({ev['outcome']})",
                     }
                 )
-                if ev["outcome"] == "success" and ev.get("operation") == "storage.objects.get":
+                if ev["outcome"] == "success" and target in ("sensitive-documents", "customer-records", "document-service"):
+                    ind_list = ["document_service_exposed_firestore"] if is_doc_svc else ["sensitive_firestore_success"]
                     evidence.append(
                         {
-                            "rule": "R04",
+                            "rule": rule_id,
                             "category": "critical_data_access",
                             "event_id": ev["event_id"],
                             "time": t,
                             "root": root,
-                            "indicators": ["sensitive_gcs_success"],
+                            "indicators": ind_list,
                             "target": target,
-                            "description": f"Successful retrieval of sensitive Cloud Storage data{via}",
-                        }
-                    )
-            elif ev.get("service_name") in ("firestore.googleapis.com", "run.googleapis.com", "document_service"):
-                evidence.append(
-                    {
-                        "rule": "R05",
-                        "category": "unexpected_resource_access",
-                        "event_id": ev["event_id"],
-                        "time": t,
-                        "root": root,
-                        "indicators": [],
-                        "target": target,
-                        "description": f"Unexpected {ev['service']}:{ev['operation']} on {target}{via} ({ev['outcome']})",
-                    }
-                )
-                if ev["outcome"] == "success" and target in ("firestore-db", "document-service"):
-                    ind = ["cloud_run_exposed_storage"] if target == "document-service" else []
-                    evidence.append(
-                        {
-                            "rule": "R05",
-                            "category": "critical_data_access",
-                            "event_id": ev["event_id"],
-                            "time": t,
-                            "root": root,
-                            "indicators": ind,
-                            "target": target,
-                            "description": f"Successful access to protected customer data via {target}{via}",
+                            "description": f"Successful retrieval of protected synthetic Firestore data on {target}{via}",
                         }
                     )
 
-    # R06: bounded sliding-window burst analysis per root identity
+    # R06: Bounded sliding-window burst analysis (detects Scenario 4 abnormal legitimate data collection)
     window = timedelta(seconds=ctx.burst_seconds)
-    for (root, _exercise), evs in per_root.items():
+    for (root, _ex), evs in per_root.items():
         prof = ctx.expected["identities"].get(root, {})
         max_rate = prof.get("max_operations_per_window")
         times = [parse_time(e["event_time"]) for e in evs]
@@ -678,9 +562,10 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
                 e
                 for e in expected_in_burst
                 if e["outcome"] == "success"
-                and any(t in ("sensitive-bucket", "firestore-db", "document-service") for t in e.get("target_resources") or [])
+                and any(t in ("sensitive-documents", "customer-records", "document-service") for t in e.get("target_resources") or [])
             ]
             if crit:
+                is_doc_svc = "document-service" in (crit[-1].get("target_resources") or [])
                 evidence.append(
                     {
                         "rule": "R06",
@@ -688,50 +573,67 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
                         "event_id": crit[-1]["event_id"],
                         "time": crit[-1]["event_time"],
                         "root": root,
-                        "indicators": ["cloud_run_exposed_storage"] if "document-service" in (crit[-1].get("target_resources") or []) else ["sensitive_gcs_success"],
+                        "indicators": ["document_service_exposed_firestore"] if is_doc_svc else ["sensitive_firestore_success"],
                         "target": (crit[-1].get("target_resources") or [None])[0],
-                        "description": f"Repeated retrieval of protected data ({len(crit)} successful invocations in burst)",
+                        "description": f"Repeated retrieval of protected customer records via local Document Service ({len(crit)} successful invocations in burst)",
                     }
                 )
 
-    # Correlate evidence into incidents
-    drafts = []
+    # Correlate into incident drafts
+    drafts: list[dict] = []
     by_root: dict[tuple, list[dict]] = {}
     for e in evidence:
-        by_root.setdefault((e["root"], ev_exercise.get(e["event_id"], "initial")), []).append(e)
-    for (root, _exercise), items in by_root.items():
-        items.sort(key=lambda e: e["time"])
-        clusters: list[list[dict]] = [[items[0]]]
-        for e in items[1:]:
-            if parse_time(e["time"]) - parse_time(clusters[-1][-1]["time"]) > timedelta(seconds=ctx.merge_seconds):
-                clusters.append([e])
+        ex_id = ev_exercise.get(e["event_id"], "initial")
+        by_root.setdefault((e["root"], ex_id), []).append(e)
+
+    ev_by_id = {e["event_id"]: e for e in events}
+    merge_win = timedelta(seconds=ctx.merge_seconds)
+    for (root, _ex), items in sorted(by_root.items()):
+        items.sort(key=lambda x: x["time"])
+        clusters: list[list[dict]] = []
+        for item in items:
+            if not clusters or (parse_time(item["time"]) - parse_time(clusters[-1][-1]["time"])) > merge_win:
+                clusters.append([item])
             else:
-                clusters[-1].append(e)
+                clusters[-1].append(item)
         for cluster in clusters:
-            drafts.append(_build_draft(root, cluster, events, sessions, ctx, weights))
+            has_behavioural = any(
+                e["category"] in (
+                    "unexpected_identity_behavior",
+                    "unexpected_privilege_escalation",
+                    "unexpected_resource_access",
+                    "critical_data_access",
+                    "request_burst",
+                )
+                for e in cluster
+            )
+            if not has_behavioural:
+                continue
+            drafts.append(_build_draft(root, cluster, events, sessions, ctx, weights, ev_by_id))
+
+    drafts.sort(key=lambda d: (d["first_evidence_at"], d["affected_identity"]))
     return drafts, labels
 
 
 def severity_for(score: int, thresholds: dict) -> str:
-    level = "Low"
-    for name, minimum in sorted(thresholds.items(), key=lambda kv: kv[1]):
-        if score >= minimum:
-            level = name
-    return level
+    label = "Low"
+    for name, floor in sorted(thresholds.items(), key=lambda kv: kv[1]):
+        if score >= floor:
+            label = name
+    return label
 
 
-def _build_draft(root: str, cluster: list[dict], events: list[dict], sessions: dict, ctx: DetectionContext, weights: dict) -> dict:
+def _build_draft(root: str, cluster: list[dict], events: list[dict], sessions: dict, ctx: DetectionContext, weights: dict, ev_by_id: dict) -> dict:
     categories = sorted({e["category"] for e in cluster})
     score = min(ctx.rules["max_score"], sum(weights.get(c, 0) for c in categories))
     severity = severity_for(score, ctx.rules["severity_thresholds"])
     rules = sorted({e["rule"] for e in cluster})
     indicators = sorted({i for e in cluster for i in e.get("indicators", [])})
     event_ids = sorted({e["event_id"] for e in cluster} | {i for e in cluster for i in e.get("window_event_ids", [])})
-    ev_by_id = {e["event_id"]: e for e in events}
     supporting = sorted((ev_by_id[i] for i in event_ids if i in ev_by_id), key=lambda e: e["event_time"])
 
     cluster_targets = {e.get("target") for e in cluster} | {t for ev in supporting for t in (ev.get("target_resources") or [])}
-    has_session = any(ev.get("credential_ref") in sessions for ev in supporting)
+    has_session = any(ev.get("credential_ref") in sessions or ev.get("issued_credential_ref") in sessions for ev in supporting)
 
     def matches(p: dict) -> bool:
         rules_ok = set(p["requires"]) <= set(rules) or (p.get("or_impersonation_session") and has_session)
@@ -753,29 +655,36 @@ def _build_draft(root: str, cluster: list[dict], events: list[dict], sessions: d
                     "justification": tech["justification"],
                     "matched_on": hits,
                     "basis": "observed behaviour"
-                    if set(hits) & {"sensitive_gcs_success", "policy_deviation_grant", "unexpected_impersonation"}
+                    if set(hits) & {"sensitive_firestore_success", "document_service_exposed_firestore", "policy_deviation_grant", "stale_claim_session_reuse"}
                     else "suspected technique",
                 }
             )
 
-    lab_ids = set(IDENTITY_IDS) | set(ctx.lab.names)
+    lab_ids = set(IDENTITY_IDS) | set(ctx.lab.resources)
     targets = sorted({t for e in supporting for t in e.get("target_resources") or [] if t in lab_ids and t != root})
     observed_success = sorted({e.get("target") for e in cluster if e["category"] == "critical_data_access" and e.get("target")})
-    sess = []
+
+    sess_out: list[dict] = []
     for ref, s in sessions.items():
-        used = any(ev.get("credential_ref") == ref for ev in supporting) or s["event_id"] in event_ids
-        if s["source_identity"] == root and used:
-            sess.append(
+        used = any(ev.get("credential_ref") == ref or ev.get("issued_credential_ref") == ref for ev in supporting) or s["event_id"] in event_ids
+        if s["identity_id"] == root and used:
+            sess_out.append(
                 {
                     "id": ref,
-                    "target_service_account": s["target_service_account"],
-                    "target_email": ctx.lab.sa_email(s["target_service_account"]) if s["target_service_account"] in ctx.lab.names else "",
-                    "source_identity": s["source_identity"],
+                    "identity_id": s["identity_id"],
+                    "target_role": s["target_role"],
+                    "target_service_account": s["identity_id"],
+                    "uid": s["uid"],
+                    "email": s["email"],
+                    "claims_snapshot": s["claims_snapshot"],
+                    "auth_time": s["auth_time"],
                     "issued_at": s["issued_at"].isoformat(),
                     "expires_at": s["expires_at"].isoformat(),
                     "source_event_id": s["event_id"],
+                    "token_available_in_memory": s["token_available_in_memory"],
                 }
             )
+
     actors = sorted(
         {e.get("actor") for e in cluster if e.get("actor")}
         | {ev.get("actor_name") or ev.get("actor_identity") for ev in supporting if ev.get("actor_identity")}
@@ -784,7 +693,7 @@ def _build_draft(root: str, cluster: list[dict], events: list[dict], sessions: d
     confidence = "High" if len(categories) >= 3 and has_success else ("Medium" if len(categories) >= 2 else "Low")
     first = parse_time(cluster[0]["time"])
     last = parse_time(cluster[-1]["time"])
-    title = pattern["title"] if pattern else f"Suspicious GCP activity involving {root}"
+    title = pattern["title"] if pattern else f"Suspicious Firebase activity involving {root}"
     return {
         "affected_identity": root,
         "title": title,
@@ -807,6 +716,7 @@ def _build_draft(root: str, cluster: list[dict], events: list[dict], sessions: d
                 "targets": e.get("target_resources"),
                 "outcome": e["outcome"],
                 "data_source": e["data_source"],
+                "evidence_source": e.get("evidence_source"),
                 "correlation_id": e.get("correlation_id"),
             }
             for e in supporting
@@ -814,42 +724,46 @@ def _build_draft(root: str, cluster: list[dict], events: list[dict], sessions: d
         "observed_actors": actors,
         "target_resources": targets,
         "observed_critical_access": observed_success,
-        "sessions": sess,
+        "sessions": sess_out,
         "mitre": mitre,
         "confidence": confidence,
         "first_evidence_at": first.isoformat(),
         "last_evidence_at": last.isoformat(),
         "last_received_at": max((ev.get("received_time") or "" for ev in supporting), default=None) or None,
-        "recommended_investigation": _investigation(categories, root, sess),
-        "note": "Suspicious activity is not proof of compromise; severity is a heuristic score, not a probability.",
+        "recommended_investigation": _investigation(categories, root, sess_out),
+        "note": "Suspicious activity is not proof of compromise; severity is a heuristic score over cloud responses and trusted local telemetry.",
     }
 
 
 def _investigation(categories: list[str], root: str, sessions: list) -> list[str]:
     steps = [f"Confirm with the laboratory owner whether recent activity by {root} was authorized."]
     if "policy_deviation" in categories:
-        steps.append("Inspect Cloud Audit Log SetIamPolicy principal and etag changes against approved Terraform state.")
+        steps.append("Inspect lab_entitlements, custom claims, and Firestore Security Rules against the approved Spark baseline.")
     if "critical_data_access" in categories:
-        steps.append("Identify which synthetic objects or customer records were accessed and validate Cloud Run/GCS logs.")
+        steps.append("Identify which synthetic Firestore documents or customer records were retrieved directly or through the Document Service.")
     if sessions:
-        steps.append("Review impersonation credentials; removing Token Creator does not revoke unexpired short-lived tokens.")
+        steps.append("Review retained Firebase ID tokens; removing custom claims does not invalidate minted tokens without session_controls.")
     if "request_burst" in categories:
-        steps.append("Compare request frequency against documented baseline burst thresholds.")
-    steps.append("Inspect attack-path analysis and counterfactual simulation before executing containment.")
+        steps.append("Compare request frequency against documented baseline operation rate profiles.")
+    steps.append("Review attack-path analysis and counterfactual scores before authorizing containment.")
     return steps
 
 
-def sessions_from_incident(incident_analysis: dict) -> list[ImpersonationSession]:
+def sessions_from_incident(incident_analysis: dict) -> list[AuthSession]:
     return [
-        ImpersonationSession(
+        AuthSession(
             id=s["id"],
-            target_service_account=s["target_service_account"],
-            target_email=s.get("target_email", ""),
-            source_identity=s["source_identity"],
+            identity_id=s.get("identity_id") or s.get("target_service_account") or "reports",
+            target_role=s.get("target_role") or "",
+            uid=s.get("uid", ""),
+            email=s.get("email", ""),
+            claims_snapshot=dict(s.get("claims_snapshot") or {}),
+            auth_time=int(s.get("auth_time") or 0),
             issued_at=parse_time(s["issued_at"]),
             expires_at=parse_time(s["expires_at"]) if s.get("expires_at") else None,
             source_event_id=s.get("source_event_id"),
+            token_available_in_memory=bool(s.get("token_available_in_memory", False)),
         )
         for s in incident_analysis.get("sessions", [])
-        if s.get("target_service_account")
+        if s.get("id")
     ]

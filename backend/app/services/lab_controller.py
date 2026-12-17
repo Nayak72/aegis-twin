@@ -54,10 +54,17 @@ log = logging.getLogger("aegistwin.controller")
 _cancel_lock = threading.Lock()
 _cancel_events: dict[str, threading.Event] = {}
 _resume_handler = None  # registered by scenario_executor on import/startup
+_auth_wait_handler = None
 
 
 def register_resume_handler(fn) -> None:
     global _resume_handler
+    _resume_handler = fn
+
+
+def register_auth_wait_handler(fn) -> None:
+    global _auth_wait_handler
+    _auth_wait_handler = fn
     _resume_handler = fn
 
 
@@ -529,12 +536,12 @@ def validate_boundary_authorization(
         if _utc(auth.expires_at) <= now:
             auth.status = "EXPIRED"
             failure = ServiceError(409, "authorization_expired", f"The {purpose} authorization expired; re-authorize.", {"auth_id": auth.id})
-        elif (auth.project_id or auth.account_id) != rt.settings.gcp_project_id or auth.region != rt.settings.gcp_region:
+        elif (auth.project_id or auth.account_id) != rt.settings.firebase_project_id or auth.region != rt.settings.region:
             auth.status = "INVALIDATED"
             failure = ServiceError(409, "authorization_scope_mismatch", "Authorization project/region mismatch.")
         elif (auth.cloud_principal or auth.aws_principal_arn) and gcp_principal and (auth.cloud_principal or auth.aws_principal_arn) != gcp_principal:
             auth.status = "INVALIDATED"
-            failure = ServiceError(403, "principal_mismatch", "GCP execution principal changed since authorization.")
+            failure = ServiceError(403, "principal_mismatch", "Firebase execution principal changed since authorization.")
         elif auth.environment_revision != expected_env_revision or auth.session_revision != expected_session_revision:
             auth.status = "INVALIDATED"
             failure = ServiceError(
@@ -601,10 +608,10 @@ def _check_operator_still_valid(rt, operator_ctx: auth_service.OperatorContext |
         raise ServiceError(401, "operator_session_required", "Authenticated operator session required at mutation boundary.")
     if operator_ctx.session_id and not auth_service.session_is_active(operator_ctx.session_id):
         raise ServiceError(401, "operator_session_invalid", "The authorizing operator session expired or was revoked.")
-    op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "PASS", "caller_principal": ""}
+    op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "PASS", "principal": ""}
     if op_check.get("status") != "PASS":
-        raise ServiceError(403, "gcp_operator_invalid", op_check.get("detail") or "GCP principal validation failed.")
-    return op_check.get("caller_principal") or ""
+        raise ServiceError(403, "firebase_operator_invalid", op_check.get("detail") or "Firebase principal validation failed.")
+    return op_check.get("principal") or op_check.get("caller_principal") or ""
 
 
 def revalidate_consumed_authorization(
@@ -634,10 +641,10 @@ def revalidate_consumed_authorization(
         if _utc(auth.expires_at) <= now:
             auth.status = "EXPIRED"
             raise ServiceError(409, "authorization_expired", f"The {purpose} authorization expired before the next mutation.")
-        if (auth.project_id or auth.account_id) != rt.settings.gcp_project_id or auth.region != rt.settings.gcp_region:
+        if (auth.project_id or auth.account_id) != rt.settings.firebase_project_id or auth.region != rt.settings.region:
             raise ServiceError(409, "authorization_scope_mismatch", "Authorization project/region mismatch.")
         if (auth.cloud_principal or auth.aws_principal_arn) and gcp_principal and (auth.cloud_principal or auth.aws_principal_arn) != gcp_principal:
-            raise ServiceError(403, "principal_mismatch", "GCP execution principal changed since authorization.")
+            raise ServiceError(403, "principal_mismatch", "Firebase execution principal changed since authorization.")
         if expected_digest and auth.activation_digest and auth.activation_digest != expected_digest:
             raise ServiceError(409, "authorization_digest_mismatch", "Planned operations changed since authorization.")
 
@@ -691,7 +698,7 @@ def ensure_fixture_baseline_verified(rt) -> None:
     check = lab_reset.verify_reset(env, rt.lab, True, sessions, actual=actual, fixture=True)
     ok = bool(check["baseline_verified"])
     temp_prot = bool(check.get("temporary_protection"))
-    status = ("BASELINE_WITH_TEMPORARY_PROTECTION" if temp_prot else "BASELINE_VERIFIED") if ok else "BASELINE_UNVERIFIED"
+    status = ("BASELINE_WITH_SESSION_PROTECTION" if temp_prot else "BASELINE_VERIFIED") if ok else "BASELINE_UNVERIFIED"
     with session_scope() as db:
         set_baseline_state(
             db,
@@ -755,17 +762,14 @@ def derive_lab_health(db, env_id: str, rt, active_run: ScenarioRunRow | None = N
         last_reset.outcome == "RESET_VERIFIED_WITH_TEMPORARY_PROTECTION"
         or (last_reset.known_sessions_contained and json.loads(last_reset.details_json or "{}").get("active_sessions_protected"))
     ):
-        return "BASELINE_WITH_TEMPORARY_PROTECTION", {"required": False, "uncertain_intents": []}
+        return "BASELINE_WITH_SESSION_PROTECTION", {"required": False, "uncertain_intents": []}
 
     if baseline is not None and baseline.verified:
         return baseline.status, {"required": False, "uncertain_intents": [], "baseline_revision": baseline.baseline_revision}
 
-    if rt.settings.is_fixture:
-        return "BASELINE_VERIFIED", {"required": False, "uncertain_intents": []}
-
     return "BASELINE_UNVERIFIED", {
         "required": False,
-        "reason": "Live GCP baseline has not been verified yet; run read-only Baseline Reverify or an authorized Lab Reset.",
+        "reason": "Baseline has not been verified yet; run Baseline Reverify or Lab Reset.",
         "uncertain_intents": [],
     }
 
@@ -1049,7 +1053,7 @@ def reverify_baseline(rt, operator_ctx: auth_service.OperatorContext, reason: st
                 db,
                 env_id,
                 verified=True,
-                status="BASELINE_WITH_TEMPORARY_PROTECTION" if temp_prot else "BASELINE_VERIFIED",
+                status="BASELINE_WITH_SESSION_PROTECTION" if temp_prot else "BASELINE_VERIFIED",
                 baseline_revision=environment_revision(env),
                 temporary_protection=temp_prot,
                 details={"reason": reason, "operator": operator_ctx.operator_name},
@@ -1114,6 +1118,8 @@ def reconcile_on_startup(rt) -> dict:
     """Reconcile all non-terminal workflows, resets, locks, and in-flight operation intents at backend startup."""
     env_id = rt.settings.environment_id
     resumed: list[str] = []
+    auth_waits: list[str] = []
+    timed_out: list[str] = []
     interrupted: list[str] = []
     cancelled: list[str] = []
     uncertain_ids: list[str] = []
@@ -1207,8 +1213,23 @@ def reconcile_on_startup(rt) -> dict:
                 interrupted.append(wf.id)
                 continue
 
-            # Pause states keep reservation safely so user can authorize/cancel after restart
+            # Pause states check authorization deadline; keep reservation only while unexpired and re-arm watcher
             if wf.stage in ("WAITING_FOR_ACTIVATION_AUTHORIZATION", "WAITING_FOR_CONTAINMENT_AUTHORIZATION") and wf.status == "WAITING_FOR_AUTHORIZATION":
+                if wf.authorization_deadline_at and _utc(wf.authorization_deadline_at) <= utcnow():
+                    wf.status = "TIMED_OUT"
+                    wf.outcome = "TIMED_OUT"
+                    wf.error_code = "authorization_timed_out"
+                    wf.error_message = "Authorization wait deadline elapsed while backend was stopped."
+                    wf.recovery_required = bool(wf.run_id)
+                    if wf.stage in stages and stages[wf.stage].get("status") in ("PENDING", "RUNNING"):
+                        stages[wf.stage]["status"] = "FAILED"
+                    wf.stage_states_json = json.dumps(stages)
+                    wf.updated_at = utcnow()
+                    res = db.get(LabWorkflowReservationRow, env_id)
+                    if res and res.owner_id == wf.id:
+                        db.delete(res)
+                    timed_out.append(wf.id)
+                    continue
                 res = db.get(LabWorkflowReservationRow, env_id)
                 token = next_fencing_token(db, env_id)
                 wf.fencing_token = token
@@ -1220,6 +1241,7 @@ def reconcile_on_startup(rt) -> dict:
                 else:
                     res.fencing_token = token
                     res.heartbeat_at = utcnow()
+                auth_waits.append(wf.id)
                 continue
 
             # Safe read-only/wait stages (including WAITING_FOR_EVIDENCE) -> safe resumption when handler registered!
@@ -1279,11 +1301,22 @@ def reconcile_on_startup(rt) -> dict:
 
     from . import report_service
 
-    for wid in interrupted + cancelled:
+    for wid in interrupted + cancelled + timed_out:
         finalize_report_stages(rt, wid)
+
+    for wid in auth_waits:
+        if _auth_wait_handler is not None:
+            _auth_wait_handler(rt, wid)
 
     for wid in resumed:
         if _resume_handler is not None:
             _resume_handler(rt, wid)
 
-    return {"resumed": resumed, "interrupted": interrupted, "cancelled": cancelled, "uncertain_intents": uncertain_ids}
+    return {
+        "resumed": resumed,
+        "auth_waits": auth_waits,
+        "timed_out": timed_out,
+        "interrupted": interrupted,
+        "cancelled": cancelled,
+        "uncertain_intents": uncertain_ids,
+    }

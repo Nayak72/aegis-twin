@@ -1,9 +1,9 @@
-"""Deterministic comparison of two Cytoscape digital twin snapshots with GCP containment semantics."""
+"""Deterministic comparison of two Cytoscape digital twin snapshots with Firebase Spark containment semantics."""
 from __future__ import annotations
 
 COMPARED_NODE_FIELDS = ("status", "credential_active", "exposed", "compromised", "on_path")
 COMPARED_EDGE_FIELDS = ("status", "actions", "on_path")
-ATTACK_TYPES = {"CAN_IMPERSONATE", "CAN_READ", "CAN_INVOKE", "EXPOSES_DATA"}
+ATTACK_TYPES = {"CAN_IMPERSONATE", "HAS_SESSION", "CAN_READ", "CAN_WRITE", "CAN_INVOKE", "EXPOSES_DATA"}
 
 
 def _index(graph: dict | None, group: str) -> dict[str, dict]:
@@ -14,18 +14,24 @@ def _ops_for(edge: dict, nodes_before: dict, ops: list[dict]) -> list[dict]:
     src = edge["source"]
     principals = {src}
     src_node = nodes_before.get(src) or {}
-    if src_node.get("type") == "IMPERSONATION_SESSION" and src_node.get("target_service_account"):
-        principals.add(src_node["target_service_account"])
+    if src_node.get("type") == "AUTH_SESSION" and src_node.get("issued_to"):
+        principals.add(src_node["issued_to"])
     out = []
     for o in ops:
         op_kind = o.get("op")
-        if op_kind in ("put_deny_policy_rule", "delete_deny_policy_rule"):
-            out.append(o)
-        elif op_kind in ("remove_iam_binding_member", "add_iam_binding_member", "restore_iam_policy_bindings"):
-            if o.get("target") in (edge["target"], "project") or o.get("target") in principals:
+        if op_kind in ("restrict_firebase_sessions", "restore_firestore_rules", "remove_firestore_rule_grant"):
+            if o.get("target") in principals or op_kind in ("restore_firestore_rules", "remove_firestore_rule_grant"):
                 out.append(o)
-        elif op_kind == "set_service_account_enabled" and o.get("target") in principals | {edge["target"]}:
-            out.append(o)
+        elif op_kind in (
+            "revoke_collection_entitlement",
+            "restore_user_entitlements",
+            "revoke_firebase_claim",
+            "restore_firebase_claims",
+            "revoke_document_service_access",
+            "set_firebase_user_enabled",
+        ):
+            if o.get("target") in principals | {edge["target"]}:
+                out.append(o)
     return out
 
 
@@ -43,20 +49,27 @@ def _classify_removed(edge: dict, nb: dict, na: dict, ops: list[dict], discovery
         return "RESOURCE_UNAVAILABLE", "confirmed absent from a complete later snapshot", None
     src_after = na.get(edge["source"]) or {}
     if src_after.get("status") == "expired":
-        return "SESSION_EXPIRED", "the impersonation token expired", None
-    if src_after.get("status") in ("disabled", "sa_disabled"):
-        sa_op = next((o for o in _ops_for(edge, nb, ops) if o.get("op") == "set_service_account_enabled" and o.get("enabled") is False), None)
-        return "BLOCKED", "target or caller service account disabled", sa_op
+        return "SESSION_EXPIRED", "the Firebase ID token expired", None
+    if src_after.get("status") == "disabled":
+        sa_op = next((o for o in _ops_for(edge, nb, ops) if o.get("op") == "set_firebase_user_enabled" and o.get("enabled") is False), None)
+        return "BLOCKED", "Firebase authentication identity disabled", sa_op
+    if src_after.get("status") == "contained":
+        sess_op = next((o for o in _ops_for(edge, nb, ops) if o.get("op") == "restrict_firebase_sessions"), None)
+        return "BLOCKED", "retained Firebase session blocked by session_controls", sess_op
     for op in _ops_for(edge, nb, ops):
         k = op.get("op")
-        if k == "put_deny_policy_rule":
-            return "BLOCKED", f"explicit IAM Deny v2 policy covering {', '.join(edge.get('actions') or ['the permission'])}", op
-        if k == "remove_iam_binding_member":
-            return "REMOVED", f"IAM binding member removed ({op.get('role')} from {op.get('target')})", op
-        if k == "restore_iam_policy_bindings":
-            return "REMOVED", f"IAM bindings restored on {op.get('target')}", op
-        if k == "set_service_account_enabled" and op.get("enabled") is False:
-            return "BLOCKED", f"service account {op.get('target')} disabled", op
+        if k == "restrict_firebase_sessions":
+            return "BLOCKED", f"session_controls restriction applied to {op.get('target')}", op
+        if k == "revoke_collection_entitlement":
+            return "REMOVED", f"collection entitlement '{op.get('collection')}' removed from {op.get('target')}", op
+        if k == "revoke_firebase_claim":
+            return "REMOVED", f"custom claim '{op.get('claim_key')}' removed from {op.get('target')}", op
+        if k == "revoke_document_service_access":
+            return "REMOVED", f"Document Service invocation entitlement removed from {op.get('target')}", op
+        if k in ("restore_user_entitlements", "restore_firebase_claims", "restore_firestore_rules"):
+            return "REMOVED", f"approved Firebase baseline restored ({k})", op
+        if k == "set_firebase_user_enabled" and op.get("enabled") is False:
+            return "BLOCKED", f"Firebase user {op.get('target')} disabled", op
     return "PERMISSION_CHANGED", "no longer authorized; not attributable to a planned operation", None
 
 
@@ -166,7 +179,7 @@ def graph_diff(
                 "status_after": a.get("status"),
             }
         )
-    services = [n for n in node_changes if n["type"] == "APPLICATION_SERVICE" and n["status_before"] != n["status_after"]]
+    services = [n for n in node_changes if n["type"] in ("APPLICATION_SERVICE", "BUSINESS_SERVICE") and n["status_before"] != n["status_after"]]
     counts_by_kind: dict[str, int] = {}
     for r in rel:
         counts_by_kind[r["change_type"]] = counts_by_kind.get(r["change_type"], 0) + 1
@@ -192,7 +205,7 @@ def graph_diff(
         "authorization_uncertainty": list(authorization_uncertainty or [])[:10],
         "guardrail_note": None
         if guardrail_visibility in ("complete", "standalone_no_org")
-        else "Organization/folder IAM guardrails are not fully visible: reachable exposures remain upper bounds.",
+        else "Firestore Security Rules or entitlement visibility is incomplete: reachable exposures remain upper bounds.",
         "counts": {
             "nodes_before": len(bn),
             "nodes_after": len(an),

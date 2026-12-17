@@ -1,195 +1,255 @@
-"""Private Cloud Run Document Service for AegisTwin GCP Lab.
+"""AegisTwin locally hosted Document Service backed by genuine Cloud Firestore and Firebase Auth.
 
-Reads only designated synthetic customer records from Firestore and matching
-synthetic documents from Cloud Storage using the attached runtime service account.
-Supports dependency injection so offline unit tests and Fixture runs never trigger ADC.
+This service runs locally within FastAPI (never claimed as Cloud Run or serverless).
+- Caller requests MUST present a genuine Firebase user ID token checked against
+  `lab_entitlements/{uid}` (`document_service_invoke == true`) and `session_controls/{uid}`.
+- Firestore document reads (`customer_records` and `sensitive_documents`) use the designated
+  runtime identity's (`aegistwin-document`) own Firebase ID token via Firestore REST API —
+  never unrestricted Admin SDK access in the request-processing path.
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
-import logging
-import os
-import re
-import uuid
-from dataclasses import dataclass
+from pathlib import Path
+import threading
 from typing import Any, Protocol
 
-from fastapi import FastAPI, Header, HTTPException, Request
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, FastAPI, Header, HTTPException, Request
+from pydantic import BaseModel
+import requests
 
-CUSTOMER_ID_RE = re.compile(r"^CUST\d{3,6}$")
-log = logging.getLogger("aegistwin.document_service")
+from backend.app.adapters.firebase_auth import (
+    FIRESTORE_BASE,
+    FirebaseAuthError,
+    admin_session,
+    sign_in_user,
+    verify_firebase_id_token,
+)
+from backend.app.adapters.firebase_discovery import decode_firestore_doc, get_firestore_doc_admin
+from backend.app.adapters.firebase_evidence import record_telemetry_event
+from backend.app.config import Settings, get_settings
+
+SAMPLE_DATA_PATH = Path(__file__).resolve().parents[1] / "sample_data.json"
+_RUNTIME_TOKEN_LOCK = threading.Lock()
+_RUNTIME_TOKEN_CACHE: dict[str, Any] = {}
 
 
 class ProcessRequest(BaseModel):
-    customer_id: str = Field(min_length=4, max_length=16)
-    correlation_id: str | None = Field(default=None, max_length=64)
+    customer_id: str
+    correlation_id: str | None = None
 
 
-class DataStoreBackend(Protocol):
+class DocumentDataBackend(Protocol):
     def get_customer(self, customer_id: str) -> dict[str, Any] | None: ...
+    def get_document(self, doc_id: str) -> dict[str, Any] | None: ...
 
-    def get_document(self, key: str) -> dict[str, Any] | None: ...
 
+class FixtureDocumentBackend:
+    def __init__(self, sample_path: Path = SAMPLE_DATA_PATH) -> None:
+        self.sample_path = sample_path
 
-class GcpDataStoreBackend:
-    """Lazy Google Cloud Storage + Firestore backend initialized only on actual cloud calls."""
-
-    def __init__(self, project_id: str, sensitive_bucket: str, database: str = "(default)") -> None:
-        self.project_id = project_id
-        self.sensitive_bucket = sensitive_bucket
-        self.database = database
-        self._fs = None
-        self._gcs = None
-
-    def _firestore(self):
-        if self._fs is None:
-            from google.cloud import firestore
-
-            self._fs = firestore.Client(project=self.project_id, database=self.database)
-        return self._fs
-
-    def _storage(self):
-        if self._gcs is None:
-            from google.cloud import storage
-
-            self._gcs = storage.Client(project=self.project_id)
-        return self._gcs
+    def _data(self) -> dict[str, Any]:
+        return json.loads(self.sample_path.read_text(encoding="utf-8"))
 
     def get_customer(self, customer_id: str) -> dict[str, Any] | None:
-        snap = self._firestore().collection("customers").document(customer_id).get()
-        if not snap.exists:
+        return next((c for c in self._data().get("customers", []) if c["customer_id"] == customer_id), None)
+
+    def get_document(self, doc_id: str) -> dict[str, Any] | None:
+        docs = self._data().get("sensitive_documents") or {}
+        if isinstance(docs, dict):
+            return docs.get(doc_id)
+        return None
+
+
+class FirebaseDocumentBackend:
+    """Reads genuine Cloud Firestore data using the `document` runtime user's Firebase ID token."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+
+    def _runtime_id_token(self) -> str:
+        with _RUNTIME_TOKEN_LOCK:
+            cached = _RUNTIME_TOKEN_CACHE.get(self.settings.firebase_project_id)
+            now = datetime.now(timezone.utc)
+            if cached and cached["expires_at"] > now + timedelta(minutes=5):
+                return cached["idToken"]
+            tok = sign_in_user(self.settings, "document", self.settings.document_email)
+            _RUNTIME_TOKEN_CACHE[self.settings.firebase_project_id] = tok
+            return tok["idToken"]
+
+    def _get_doc_as_runtime(self, collection: str, doc_id: str) -> dict[str, Any] | None:
+        pid = self.settings.firebase_project_id
+        db = self.settings.firestore_database or "(default)"
+        id_token = self._runtime_id_token()
+        url = f"{FIRESTORE_BASE}/projects/{pid}/databases/{db}/documents/{collection}/{doc_id}"
+        resp = requests.get(url, headers={"Authorization": f"Bearer {id_token}"}, timeout=12)
+        if resp.status_code == 404:
             return None
-        return snap.to_dict()
+        if resp.status_code in (401, 403):
+            raise HTTPException(status_code=503, detail=f"Runtime identity denied Firestore access on {collection}/{doc_id} (HTTP {resp.status_code})")
+        if resp.status_code != 200:
+            raise HTTPException(status_code=502, detail=f"Firestore read failed (HTTP {resp.status_code})")
+        return decode_firestore_doc(resp.json())
 
-    def get_document(self, key: str) -> dict[str, Any] | None:
-        bucket = self._storage().bucket(self.sensitive_bucket)
-        blob = bucket.blob(key)
-        if not blob.exists():
-            return None
-        raw = blob.download_as_text(encoding="utf-8")
-        return json.loads(raw)
+    def get_customer(self, customer_id: str) -> dict[str, Any] | None:
+        return self._get_doc_as_runtime("customer_records", customer_id)
 
-
-def _emit_structured_log(payload: dict[str, Any]) -> None:
-    sanitized = {k: v for k, v in payload.items() if k not in ("authorization", "token", "id_token", "access_token")}
-    log.info(json.dumps(sanitized, sort_keys=True, default=str))
+    def get_document(self, doc_id: str) -> dict[str, Any] | None:
+        return self._get_doc_as_runtime("sensitive_documents", doc_id)
 
 
-def _verify_oidc_caller(authorization: str | None, expected_audience: str | None) -> tuple[str | None, bool]:
-    """Verify an OIDC ID token when provided and audience is configured; never trusts raw headers."""
-    if not authorization or not authorization.lower().startswith("bearer "):
-        return None, False
+def _authorize_caller_live(settings: Settings, authorization: str | None) -> dict[str, Any]:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing Bearer Firebase ID token")
     token = authorization.split(" ", 1)[1].strip()
-    if not token or not expected_audience:
-        return None, False
     try:
-        from google.auth.transport import requests as auth_requests
-        from google.oauth2 import id_token
+        claims = verify_firebase_id_token(token, settings.firebase_project_id)
+    except FirebaseAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
 
-        claims = id_token.verify_oauth2_token(token, auth_requests.Request(), audience=expected_audience)
-        email = claims.get("email")
-        verified = bool(claims.get("email_verified", True)) and bool(email)
-        return email if verified else None, verified
-    except Exception:  # noqa: BLE001
-        return None, False
+    uid = str(claims.get("sub") or claims.get("user_id") or "")
+    email = str(claims.get("email") or "").lower()
+    if claims.get("aegistwin_lab") is not True or claims.get("email_verified") is not True:
+        raise HTTPException(status_code=403, detail="Firebase token lacks required verified aegistwin_lab claim")
+
+    sess = admin_session(settings)
+    pid = settings.firebase_project_id
+    db = settings.firestore_database or "(default)"
+    ent = get_firestore_doc_admin(sess, pid, db, "lab_entitlements", uid) or {}
+    ctrl = get_firestore_doc_admin(sess, pid, db, "session_controls", uid) or {}
+    ds_cfg = get_firestore_doc_admin(sess, pid, db, "lab_configuration", "document_service_policy") or {}
+
+    if ent.get("disabled") is True or ctrl.get("disabled") is True:
+        raise HTTPException(status_code=403, detail=f"Caller {email or uid} is disabled")
+
+    auth_time = int(claims.get("auth_time") or 0)
+    min_auth = int(ctrl.get("min_auth_time") or 0)
+    rev_map = ds_cfg.get("revoked_before_by_uid") or {}
+    min_rev = int(rev_map.get(uid) or 0)
+    watermark = max(min_auth, min_rev)
+    if watermark > 0 and auth_time < watermark:
+        raise HTTPException(status_code=403, detail="Caller Firebase session revoked by session_controls")
+
+    if ctrl.get("block_elevated_claims") is True and claims.get("elevated_role") is not None:
+        raise HTTPException(status_code=403, detail="Elevated session blocked by session_controls")
+
+    if not bool(ent.get("document_service_invoke", False)):
+        raise HTTPException(status_code=403, detail=f"Caller {email or uid} lacks document_service_invoke entitlement")
+
+    return {
+        "uid": uid,
+        "email": email,
+        "logical_id": str(ent.get("logical_id") or ""),
+        "auth_time": auth_time,
+    }
 
 
-def create_app(
-    backend: DataStoreBackend | None = None,
-    *,
-    expected_audience: str | None = None,
-    require_verified_caller: bool = False,
-) -> FastAPI:
-    app = FastAPI(title="AegisTwin Document Service", version="2.0.0")
-    app.state.backend = backend
+def create_document_service_router(settings: Settings | None = None) -> APIRouter:
+    router = APIRouter(tags=["document-service"])
 
-    def get_backend() -> DataStoreBackend:
-        if app.state.backend is None:
-            proj = os.environ.get("GCP_PROJECT_ID", "")
-            bucket = os.environ.get("GCP_SENSITIVE_BUCKET", "")
-            db_name = os.environ.get("GCP_FIRESTORE_DATABASE", "(default)")
-            if not proj or not bucket:
-                raise HTTPException(status_code=503, detail="Document service storage/database configuration missing.")
-            app.state.backend = GcpDataStoreBackend(proj, bucket, db_name)
-        return app.state.backend
+    def _cfg() -> Settings:
+        return settings or get_settings()
 
-    @app.get("/healthz")
+    def _backend(cfg: Settings) -> DocumentDataBackend:
+        if cfg.is_fixture:
+            return FixtureDocumentBackend()
+        return FirebaseDocumentBackend(cfg)
+
+    @router.get("/healthz")
     def healthz():
-        return {"status": "ok", "service": "aegistwin-document-service"}
+        cfg = _cfg()
+        return {
+            "status": "ok",
+            "service": "document-service",
+            "hosting": "local-fastapi",
+            "mode": cfg.mode,
+            "project_id": cfg.project_id,
+        }
 
-    @app.post("/process")
+    @router.post("/process")
     def process_document(
         req: ProcessRequest,
         request: Request,
         authorization: str | None = Header(default=None),
     ):
-        cid = req.customer_id.strip().upper()
-        corr_id = req.correlation_id or f"corr-{uuid.uuid4().hex[:12]}"
-        if not CUSTOMER_ID_RE.match(cid):
-            _emit_structured_log(
-                {
-                    "severity": "WARNING",
-                    "service": "document_service",
-                    "event": "document_service.invalid_input",
-                    "customer_id": cid[:16],
-                    "correlation_id": corr_id,
-                    "status_code": 400,
-                }
-            )
-            raise HTTPException(status_code=400, detail="Invalid synthetic customer_id format (expected CUSTnnn).")
+        cfg = _cfg()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        caller_info = {"uid": "", "email": "", "logical_id": "unknown"}
 
-        aud = expected_audience or os.environ.get("DOCUMENT_SERVICE_AUDIENCE") or None
-        caller_email, caller_verified = _verify_oidc_caller(authorization, aud)
-        if (require_verified_caller or os.environ.get("REQUIRE_OIDC_VALIDATION", "").lower() == "true") and not caller_verified:
-            raise HTTPException(status_code=401, detail="Verified Google OIDC ID token is required.")
-
-        store = get_backend()
-        try:
-            record = store.get_customer(cid)
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=f"Firestore access denied: {exc}") from exc
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=502, detail=f"Firestore read failed: {type(exc).__name__}") from exc
-
-        if not isinstance(record, dict) or "customer_id" not in record:
-            raise HTTPException(status_code=404, detail=f"Customer record {cid} not found or malformed.")
-
-        doc_file = record.get("document")
-        doc_payload = None
-        if doc_file:
-            key = f"documents/{doc_file}" if not str(doc_file).startswith("documents/") else str(doc_file)
+        if not cfg.is_fixture:
             try:
-                doc_payload = store.get_document(key)
-            except PermissionError as exc:
-                raise HTTPException(status_code=403, detail=f"Cloud Storage access denied: {exc}") from exc
-            except Exception as exc:  # noqa: BLE001
-                raise HTTPException(status_code=502, detail=f"Cloud Storage read failed: {type(exc).__name__}") from exc
-            if doc_payload is None:
-                raise HTTPException(status_code=404, detail=f"Synthetic document {key} not found.")
+                caller_info = _authorize_caller_live(cfg, authorization)
+            except HTTPException as exc:
+                record_telemetry_event(
+                    {
+                        "service_name": "document_service",
+                        "operation": "document_service.process",
+                        "actor_identity": caller_info.get("logical_id") or None,
+                        "actor_uid": caller_info.get("uid", ""),
+                        "actor_email": caller_info.get("email", ""),
+                        "target_resources": ["document-service"],
+                        "document_id": req.customer_id,
+                        "http_status": exc.status_code,
+                        "outcome": "denied",
+                        "firebase_error_code": "DOCUMENT_SERVICE_DENIED",
+                        "correlation_id": req.correlation_id,
+                        "request_timestamp": now_iso,
+                        "response_timestamp": now_iso,
+                        "source_ip": request.client.host if request.client else "127.0.0.1",
+                        "evidence_source": "local_document_service",
+                        "project_id": cfg.project_id,
+                    }
+                )
+                raise
 
-        _emit_structured_log(
+        store = _backend(cfg)
+        customer = store.get_customer(req.customer_id)
+        if customer is None:
+            raise HTTPException(status_code=404, detail=f"Customer record '{req.customer_id}' not found")
+
+        doc_payload = None
+        if customer.get("document"):
+            doc_payload = store.get_document(str(customer["document"]))
+
+        record_telemetry_event(
             {
-                "severity": "INFO",
-                "service": "document_service",
-                "event": "document_service.process",
-                "customer_id": cid,
-                "correlation_id": corr_id,
-                "authenticated_principal": caller_email,
-                "caller_identity_verified": caller_verified,
-                "has_document": bool(doc_payload),
-                "status_code": 200,
+                "service_name": "document_service",
+                "operation": "document_service.process",
+                "actor_identity": caller_info.get("logical_id") or "document-caller",
+                "actor_uid": caller_info.get("uid", ""),
+                "actor_email": caller_info.get("email", ""),
+                "target_resources": ["document-service"],
+                "document_id": req.customer_id,
+                "http_status": 200,
+                "outcome": "success",
+                "correlation_id": req.correlation_id,
+                "request_timestamp": now_iso,
+                "response_timestamp": now_iso,
+                "source_ip": request.client.host if request.client else "127.0.0.1",
+                "evidence_source": "fixture_simulation" if cfg.is_fixture else "local_document_service",
+                "project_id": cfg.project_id,
             }
         )
+
         return {
             "status": "ok",
-            "service": "aegistwin-document-service",
-            "correlation_id": corr_id,
-            "customer_id": cid,
-            "record": record,
+            "service": "document-service",
+            "hosting": "local-fastapi",
+            "customer_id": req.customer_id,
+            "record": customer,
+            "document_key": customer.get("document"),
             "document": doc_payload,
+            "authenticated_caller": caller_info.get("email"),
+            "correlation_id": req.correlation_id,
         }
 
+    return router
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    app = FastAPI(title="AegisTwin Local Document Service (Firebase Spark)")
+    app.include_router(create_document_service_router(settings))
     return app
 
 

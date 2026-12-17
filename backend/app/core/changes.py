@@ -1,16 +1,17 @@
-"""GCP change operations: apply to environment copies, snapshot before/after, compute inverses and revisions."""
+"""Firebase Spark change operations: apply to environment copies, snapshot before/after, compute inverses and revisions."""
 from __future__ import annotations
 
 import hashlib
 import json
+from typing import Any
 
-from ..schemas import ChangeOp, DenyPolicy, Environment, IamBinding, IamPolicy
+from ..schemas import ChangeOp, Environment
 from .lab_model import (
+    IDENTITY_IDS,
     LabMap,
-    approved_project_bindings,
-    approved_resource_bindings,
-    approved_sa_bindings,
-    containment_prefix,
+    approved_document_service_policy,
+    approved_identities_baseline,
+    approved_security_rules,
 )
 
 
@@ -28,388 +29,429 @@ def results_match_operations(ops: list[ChangeOp], results, expected_status: str 
             and result.get("status") == expected_status
             and result.get("op") == op.op
             and result.get("target") == op.target
-            and result.get("role") == op.role
-            and result.get("member") == op.member
             for op, result in zip(ops, results)
         )
     )
 
 
-REVISION_EXCLUDE_IDENTITY = {"last_used"}
+REVISION_EXCLUDE_IDENTITY = {"last_used", "tokens_valid_after"}
 
 
-def _clean_policy_for_rev(policy: dict | None) -> dict | None:
-    if policy is None:
-        return None
-    d = dict(policy)
-    d.pop("etag", None)
-    d["bindings"] = sorted(
-        (
-            {
-                **b,
-                "members": sorted(set(b.get("members") or [])),
-            }
-            for b in d.get("bindings") or []
-        ),
-        key=lambda x: (x.get("role") or "", json.dumps(x.get("condition") or {}, sort_keys=True)),
-    )
-    return d
-
-
-def revision_payload(env: Environment) -> dict:
-    """Every authorization-relevant fact of the GCP environment (ignoring discovery timestamps and volatile etags)."""
-    identities = []
-    for i in sorted(env.identities, key=lambda x: x.id):
-        d = i.model_dump(mode="json", exclude=REVISION_EXCLUDE_IDENTITY)
-        d["iam_policy"] = _clean_policy_for_rev(d.get("iam_policy"))
-        identities.append(d)
-    resources = []
-    for r in sorted(env.resources, key=lambda x: x.id):
-        d = r.model_dump(mode="json")
-        d["iam_policy"] = _clean_policy_for_rev(d.get("iam_policy"))
-        resources.append(d)
-    services = [s.model_dump(mode="json") for s in sorted(env.services, key=lambda s: s.id)]
+def revision_payload(env: Environment) -> dict[str, Any]:
     return {
-        "environment_id": env.environment_id,
+        "provider": env.provider,
         "project_id": env.project_id,
-        "project_number": env.project_number,
-        "identities": identities,
-        "resources": resources,
-        "services": services,
-        "services_running": env.services_running,
-        "project_iam_policy": _clean_policy_for_rev(env.project_iam_policy.model_dump(mode="json")),
-        "deny_policies": sorted((dp.model_dump(mode="json", exclude={"etag"}) for dp in env.deny_policies), key=lambda p: p["name"]),
-        "pab_policies": sorted((p.model_dump(mode="json") for p in env.pab_policies), key=lambda p: p["name"]),
-        "org_policies": sorted((o.model_dump(mode="json") for o in env.org_policies), key=lambda o: o["constraint"]),
-        "guardrail_visibility": env.guardrail_visibility,
-        "ancestry_status": env.ancestry_status,
-        "discovery_complete": env.discovery_complete,
+        "identities": [
+            {
+                **{
+                    k: v
+                    for k, v in i.model_dump(mode="json").items()
+                    if k not in REVISION_EXCLUDE_IDENTITY
+                },
+                "allowed_collections": sorted(set(i.allowed_collections or [])),
+                "custom_claims": dict(sorted((i.custom_claims or {}).items())),
+            }
+            for i in sorted(env.identities, key=lambda item: item.id)
+        ],
+        "security_rules": {
+            "rules_version": env.security_rules.rules_version,
+            "default_deny": env.security_rules.default_deny,
+            "rules": [r.model_dump(mode="json") for r in sorted(env.security_rules.rules, key=lambda r: r.id)],
+            "unparsed_statements": sorted(env.security_rules.unparsed_statements),
+        },
+        "document_service_policy": {
+            "require_firebase_id_token": env.document_service_policy.require_firebase_id_token,
+            "allowed_roles": sorted(env.document_service_policy.allowed_roles),
+            "required_scope": env.document_service_policy.required_scope,
+            "revoked_before_by_uid": dict(sorted(env.document_service_policy.revoked_before_by_uid.items())),
+            "runtime_identity": env.document_service_policy.runtime_identity,
+        },
     }
 
 
 def environment_revision(env: Environment) -> str:
-    payload = revision_payload(env)
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:16]
+    encoded = json.dumps(revision_payload(env), sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()[:16]
 
 
-def _get_target_policy(env: Environment, target: str, target_type: str) -> IamPolicy:
-    if target_type == "project" or target == "project":
-        return env.project_iam_policy
-    if target_type == "service_account":
-        ident = env.identity(target)
-        if ident is None:
-            raise ChangeError(f"unknown service account {target}")
-        if ident.iam_policy is None:
-            ident.iam_policy = IamPolicy(version=3, etag=f"sim-sa-{target}", bindings=[])
-        return ident.iam_policy
-    res = env.resource(target)
-    if res is None:
-        raise ChangeError(f"unknown resource {target}")
-    if res.iam_policy is None:
-        res.iam_policy = IamPolicy(version=3, etag=f"sim-res-{target}", bindings=[])
-    return res.iam_policy
+def _find_identity(env: Environment, logical_id: str):
+    ident = env.identity(logical_id)
+    if ident is None:
+        raise ChangeError(f"Unknown Firebase lab identity '{logical_id}'")
+    return ident
 
 
-def _cond_key(cond) -> str:
-    return json.dumps(cond.model_dump(mode="json") if cond else None, sort_keys=True)
-
-
-def _bump_etag(policy: IamPolicy) -> None:
-    digest = hashlib.sha256(json.dumps([b.model_dump(mode="json") for b in policy.bindings], sort_keys=True).encode()).hexdigest()[:10]
-    policy.etag = f"sim-{digest}"
+def _bump_etag(etag: str) -> str:
+    if not etag:
+        return "rev-1"
+    if etag.startswith("rev-") and etag[4:].isdigit():
+        return f"rev-{int(etag[4:]) + 1}"
+    return f"{etag}+1"
 
 
 def apply_ops(env: Environment, ops: list[ChangeOp]) -> Environment:
-    """Return a NEW deep-copied Environment with the GCP ChangeOps applied. Never mutates input."""
-    new = env.model_copy(deep=True)
+    """Return a deep copy of env with ops applied atomically on the copy."""
+    nxt = env.model_copy(deep=True)
     for op in ops:
-        if op.op == "set_service_account_enabled":
-            ident = new.identity(op.target)
-            if ident is None or op.enabled is None:
-                raise ChangeError("set_service_account_enabled requires a known identity and enabled bool")
+        if op.op == "grant_collection_entitlement":
+            ident = _find_identity(nxt, op.target)
+            if not op.collection:
+                raise ChangeError("grant_collection_entitlement requires collection")
+            if op.collection not in ident.allowed_collections:
+                ident.allowed_collections = sorted({*ident.allowed_collections, op.collection})
+
+        elif op.op == "revoke_collection_entitlement":
+            ident = _find_identity(nxt, op.target)
+            if not op.collection:
+                raise ChangeError("revoke_collection_entitlement requires collection")
+            ident.allowed_collections = [c for c in ident.allowed_collections if c != op.collection]
+
+        elif op.op == "restore_user_entitlements":
+            ident = _find_identity(nxt, op.target)
+            if op.allowed_collections is not None:
+                ident.allowed_collections = list(op.allowed_collections)
+            if op.document_service_invoke is not None:
+                ident.document_service_invoke = bool(op.document_service_invoke)
+            if op.enabled is not None:
+                ident.disabled = not bool(op.enabled)
+
+        elif op.op == "grant_firebase_claim":
+            ident = _find_identity(nxt, op.target)
+            if not op.claim_key:
+                raise ChangeError("grant_firebase_claim requires claim_key")
+            claims = dict(ident.custom_claims)
+            claims[op.claim_key] = op.claim_value if op.claim_value is not None else op.role
+            ident.custom_claims = claims
+
+        elif op.op == "revoke_firebase_claim":
+            ident = _find_identity(nxt, op.target)
+            if not op.claim_key:
+                raise ChangeError("revoke_firebase_claim requires claim_key")
+            claims = dict(ident.custom_claims)
+            claims.pop(op.claim_key, None)
+            ident.custom_claims = claims
+
+        elif op.op == "restore_firebase_claims":
+            ident = _find_identity(nxt, op.target)
+            ident.custom_claims = dict(op.claims or {})
+
+        elif op.op == "set_firebase_user_enabled":
+            ident = _find_identity(nxt, op.target)
+            if op.enabled is None:
+                raise ChangeError("set_firebase_user_enabled requires enabled")
             ident.disabled = not bool(op.enabled)
-            continue
 
-        if op.op == "put_deny_policy_rule":
-            if op.deny_policy is None:
-                raise ChangeError("put_deny_policy_rule requires deny_policy")
-            new.deny_policies = [p for p in new.deny_policies if p.name != op.deny_policy.name]
-            new.deny_policies.append(op.deny_policy.model_copy(deep=True))
-            continue
-
-        if op.op == "delete_deny_policy_rule":
-            name = (op.deny_policy.name if op.deny_policy else None) or op.resource_name
-            new.deny_policies = [p for p in new.deny_policies if p.name != name]
-            continue
-
-        policy = _get_target_policy(new, op.target, op.target_type)
-        if op.op == "add_iam_binding_member":
-            if not op.role or not op.member:
-                raise ChangeError("add_iam_binding_member requires role and member")
-            ckey = _cond_key(op.condition)
-            matched = next((b for b in policy.bindings if b.role == op.role and _cond_key(b.condition) == ckey), None)
-            if matched is None:
-                policy.bindings.append(IamBinding(role=op.role, members=[op.member], condition=op.condition))
-            elif op.member not in matched.members:
-                matched.members.append(op.member)
-                matched.members.sort()
-            _bump_etag(policy)
-        elif op.op == "remove_iam_binding_member":
-            if not op.role or not op.member:
-                raise ChangeError("remove_iam_binding_member requires role and member")
-            ckey = _cond_key(op.condition)
-            kept: list[IamBinding] = []
-            for b in policy.bindings:
-                if b.role == op.role and _cond_key(b.condition) == ckey:
-                    remaining = [m for m in b.members if m != op.member]
-                    if remaining:
-                        kept.append(IamBinding(role=b.role, members=remaining, condition=b.condition))
-                else:
-                    kept.append(b)
-            policy.bindings = kept
-            _bump_etag(policy)
-        elif op.op == "restore_iam_policy_bindings":
-            if op.bindings is None:
-                raise ChangeError("restore_iam_policy_bindings requires bindings")
-            policy.bindings = [b.model_copy(deep=True) for b in op.bindings]
-            _bump_etag(policy)
-    return new
-
-
-def snapshot_targets(env: Environment, ops: list[ChangeOp]) -> dict:
-    """Capture the exact previous state of targeted policies and service accounts (never bearer tokens)."""
-    snap: dict = {"iam_policies": [], "service_accounts": [], "deny_policies": []}
-    seen_pol: set[tuple[str, str]] = set()
-    seen_sa: set[str] = set()
-    for op in ops:
-        if op.op == "set_service_account_enabled":
-            if op.target not in seen_sa:
-                seen_sa.add(op.target)
-                ident = env.identity(op.target)
-                if ident is None:
-                    raise ChangeError(f"unknown service account {op.target}")
-                snap["service_accounts"].append(
-                    {
-                        "target": op.target,
-                        "resource_name": ident.resource_name,
-                        "disabled": ident.disabled,
-                    }
+        elif op.op == "restrict_firebase_sessions":
+            ident = _find_identity(nxt, op.target)
+            if op.min_auth_time is not None:
+                ident.session_min_auth_time = max(int(ident.session_min_auth_time or 0), int(op.min_auth_time))
+            if op.block_elevated_claims is not None:
+                ident.block_elevated_claims = bool(op.block_elevated_claims)
+            if ident.uid and op.min_auth_time:
+                nxt.document_service_policy.revoked_before_by_uid[ident.uid] = max(
+                    int(nxt.document_service_policy.revoked_before_by_uid.get(ident.uid, 0)),
+                    int(op.min_auth_time),
                 )
-        elif op.op in ("put_deny_policy_rule", "delete_deny_policy_rule"):
-            name = (op.deny_policy.name if op.deny_policy else None) or op.resource_name
-            existing = next((p for p in env.deny_policies if p.name == name), None)
-            snap["deny_policies"].append(
-                {"name": name, "deny_policy": existing.model_dump(mode="json") if existing else None}
-            )
+
+        elif op.op == "clear_session_restrictions":
+            ident = _find_identity(nxt, op.target)
+            ident.session_min_auth_time = 0
+            ident.block_elevated_claims = False
+            if ident.uid and ident.uid in nxt.document_service_policy.revoked_before_by_uid:
+                nxt.document_service_policy.revoked_before_by_uid.pop(ident.uid, None)
+
+        elif op.op == "grant_document_service_access":
+            ident = _find_identity(nxt, op.target)
+            ident.document_service_invoke = True
+
+        elif op.op == "revoke_document_service_access":
+            ident = _find_identity(nxt, op.target)
+            ident.document_service_invoke = False
+
+        elif op.op == "add_firestore_rule_grant":
+            if op.rule is None:
+                raise ChangeError("add_firestore_rule_grant requires rule")
+            existing = [r for r in nxt.security_rules.rules if r.id != op.rule.id]
+            existing.append(op.rule.model_copy(deep=True))
+            nxt.security_rules.rules = existing
+            nxt.security_rules.etag = _bump_etag(nxt.security_rules.etag)
+
+        elif op.op == "remove_firestore_rule_grant":
+            rule_id = op.rule_id or (op.rule.id if op.rule else None)
+            if not rule_id:
+                raise ChangeError("remove_firestore_rule_grant requires rule_id")
+            nxt.security_rules.rules = [r for r in nxt.security_rules.rules if r.id != rule_id]
+            nxt.security_rules.etag = _bump_etag(nxt.security_rules.etag)
+
+        elif op.op == "restore_firestore_rules":
+            nxt.security_rules.rules = [r.model_copy(deep=True) for r in (op.rules or [])]
+            nxt.security_rules.etag = _bump_etag(nxt.security_rules.etag)
+
+        elif op.op == "restore_document_service_policy":
+            nxt.document_service_policy.revoked_before_by_uid = {}
+            nxt.document_service_policy.etag = _bump_etag(nxt.document_service_policy.etag)
+
         else:
-            key = (op.target_type, op.target)
-            if key not in seen_pol:
-                seen_pol.add(key)
-                pol = _get_target_policy(env, op.target, op.target_type)
-                snap["iam_policies"].append(
-                    {
-                        "target": op.target,
-                        "target_type": op.target_type,
-                        "resource_name": op.resource_name,
-                        "etag": pol.etag,
-                        "bindings": [b.model_dump(mode="json") for b in pol.bindings],
-                    }
-                )
+            raise ChangeError(f"Unsupported Firebase ChangeOp '{op.op}'")
+
+    return nxt
+
+
+def snapshot_targets(env: Environment, ops: list[ChangeOp]) -> dict[str, Any]:
+    """Capture minimal before-state for touched identities, security rules, and doc service policy."""
+    ident_snap: dict[str, dict[str, Any]] = {}
+    include_rules = False
+    include_doc_svc = False
+
+    for op in ops:
+        if op.op in ("add_firestore_rule_grant", "remove_firestore_rule_grant", "restore_firestore_rules"):
+            include_rules = True
+        elif op.op == "restore_document_service_policy":
+            include_doc_svc = True
+        else:
+            ident = env.identity(op.target)
+            if ident is not None and ident.id not in ident_snap:
+                ident_snap[ident.id] = {
+                    "resource_name": ident.resource_name,
+                    "disabled": ident.disabled,
+                    "custom_claims": dict(ident.custom_claims),
+                    "allowed_collections": list(ident.allowed_collections),
+                    "document_service_invoke": ident.document_service_invoke,
+                    "session_min_auth_time": ident.session_min_auth_time,
+                    "block_elevated_claims": ident.block_elevated_claims,
+                }
+
+    snap: dict[str, Any] = {
+        "project_id": env.project_id,
+        "identities": ident_snap,
+    }
+    if include_rules:
+        snap["security_rules"] = env.security_rules.model_dump(mode="json")
+    if include_doc_svc:
+        snap["document_service_policy"] = env.document_service_policy.model_dump(mode="json")
     return snap
 
 
-def inverse_ops(snapshot: dict) -> list[ChangeOp]:
-    """Compute exact pre-remediation rollback operations from a captured snapshot."""
+def inverse_ops(snapshot: dict[str, Any]) -> list[ChangeOp]:
+    """Build exact rollback operations from a `snapshot_targets` payload."""
     ops: list[ChangeOp] = []
-    for sa in snapshot.get("service_accounts", []):
+    for logical, state in (snapshot.get("identities") or {}).items():
+        res_name = state.get("resource_name", "")
         ops.append(
             ChangeOp(
-                op="set_service_account_enabled",
-                target=sa["target"],
-                target_type="service_account",
-                resource_name=sa.get("resource_name", ""),
-                enabled=not bool(sa["disabled"]),
-                description=f"Restore service account {sa['target']} enabled={not bool(sa['disabled'])}",
+                op="restore_user_entitlements",
+                target=logical,
+                target_type="lab_entitlements",
+                resource_name=res_name,
+                allowed_collections=list(state.get("allowed_collections") or []),
+                document_service_invoke=bool(state.get("document_service_invoke", False)),
+                enabled=not bool(state.get("disabled", False)),
+                description=f"Restore entitlements & account state for {logical}",
             )
         )
-    for pol in snapshot.get("iam_policies", []):
-        bindings = [IamBinding(**b) for b in pol.get("bindings", [])]
         ops.append(
             ChangeOp(
-                op="restore_iam_policy_bindings",
-                target=pol["target"],
-                target_type=pol["target_type"],
-                resource_name=pol.get("resource_name", ""),
-                bindings=bindings,
-                expected_etag=pol.get("etag", ""),
-                description=f"Restore pre-remediation IAM bindings on {pol['target']}",
+                op="restore_firebase_claims",
+                target=logical,
+                target_type="firebase_user",
+                resource_name=res_name,
+                claims=dict(state.get("custom_claims") or {}),
+                description=f"Restore custom claims for {logical}",
             )
         )
-    for dp in snapshot.get("deny_policies", []):
-        if dp.get("deny_policy") is None:
+        min_auth = int(state.get("session_min_auth_time") or 0)
+        block_elev = bool(state.get("block_elevated_claims", False))
+        if min_auth > 0 or block_elev:
             ops.append(
                 ChangeOp(
-                    op="delete_deny_policy_rule",
-                    target="project",
-                    target_type="deny_policy",
-                    resource_name=dp["name"],
-                    description=f"Remove added deny policy {dp['name']}",
+                    op="restrict_firebase_sessions",
+                    target=logical,
+                    target_type="session_controls",
+                    resource_name=res_name,
+                    min_auth_time=min_auth,
+                    block_elevated_claims=block_elev,
+                    description=f"Restore session restrictions for {logical}",
                 )
             )
         else:
             ops.append(
                 ChangeOp(
-                    op="put_deny_policy_rule",
-                    target="project",
-                    target_type="deny_policy",
-                    deny_policy=DenyPolicy(**dp["deny_policy"]),
-                    description=f"Restore previous deny policy {dp['name']}",
+                    op="clear_session_restrictions",
+                    target=logical,
+                    target_type="session_controls",
+                    resource_name=res_name,
+                    description=f"Clear session restrictions for {logical}",
                 )
             )
-    return ops
 
-
-def _diff_binding_ops(
-    target: str,
-    target_type: str,
-    resource_name: str,
-    current_pol: IamPolicy | None,
-    approved_bindings: list[IamBinding],
-    lab_members: set[str],
-) -> list[ChangeOp]:
-    """Compute read-modify-write add/remove member ops restricted strictly to lab-managed principals.
-    Never strips non-lab system bindings, logging sinks, or Google-managed service agents."""
-    cur_bindings = current_pol.bindings if current_pol else []
-    etag = current_pol.etag if current_pol else ""
-    cur_pairs: set[tuple[str, str]] = {
-        (b.role, m) for b in cur_bindings for m in b.members if m in lab_members and b.condition is None
-    }
-    app_pairs: set[tuple[str, str]] = {
-        (b.role, m) for b in approved_bindings for m in b.members if m in lab_members and b.condition is None
-    }
-    ops: list[ChangeOp] = []
-    for role, member in sorted(app_pairs - cur_pairs):
+    if "security_rules" in snapshot:
+        sr = snapshot["security_rules"] or {}
         ops.append(
             ChangeOp(
-                op="add_iam_binding_member",
-                target=target,
-                target_type=target_type,
-                resource_name=resource_name,
-                role=role,
-                member=member,
-                expected_etag=etag,
-                description=f"Restore approved {role} binding for {member} on {target}",
+                op="restore_firestore_rules",
+                target="security-rules",
+                target_type="firestore_rules",
+                rules=list(sr.get("rules") or []),
+                description="Restore Firestore Security Ruleset snapshot",
             )
         )
-    for role, member in sorted(cur_pairs - app_pairs):
+    if "document_service_policy" in snapshot:
         ops.append(
             ChangeOp(
-                op="remove_iam_binding_member",
-                target=target,
-                target_type=target_type,
-                resource_name=resource_name,
-                role=role,
-                member=member,
-                expected_etag=etag,
-                description=f"Remove unapproved {role} binding for {member} on {target}",
+                op="restore_document_service_policy",
+                target="document-service",
+                target_type="document_service",
+                description="Restore local Document Service policy snapshot",
             )
         )
     return ops
 
 
-def restore_policy_ops(
-    env: Environment,
+def restore_baseline_ops(
+    current: Environment,
     lab: LabMap,
-    target: str,
     *,
-    keep_containment: bool = False,
+    preserve_session_protection: bool = False,
 ) -> list[ChangeOp]:
-    """Generate baseline-restoration ops for a logical identity or resource."""
-    lab_members = {lab.member(i.id) for i in env.identities if not i.protected or i.id == "document"}
-    # Protect controller member bindings completely from unapproved removals on project level;
-    # for individual resources/SAs, track managed scenario principals:
-    managed_members = {lab.member(lid) for lid in ("reports", "analytics", "document-caller", "document")}
-
-    if target == "project":
-        return _diff_binding_ops(
-            "project",
-            "project",
-            f"projects/{env.project_id}",
-            env.project_iam_policy,
-            approved_project_bindings(lab),
-            managed_members,
-        )
-
-    ident = env.identity(target)
-    if ident is not None:
-        return _diff_binding_ops(
-            target,
-            "service_account",
-            ident.resource_name,
-            ident.iam_policy,
-            approved_sa_bindings(lab, target),
-            managed_members,
-        )
-
-    res = env.resource(target)
-    if res is not None:
-        ttype = "bucket" if res.type == "GCS_BUCKET" else ("cloud_run" if res.type == "CLOUD_RUN_SERVICE" else "project")
-        return _diff_binding_ops(
-            target,
-            ttype,
-            res.resource_name,
-            res.iam_policy,
-            approved_resource_bindings(lab, target),
-            managed_members,
-        )
-    raise ChangeError(f"unknown baseline restoration target {target}")
-
-
-def restore_containment_deny_ops(env: Environment) -> list[ChangeOp]:
-    prefix = containment_prefix()
+    """Compute minimal delta operations to restore `current` to the approved Firebase Spark baseline."""
+    approved = approved_identities_baseline(lab)
+    approved_rules = approved_security_rules(lab)
     ops: list[ChangeOp] = []
-    for dp in env.deny_policies:
-        if dp.display_name.startswith(prefix) or dp.name.startswith(prefix):
+
+    for logical in IDENTITY_IDS:
+        cur = current.identity(logical)
+        target = approved.get(logical)
+        if cur is None or target is None:
+            continue
+
+        cur_cols = sorted(set(cur.allowed_collections or []))
+        base_cols = sorted(set(target["allowed_collections"]))
+        cur_inv = bool(cur.document_service_invoke)
+        base_inv = bool(target["document_service_invoke"])
+        cur_dis = bool(cur.disabled)
+        base_dis = bool(target["disabled"])
+
+        if cur_cols != base_cols or cur_inv != base_inv or cur_dis != base_dis:
             ops.append(
                 ChangeOp(
-                    op="delete_deny_policy_rule",
-                    target="project",
-                    target_type="deny_policy",
-                    resource_name=dp.name,
-                    expected_etag=dp.etag,
-                    description=f"Remove containment deny policy {dp.name}",
+                    op="restore_user_entitlements",
+                    target=logical,
+                    target_type="lab_entitlements",
+                    resource_name=cur.resource_name,
+                    allowed_collections=list(target["allowed_collections"]),
+                    document_service_invoke=base_inv,
+                    enabled=not base_dis,
+                    expected_previous={
+                        "allowed_collections": cur_cols,
+                        "document_service_invoke": cur_inv,
+                        "disabled": cur_dis,
+                    },
+                    proposed_new={
+                        "allowed_collections": base_cols,
+                        "document_service_invoke": base_inv,
+                        "disabled": base_dis,
+                    },
+                    description=f"Restore baseline entitlements & account status for {cur.email}",
                 )
             )
+
+        if dict(cur.custom_claims or {}) != dict(target["custom_claims"]):
+            ops.append(
+                ChangeOp(
+                    op="restore_firebase_claims",
+                    target=logical,
+                    target_type="firebase_user",
+                    resource_name=cur.resource_name,
+                    claims=dict(target["custom_claims"]),
+                    expected_previous=dict(cur.custom_claims),
+                    proposed_new=dict(target["custom_claims"]),
+                    description=f"Restore baseline Firebase custom claims for {cur.email}",
+                )
+            )
+
+        if not preserve_session_protection and (int(cur.session_min_auth_time or 0) > 0 or cur.block_elevated_claims):
+            ops.append(
+                ChangeOp(
+                    op="clear_session_restrictions",
+                    target=logical,
+                    target_type="session_controls",
+                    resource_name=cur.resource_name,
+                    expected_previous={
+                        "session_min_auth_time": cur.session_min_auth_time,
+                        "block_elevated_claims": cur.block_elevated_claims,
+                    },
+                    proposed_new={"session_min_auth_time": 0, "block_elevated_claims": False},
+                    description=f"Clear temporary session restrictions for {cur.email}",
+                )
+            )
+
+    cur_rules_dump = [r.model_dump(mode="json") for r in sorted(current.security_rules.rules, key=lambda r: r.id)]
+    base_rules_dump = [r.model_dump(mode="json") for r in sorted(approved_rules.rules, key=lambda r: r.id)]
+    if cur_rules_dump != base_rules_dump or current.security_rules.unparsed_statements:
+        ops.append(
+            ChangeOp(
+                op="restore_firestore_rules",
+                target="security-rules",
+                target_type="firestore_rules",
+                rules=approved_rules.rules,
+                description="Restore approved default-deny Firestore Security Rules",
+            )
+        )
+
+    if not preserve_session_protection and current.document_service_policy.revoked_before_by_uid:
+        ops.append(
+            ChangeOp(
+                op="restore_document_service_policy",
+                target="document-service",
+                target_type="document_service",
+                description="Clear stale Document Service revocation watermarks",
+            )
+        )
+
     return ops
 
 
-def describe_op(op: ChangeOp, env: Environment) -> dict:
-    """Human-reviewable structured description of one GCP configuration op."""
-    ident = env.identity(op.target) if op.target_type == "service_account" else None
-    res = env.resource(op.target) if op.target_type in ("bucket", "cloud_run") else None
-    target_arn = ident.resource_name if ident else (res.resource_name if res else f"projects/{env.project_id}")
-    before = op.expected_previous
-    after = op.proposed_new
-    if before is None and after is None:
-        if op.op == "set_service_account_enabled" and ident:
-            before = {"disabled": ident.disabled}
-            after = {"disabled": not bool(op.enabled)}
-        elif op.op in ("add_iam_binding_member", "remove_iam_binding_member"):
-            before = {"present": op.op == "remove_iam_binding_member", "role": op.role, "member": op.member}
-            after = {"present": op.op == "add_iam_binding_member", "role": op.role, "member": op.member}
-        elif op.op == "restore_iam_policy_bindings":
-            pol = _get_target_policy(env, op.target, op.target_type)
-            before = [b.model_dump(mode="json") for b in pol.bindings]
-            after = [b.model_dump(mode="json") for b in (op.bindings or [])]
+def clear_session_protection_ops(env: Environment) -> list[ChangeOp]:
+    ops: list[ChangeOp] = []
+    for ident in env.identities:
+        if int(ident.session_min_auth_time or 0) > 0 or ident.block_elevated_claims:
+            ops.append(
+                ChangeOp(
+                    op="clear_session_restrictions",
+                    target=ident.id,
+                    target_type="session_controls",
+                    resource_name=ident.resource_name,
+                    description=f"Clear session restrictions for {ident.email}",
+                )
+            )
+    if env.document_service_policy.revoked_before_by_uid:
+        ops.append(
+            ChangeOp(
+                op="restore_document_service_policy",
+                target="document-service",
+                target_type="document_service",
+                description="Clear Document Service session revocation entries",
+            )
+        )
+    return ops
+
+
+def describe_op(op: ChangeOp, env: Environment) -> dict[str, Any]:
+    ident = env.identity(op.target)
     return {
         "op": op.op,
         "target": op.target,
         "target_type": op.target_type,
-        "target_resource": op.resource_name or target_arn,
+        "target_email": ident.email if ident else "",
+        "collection": op.collection,
+        "claim_key": op.claim_key,
+        "claim_value": op.claim_value,
         "role": op.role,
-        "member": op.member,
-        "expected_etag": op.expected_etag,
+        "enabled": op.enabled,
+        "min_auth_time": op.min_auth_time,
+        "block_elevated_claims": op.block_elevated_claims,
+        "expected_previous": op.expected_previous,
+        "proposed_new": op.proposed_new,
+        "service_impact": list(op.service_impact),
         "description": op.description,
-        "before": before,
-        "after": after,
     }

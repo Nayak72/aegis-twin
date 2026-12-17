@@ -1,4 +1,4 @@
-"""Review-only preparation for an explicitly authorized Live GCP workflow."""
+"""Review-only preparation for an explicitly authorized Live Firebase Spark workflow."""
 from __future__ import annotations
 
 import uuid
@@ -12,29 +12,28 @@ from .lab_reset import freeze_plan, ops_digest
 
 
 def prepare(rt, scenario_id: str) -> dict:
-    """Freeze a validated GCP activation plan for review without mutating cloud state."""
-    if rt.settings.mode != "gcp" or rt.settings.dry_run:
-        raise conflict("live_scope_mode_required", "Activation scope review requires Live GCP mode with AEGIS_DRY_RUN=false.")
+    """Freeze a validated Firebase Spark activation plan for review without mutating cloud state."""
+    if rt.settings.mode != "firebase" or rt.settings.dry_run:
+        raise conflict("live_scope_mode_required", "Activation scope review requires Live Firebase mode with AEGIS_DRY_RUN=false.")
     sc = ws._scenario(rt, scenario_id)
     with rt.exclusive("live_scope.prepare"):
         check_operator = getattr(rt.adapter, "validate_operator", None)
         if not callable(check_operator):
-            raise ServiceError(412, "operator_identity_required", "The GCP execution principal cannot be validated.")
+            raise ServiceError(412, "operator_identity_required", "The Firebase execution principal cannot be validated.")
         operator = check_operator()
-        if operator.get("status") != "PASS" or not operator.get("caller_principal") or operator.get("project_id") != rt.lab.project_id:
-            raise ServiceError(412, "operator_identity_required", "GCP operator principal validation failed.")
+        caller_principal = operator.get("principal") or operator.get("caller_principal")
+        if operator.get("status") != "PASS" or not caller_principal or operator.get("project_id") != rt.lab.project_id:
+            raise ServiceError(412, "operator_identity_required", "Firebase operator principal validation failed.")
         preconditions = scenario_service.live_preconditions(rt, sc)
         if not preconditions or any(item.get("status") != "PASS" for item in preconditions):
-            raise ServiceError(412, "preconditions_failed", "Live GCP activation preconditions did not pass.", {"preconditions": preconditions})
+            raise ServiceError(412, "preconditions_failed", "Live Firebase activation preconditions did not pass.", {"preconditions": preconditions})
         env = rt.environment(fresh=True)
         if (
             not env.discovery_complete
             or env.project_id != rt.lab.project_id
-            or env.region != rt.lab.region
-            or env.project_id != rt.settings.gcp_project_id
-            or env.region != rt.settings.gcp_region
+            or env.project_id != rt.settings.firebase_project_id
         ):
-            raise ServiceError(412, "discovery_scope_mismatch", "GCP discovery did not confirm configured dedicated project and region.")
+            raise ServiceError(412, "discovery_scope_mismatch", "Firebase discovery did not confirm configured dedicated project.")
         plan = ws._switch_plan(rt, scenario_id, env)
         try:
             restoration_checks = validate_ops(plan["restore"], env, rt.lab, "reset")
@@ -58,7 +57,7 @@ def prepare(rt, scenario_id: str) -> dict:
                     "restore_count": len(plan["restore"]),
                     "setup_digest": ops_digest(plan["setup"]),
                     "review_scope_id": scope_id,
-                    "cloud_principal": operator["caller_principal"],
+                    "cloud_principal": caller_principal,
                 },
                 cutoff=plan["cutoff"],
                 project_id=rt.lab.project_id,
@@ -68,11 +67,11 @@ def prepare(rt, scenario_id: str) -> dict:
             "status": "REVIEW_ONLY",
             "authorized": False,
             "scenario_id": scenario_id,
-            "mode": "gcp_live",
+            "mode": "firebase_live",
             "project_id": env.project_id,
             "project_number": env.project_number,
             "region": env.region,
-            "cloud_principal": operator["caller_principal"],
+            "cloud_principal": caller_principal,
             "environment_revision": environment_revision(env),
             "activation_digest": frozen["op_digest"],
             "expires_at": frozen["expires_at"],

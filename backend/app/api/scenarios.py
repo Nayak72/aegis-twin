@@ -67,7 +67,7 @@ def lab_controller_serialize(row):
 
 
 @workflows_router.get("/latest")
-def latest_workflow_v2(mode: str | None = Query(None, pattern="^(fixture|gcp)$"), scenario_id: str | None = None):
+def latest_workflow_v2(mode: str | None = Query(None, pattern="^(fixture|firebase)$"), scenario_id: str | None = None):
     from ..services import scenario_executor
     rt = get_runtime()
     return {"workflow": scenario_executor.latest(mode, scenario_id, environment_id=rt.settings.environment_id)}
@@ -149,7 +149,7 @@ def workflow_start(scenario_id: str, req: WorkflowStartRequest, request: Request
 
 
 @router.get("/workflows/latest")
-def latest_workflow(mode: str | None = Query(None, pattern="^(fixture|gcp)$"), scenario_id: str | None = None):
+def latest_workflow(mode: str | None = Query(None, pattern="^(fixture|firebase)$"), scenario_id: str | None = None):
     from ..services import scenario_executor
     rt = get_runtime()
     return {"workflow": scenario_executor.latest(mode, scenario_id, environment_id=rt.settings.environment_id)}
@@ -170,7 +170,7 @@ def evidence_observation(observation_id: str):
 def _rehearsal_gone():
     from ..errors import ServiceError
     raise ServiceError(410, "rehearsal_retired",
-                       "Rehearsal mode was retired: exactly two modes exist (Fixture and Live GCP) and both run the "
+                       "Rehearsal mode was retired: exactly two modes exist (Fixture and Live Firebase) and both run the "
                        "universal workflow. Historical rehearsal rows remain in the database read-only.")
 
 
@@ -201,7 +201,7 @@ def execute(scenario_id: str, req: ScenarioWorkflowRequest, request: Request):
     op = auth_service.require_operator_session(request, rt.settings)
     if not rt.settings.is_fixture:
         from ..errors import conflict
-        raise conflict("use_universal_workflow", "Live GCP workflows run via POST /workflow/preview -> POST /workflow/start.")
+        raise conflict("use_universal_workflow", "Live Firebase workflows run via POST /workflow/preview -> POST /workflow/start.")
     return scenario_executor.execute(rt, scenario_id, req.idempotency_key)
 
 

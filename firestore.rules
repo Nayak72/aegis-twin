@@ -1,0 +1,102 @@
+rules_version = '2';
+
+// AegisTwin Firebase Spark Baseline Security Rules (deterministic default-deny).
+// Synthetic lab data only; never deploy to production projects.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.aegistwin_lab == true;
+    }
+
+    function hasSessionControl() {
+      return exists(/databases/$(database)/documents/session_controls/$(request.auth.uid));
+    }
+
+    function sessionControl() {
+      return get(/databases/$(database)/documents/session_controls/$(request.auth.uid)).data;
+    }
+
+    function isSessionAllowed() {
+      return !hasSessionControl() || (
+        sessionControl().disabled != true
+        && (
+          sessionControl().min_auth_time == null
+          || request.auth.token.auth_time >= sessionControl().min_auth_time
+        )
+        && (
+          sessionControl().block_elevated_claims != true
+          || request.auth.token.elevated_role == null
+        )
+      );
+    }
+
+    function hasEntitlementDoc() {
+      return exists(/databases/$(database)/documents/lab_entitlements/$(request.auth.uid));
+    }
+
+    function entitlementDoc() {
+      return get(/databases/$(database)/documents/lab_entitlements/$(request.auth.uid)).data;
+    }
+
+    function entitlementAllows(collectionKey) {
+      return hasEntitlementDoc()
+        && entitlementDoc().disabled != true
+        && entitlementDoc().allowed_collections != null
+        && collectionKey in entitlementDoc().allowed_collections;
+    }
+
+    function hasClaimRole(roleName) {
+      return request.auth.token.role == roleName
+        || request.auth.token.elevated_role == roleName;
+    }
+
+    // Administrative control & user-state collections: never client-readable or client-writable.
+    match /lab_users/{uid} {
+      allow read, write: if false;
+    }
+    match /lab_entitlements/{uid} {
+      allow read, write: if false;
+    }
+    match /session_controls/{uid} {
+      allow read, write: if false;
+    }
+    match /lab_configuration/{docId} {
+      allow read, write: if false;
+    }
+
+    // Non-sensitive reporting assets (Reporting Service: 20% business criticality)
+    match /reporting_assets/{docId} {
+      allow get: if isSignedIn() && isSessionAllowed()
+        && entitlementAllows('reporting_assets');
+      allow list: if isSignedIn() && isSessionAllowed()
+        && entitlementAllows('reporting_assets')
+        && request.query.limit != null && request.query.limit <= 25;
+      allow write: if false;
+    }
+
+    // Synthetic customer records (Critical Firestore collection)
+    match /customer_records/{customerId} {
+      allow get: if isSignedIn() && isSessionAllowed()
+        && (entitlementAllows('customer_records') || hasClaimRole('analytics'));
+      allow list: if isSignedIn() && isSessionAllowed()
+        && (entitlementAllows('customer_records') || hasClaimRole('analytics'))
+        && request.query.limit != null && request.query.limit <= 10;
+      allow write: if false;
+    }
+
+    // Synthetic sensitive documents (Critical Firestore collection)
+    match /sensitive_documents/{docId} {
+      allow get: if isSignedIn() && isSessionAllowed()
+        && entitlementAllows('sensitive_documents');
+      allow list: if false;
+      allow write: if false;
+    }
+
+    // Deterministic default-deny for all other paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

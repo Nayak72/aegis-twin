@@ -1,111 +1,152 @@
-"""Security digital twin: NetworkX graph of GCP service accounts, IAM permissions, impersonation, and workloads."""
+"""Firebase Spark Security Digital Twin: NetworkX graph of Firebase project, Auth users, roles, entitlements, sessions, collections, and local Document Service."""
 from __future__ import annotations
 
 from datetime import datetime
 
 import networkx as nx
 
-from ..schemas import Environment, ImpersonationSession
+from ..schemas import AuthSession, Environment
 from .permissions import ALLOW, UNKNOWN, authorize, authorize_any
 
-ATTACK_EDGES = {"CAN_IMPERSONATE", "CAN_READ", "CAN_INVOKE", "EXPOSES_DATA"}
+ATTACK_EDGES = {"CAN_IMPERSONATE", "HAS_SESSION", "CAN_READ", "CAN_WRITE", "CAN_INVOKE", "EXPOSES_DATA"}
 RESOURCE_ACCESS = {
-    "GCS_BUCKET": ("CAN_READ", ["storage.objects.get"]),
-    "FIRESTORE_DATABASE": ("CAN_READ", ["datastore.entities.get"]),
-    "CLOUD_RUN_SERVICE": ("CAN_INVOKE", ["run.routes.invoke"]),
+    "FIRESTORE_COLLECTION": [
+        ("CAN_READ", "firestore.documents.get"),
+        ("CAN_WRITE", "firestore.documents.update"),
+    ],
+    "LOCAL_DOCUMENT_SERVICE": [
+        ("CAN_INVOKE", "document_service.invoke"),
+    ],
 }
+PUBLIC = "external:public"
 
 
-def session_node_id(session: ImpersonationSession) -> str:
+def session_node_id(session: AuthSession) -> str:
     return f"session:{session.id}"
 
 
-def _principal_edges(g: nx.MultiDiGraph, env: Environment, source_node_id: str, principal_id: str, now: datetime | None = None) -> None:
+def _principal_edges(
+    g: nx.MultiDiGraph,
+    env: Environment,
+    source_node_id: str,
+    principal_id: str,
+    *,
+    now: datetime | None = None,
+    session: AuthSession | None = None,
+) -> None:
     for res in env.resources:
-        edge_type, perms = RESOURCE_ACCESS[res.type]
-        allowed_perms, refs, targets, unknown = [], [], set(), False
-        for perm in perms:
-            objs = res.objects if res.type == "GCS_BUCKET" else None
-            result, r, allowed_targets, _ = authorize_any(env, principal_id, perm, res.id, object_names=objs, now=now)
-            if result == ALLOW:
-                allowed_perms.append(perm)
-                refs += r
-                targets.update(allowed_targets)
-            elif result == UNKNOWN:
-                unknown = True
-                refs += r
-        if allowed_perms or unknown:
-            g.add_edge(
-                source_node_id,
-                res.id,
-                key=edge_type,
-                type=edge_type,
-                status="allow" if allowed_perms else "unknown",
-                actions=allowed_perms,
-                resources=sorted(targets),
-                statements=sorted(set(refs)),
-            )
-
-    # Check impersonation paths only from real SA nodes (not from ephemeral access-token nodes themselves)
-    if source_node_id == principal_id:
-        for target_sa in env.identities:
-            if target_sa.id == source_node_id:
-                continue
-            d_tok = authorize(env, principal_id, "iam.serviceAccounts.getAccessToken", target_identity_id=target_sa.id, now=now)
-            d_oidc = authorize(env, principal_id, "iam.serviceAccounts.getOpenIdToken", target_identity_id=target_sa.id, now=now)
-            perms_ok: list[str] = []
-            refs_imp: list[str] = []
-            has_unknown = False
-            for perm, d in (("iam.serviceAccounts.getAccessToken", d_tok), ("iam.serviceAccounts.getOpenIdToken", d_oidc)):
-                if d.decision == ALLOW:
-                    perms_ok.append(perm)
-                    refs_imp.extend(d.matched_bindings)
-                elif d.decision == UNKNOWN:
-                    has_unknown = True
-                    refs_imp.extend(d.uncertainty_reasons)
-            if perms_ok or has_unknown:
+        for edge_type, perm in RESOURCE_ACCESS.get(res.type, []):
+            objs = res.document_ids[:5] if res.type == "FIRESTORE_COLLECTION" else None
+            dec = authorize_any(env, principal_id, perm, res.id, object_names=objs, now=now, session=session)
+            if dec.decision == ALLOW:
                 g.add_edge(
                     source_node_id,
-                    target_sa.id,
+                    res.id,
+                    key=edge_type,
+                    type=edge_type,
+                    status="allow",
+                    actions=[perm],
+                    resources=[res.resource_name],
+                    statements=sorted(set(dec.matched_bindings)),
+                )
+            elif dec.decision == UNKNOWN:
+                g.add_edge(
+                    source_node_id,
+                    res.id,
+                    key="UNKNOWN_ACCESS",
+                    type="UNKNOWN_ACCESS",
+                    status="unknown",
+                    actions=[perm],
+                    resources=[res.resource_name],
+                    statements=sorted(set(dec.uncertainty_reasons)),
+                )
+
+    if source_node_id == principal_id:
+        for target_ident in env.identities:
+            if target_ident.id == source_node_id:
+                continue
+            d_role = authorize(
+                env,
+                principal_id,
+                "firebase.auth.assumeElevatedRole",
+                target_identity_id=target_ident.id,
+                now=now,
+            )
+            if d_role.decision in (ALLOW, UNKNOWN):
+                g.add_edge(
+                    source_node_id,
+                    target_ident.id,
                     key="CAN_IMPERSONATE",
                     type="CAN_IMPERSONATE",
-                    status="allow" if perms_ok else "unknown",
-                    actions=perms_ok or ["iam.serviceAccounts.getAccessToken"],
-                    resources=[target_sa.resource_name],
-                    statements=sorted(set(refs_imp)),
+                    status="allow" if d_role.decision == ALLOW else "unknown",
+                    actions=["firebase.auth.assumeElevatedRole"],
+                    resources=[target_ident.resource_name],
+                    statements=sorted(set(d_role.matched_bindings or d_role.uncertainty_reasons)),
                 )
 
 
 def build_graph(
     env: Environment,
-    sessions: list[ImpersonationSession] | None = None,
+    sessions: list[AuthSession] | None = None,
     now: datetime | None = None,
 ) -> nx.MultiDiGraph:
     g = nx.MultiDiGraph()
+    proj_node = f"project:{env.project_id}"
+    g.add_node(
+        proj_node,
+        label=env.project_id,
+        type="FIREBASE_PROJECT",
+        resource_name=f"projects/{env.project_id}",
+        criticality=0,
+        critical=False,
+        protected=True,
+        status="active",
+        plan=env.plan,
+    )
+
+    seen_roles: set[str] = set()
     for ident in env.identities:
-        sa_bindings = [b.role for b in (ident.iam_policy.bindings if ident.iam_policy else [])]
-        proj_roles = [b.role for b in env.project_iam_policy.bindings if ident.member in b.members]
-        res_roles = [
-            f"{r.id}:{b.role}"
-            for r in env.resources
-            for b in (r.iam_policy.bindings if r.iam_policy else [])
-            if ident.member in b.members
-        ]
+        role_list = [r for r in (ident.custom_claims.get("role"), ident.custom_claims.get("elevated_role")) if r]
+        policies = [f"claims.role={r}" for r in role_list] + [f"collection:{c}" for c in ident.allowed_collections]
+        if ident.document_service_invoke:
+            policies.append("document_service:invoke")
         g.add_node(
             ident.id,
             label=ident.name,
-            type="SERVICE_ACCOUNT",
+            type="FIREBASE_USER",
             email=ident.email,
+            uid=ident.uid,
             resource_name=ident.resource_name,
-            arn=ident.resource_name,
             criticality=0,
             critical=False,
             protected=ident.protected,
             credential_active=ident.credential_active,
             disabled=ident.disabled,
             status="active" if ident.credential_active else "disabled",
-            policies=sorted(set(proj_roles + res_roles + sa_bindings)),
+            policies=sorted(set(policies)),
         )
+        g.add_edge(proj_node, ident.id, key="CONTAINS", type="CONTAINS", status="allow", actions=[], resources=[], statements=[])
+
+        for role_name in role_list:
+            rnid = f"role:{role_name}"
+            if rnid not in seen_roles:
+                seen_roles.add(rnid)
+                g.add_node(rnid, label=role_name, type="ROLE", criticality=0, critical=False, status="active")
+            g.add_edge(ident.id, rnid, key="HAS_ROLE", type="HAS_ROLE", status="allow", actions=[], resources=[], statements=[])
+
+        ent_nid = f"entitlement:{ident.id}"
+        ent_summary = ", ".join(ident.allowed_collections or (["document_service:invoke"] if ident.document_service_invoke else ["none"]))
+        g.add_node(
+            ent_nid,
+            label=f"Entitlements ({ent_summary})",
+            type="ENTITLEMENT",
+            criticality=0,
+            critical=False,
+            status="active" if not ident.disabled else "disabled",
+            allowed_collections=list(ident.allowed_collections),
+            document_service_invoke=ident.document_service_invoke,
+        )
+        g.add_edge(ident.id, ent_nid, key="HAS_ENTITLEMENT", type="HAS_ENTITLEMENT", status="allow", actions=[], resources=[], statements=[])
 
     for res in env.resources:
         g.add_node(
@@ -113,119 +154,51 @@ def build_graph(
             label=res.name,
             type=res.type,
             resource_name=res.resource_name,
-            arn=res.resource_name,
+            collection_name=res.collection_name,
             criticality=res.criticality,
             critical=res.critical,
             protected=res.protected,
             monitoring=res.monitoring,
             status="active",
-            object_count=len(res.objects),
+            document_count=len(res.document_ids),
         )
+        g.add_edge(proj_node, res.id, key="CONTAINS", type="CONTAINS", status="allow", actions=[], resources=[], statements=[])
+        if res.type == "FIRESTORE_COLLECTION":
+            for doc_id in res.document_ids[:3]:
+                dnid = f"doc:{res.collection_name}/{doc_id}"
+                g.add_node(
+                    dnid,
+                    label=doc_id,
+                    type="FIRESTORE_DOCUMENT",
+                    collection=res.collection_name,
+                    criticality=0,
+                    critical=False,
+                    status="active",
+                )
+                g.add_edge(res.id, dnid, key="CONTAINS", type="CONTAINS", status="allow", actions=[], resources=[], statements=[])
 
     from .dependencies import evaluate_services
 
     svc_eval = {s["id"]: s for s in evaluate_services(env)}
     for svc in env.services:
         ev = svc_eval.get(svc.id, {})
+        svc_nid = f"svc:{svc.id}"
         g.add_node(
-            svc.id,
+            svc_nid,
+            service_id=svc.id,
             label=svc.name,
-            type="APPLICATION_SERVICE",
+            type="BUSINESS_SERVICE",
             resource_name=None,
-            arn=None,
             criticality=svc.criticality,
             critical=False,
             protected=False,
             status=ev.get("operational_status", "unknown"),
             status_reason=ev.get("reason"),
         )
-
-    for ident in env.identities:
-        _principal_edges(g, env, ident.id, ident.id, now=now)
-
-    # Known short-lived impersonation tokens: removing Token Creator stops NEW minting, but an unexpired
-    # access token remains active unless the target SA is disabled (or covered by deny/containment).
-    for sess in sessions or []:
-        target_sa = env.identity(sess.target_service_account)
-        if target_sa is None:
-            continue
-        nid = session_node_id(sess)
-        unexpired = sess.active_at(now) if now else (sess.status == "ACTIVE")
-        effective_active = unexpired and not target_sa.disabled
-        status_label = "active" if effective_active else ("sa_disabled" if target_sa.disabled else "expired")
-        g.add_node(
-            nid,
-            label=f"{target_sa.name} token",
-            type="IMPERSONATION_SESSION",
-            resource_name=target_sa.resource_name,
-            arn=None,
-            criticality=0,
-            critical=False,
-            protected=False,
-            credential_active=effective_active,
-            status=status_label,
-            issued_to=sess.source_identity,
-            issued_at=sess.issued_at.isoformat(),
-            expires_at=sess.expires_at.isoformat() if sess.expires_at else None,
-            target_service_account=sess.target_service_account,
-            role=sess.target_service_account,
-        )
-        g.add_edge(
-            nid,
-            sess.target_service_account,
-            key="RUNS_AS",
-            type="RUNS_AS",
-            status="allow" if effective_active else "blocked",
-            actions=[],
-            resources=[],
-            statements=[],
-        )
-        if effective_active:
-            _principal_edges(g, env, nid, target_sa.id, now=now)
-
-    # Cloud Run workload runtime identity + documented API data-exposure contract
-    for res in env.resources:
-        if res.type != "CLOUD_RUN_SERVICE" or not res.runtime_service_account:
-            continue
-        runtime_sa = env.identity(res.runtime_service_account)
-        g.add_edge(res.id, res.runtime_service_account, key="RUNS_AS", type="RUNS_AS", status="allow", actions=[], resources=[], statements=[])
-        for exposure in res.returns_data_from:
-            target = env.resource(exposure["resource"])
-            if runtime_sa is None or target is None:
-                continue
-            objs = (
-                [o for o in target.objects if not exposure.get("object_prefix") or o.startswith(exposure["object_prefix"])]
-                if target.type == "GCS_BUCKET"
-                else None
-            )
-            result, refs, targets, _ = authorize_any(
-                env,
-                runtime_sa.id,
-                exposure["permission"],
-                target.id,
-                object_names=objs,
-                now=now,
-            )
-            if result in (ALLOW, UNKNOWN):
-                g.add_edge(
-                    res.id,
-                    target.id,
-                    key="EXPOSES_DATA",
-                    type="EXPOSES_DATA",
-                    status="allow" if result == ALLOW else "unknown",
-                    actions=[exposure["permission"]],
-                    resources=sorted(targets),
-                    statements=refs,
-                    via_role=runtime_sa.id,
-                )
-
-    _external_entry_points(g, env)
-
-    for svc in env.services:
-        g.add_edge(svc.id, svc.identity, key="DEPENDS_ON", type="DEPENDS_ON", status="allow", actions=[], resources=[], statements=[])
+        g.add_edge(svc_nid, svc.identity, key="DEPENDS_ON", type="DEPENDS_ON", status="allow", actions=[], resources=[], statements=[])
         for req in svc.requirements:
             g.add_edge(
-                svc.id,
+                svc_nid,
                 req.resource,
                 key=f"REQUIRES:{req.id}",
                 type="REQUIRES",
@@ -236,6 +209,92 @@ def build_graph(
                 requirement=req.id,
                 principal=req.principal,
             )
+
+    for ident in env.identities:
+        _principal_edges(g, env, ident.id, ident.id, now=now)
+
+    # Retained Firebase ID token sessions (captures stale elevated_role claims until restricted or expired)
+    for sess in sessions or []:
+        src_ident = env.identity(sess.identity_id)
+        if src_ident is None:
+            continue
+        nid = session_node_id(sess)
+        unexpired = sess.active_at(now) if now else (sess.status == "ACTIVE")
+        has_elevated = bool((sess.claims_snapshot or {}).get("elevated_role"))
+        blocked_by_ctrl = (
+            src_ident.disabled
+            or (has_elevated and src_ident.block_elevated_claims)
+            or (src_ident.session_min_auth_time > 0 and sess.auth_time < src_ident.session_min_auth_time)
+        )
+        effective_active = unexpired and not blocked_by_ctrl
+        status_label = (
+            "active"
+            if effective_active
+            else ("disabled" if src_ident.disabled else ("contained" if blocked_by_ctrl else "expired"))
+        )
+        role_desc = sess.target_role or str((sess.claims_snapshot or {}).get("role") or "session")
+        g.add_node(
+            nid,
+            label=f"ID Token ({src_ident.id} as {role_desc})",
+            type="AUTH_SESSION",
+            resource_name=src_ident.resource_name,
+            criticality=0,
+            critical=False,
+            protected=False,
+            credential_active=effective_active,
+            status=status_label,
+            issued_to=sess.identity_id,
+            issued_at=sess.issued_at.isoformat(),
+            expires_at=sess.expires_at.isoformat() if sess.expires_at else None,
+            target_service_account=sess.target_role or sess.identity_id,
+            role=role_desc,
+        )
+        g.add_edge(
+            sess.identity_id,
+            nid,
+            key="HAS_SESSION",
+            type="HAS_SESSION",
+            status="allow" if effective_active else "blocked",
+            actions=["firebase.auth.useRetainedToken"],
+            resources=[],
+            statements=[f"auth_time={sess.auth_time}"],
+        )
+        if effective_active:
+            _principal_edges(g, env, nid, src_ident.id, now=now, session=sess)
+
+    # Local Document Service runtime identity + Firestore data exposure contract
+    for res in env.resources:
+        if res.type != "LOCAL_DOCUMENT_SERVICE" or not res.runtime_identity:
+            continue
+        runtime_ident = env.identity(res.runtime_identity)
+        g.add_edge(res.id, res.runtime_identity, key="RUNS_AS", type="RUNS_AS", status="allow", actions=[], resources=[], statements=[])
+        for exposure in res.returns_data_from:
+            target = env.resource(exposure["resource"])
+            if runtime_ident is None or target is None:
+                continue
+            objs = target.document_ids[:5] if target.type == "FIRESTORE_COLLECTION" else None
+            dec = authorize_any(
+                env,
+                runtime_ident.id,
+                exposure["permission"],
+                target.id,
+                object_names=objs,
+                now=now,
+            )
+            if dec.decision in (ALLOW, UNKNOWN):
+                g.add_edge(
+                    res.id,
+                    target.id,
+                    key="EXPOSES_DATA",
+                    type="EXPOSES_DATA",
+                    status="allow" if dec.decision == ALLOW else "unknown",
+                    actions=[exposure["permission"]],
+                    resources=[target.resource_name],
+                    statements=dec.matched_bindings or dec.uncertainty_reasons,
+                    via_role=runtime_ident.id,
+                )
+
+    _external_entry_points(g, env)
     return g
 
 
@@ -269,110 +328,28 @@ def to_cytoscape(
     return {"nodes": nodes, "edges": edges}
 
 
-PUBLIC = "external:public"
-
-
 def _external_entry_points(g: nx.MultiDiGraph, env: Environment) -> None:
-    """Detect public (allUsers/allAuthenticatedUsers) or external non-lab IAM principals."""
-    from .permissions import _collect_deny_policies, _deny_permission_matches, evaluate_cel_condition
-
-    lab_members = {ident.member for ident in env.identities}
-    system_prefixes = ("serviceAccount:service-",)
-    system_suffixes = (".gserviceaccount.com",)  # Google-managed service agents typically @gcp-sa-* or @cloudservices
-
-    def _is_external(member: str) -> bool:
-        if member in ("allUsers", "allAuthenticatedUsers"):
-            return True
-        if member in lab_members:
-            return False
-        if "@gcp-sa-" in member or "@cloudservices.gserviceaccount.com" in member or "@compute-system." in member:
-            return False
-        return bool(member)
-
-    def _denied_public_or_ext(member: str, permission: str, target_res) -> bool:
-        for _, dp in _collect_deny_policies(env, target_res):
-            for rule in dp.rules:
-                if any(
-                    p in (member, "principalSet://goog/public:all", "principalSet://goog/cloudresourcemanager.googleapis.com/allAuthenticatedUsers")
-                    for p in rule.denied_principals
-                ) and any(_deny_permission_matches(pat, permission) for pat in rule.denied_permissions):
-                    return True
-        return False
-
-    def _ensure_ext_node(member: str) -> str:
-        nid = PUBLIC if member in ("allUsers", "allAuthenticatedUsers") else f"external:{member}"
-        if nid not in g:
-            g.add_node(
-                nid,
-                label="Public Principal" if nid == PUBLIC else f"External ({member})",
-                type="EXTERNAL_PRINCIPAL",
-                criticality=0,
-                critical=False,
-                protected=False,
-                credential_active=True,
-                status="external",
-            )
-        return nid
-
-    for res in env.resources:
-        if not res.iam_policy:
+    """Detect any public Firestore rule or external non-lab UID grant."""
+    known_uids = {ident.uid for ident in env.identities if ident.uid}
+    for rule in env.security_rules.rules:
+        target_res = next((r for r in env.resources if r.collection_name == rule.collection), None)
+        if target_res is None:
             continue
-        if res.type == "CLOUD_RUN_SERVICE" and not res.invoker_iam_checked:
-            g.add_node(
-                PUBLIC,
-                label="Unauthenticated Internet",
-                type="EXTERNAL_PRINCIPAL",
-                criticality=0,
-                critical=False,
-                protected=False,
-                credential_active=True,
-                status="external",
-            )
-            g.add_edge(PUBLIC, res.id, key="CAN_INVOKE", type="CAN_INVOKE", status="allow", actions=["run.routes.invoke"], resources=[res.resource_name], statements=["invoker_iam_disabled"])
-        perm = "run.routes.invoke" if res.type == "CLOUD_RUN_SERVICE" else ("datastore.entities.get" if res.type == "FIRESTORE_DATABASE" else "storage.objects.get")
-        etype = "CAN_INVOKE" if res.type == "CLOUD_RUN_SERVICE" else "CAN_READ"
-        for b in res.iam_policy.bindings:
-            for m in b.members:
-                if not _is_external(m):
-                    continue
-                if m in ("allUsers", "allAuthenticatedUsers") and res.type == "GCS_BUCKET" and res.public_access_prevention == "enforced":
-                    continue
-                if _denied_public_or_ext(m, perm, res):
-                    continue
-                cond_state, _ = evaluate_cel_condition(b.condition, resource_name=res.resource_name, resource_type=res.type, resource_tags=res.tags)
-                if cond_state == "FALSE":
-                    continue
-                nid = _ensure_ext_node(m)
-                st = "unknown" if cond_state == "UNKNOWN" else "allow"
-                g.add_edge(nid, res.id, key=f"{etype}:{m}", type=etype, status=st, actions=[b.role], resources=[res.resource_name], statements=[m])
-
-    for ident in env.identities:
-        if not ident.iam_policy:
-            continue
-        for b in ident.iam_policy.bindings:
-            if b.role not in ("roles/iam.serviceAccountTokenCreator", "roles/iam.serviceAccountAdmin", "roles/iam.serviceAccountOpenIdTokenCreator"):
-                continue
-            for m in b.members:
-                if not _is_external(m):
-                    continue
-                cond_state, _ = evaluate_cel_condition(b.condition, resource_name=ident.resource_name, resource_type="iam.googleapis.com/ServiceAccount")
-                if cond_state == "FALSE":
-                    continue
-                nid = _ensure_ext_node(m)
-                st = "unknown" if cond_state == "UNKNOWN" else "allow"
-                g.add_edge(nid, ident.id, key=f"CAN_IMPERSONATE:{m}", type="CAN_IMPERSONATE", status=st, actions=["iam.serviceAccounts.getAccessToken"], resources=[ident.resource_name], statements=[m])
+        if rule.allow_public:
+            if PUBLIC not in g:
+                g.add_node(PUBLIC, label="Public Internet (allow_public)", type="EXTERNAL", criticality=0, critical=False, credential_active=True, status="external")
+            g.add_edge(PUBLIC, target_res.id, key="CAN_READ", type="CAN_READ", status="allow", actions=["firestore.documents.get"], resources=[target_res.resource_name], statements=[f"rule:{rule.id}"])
+        for uid in rule.allowed_uids:
+            if uid not in known_uids:
+                ext_id = f"external:{uid}"
+                if ext_id not in g:
+                    g.add_node(ext_id, label=f"External UID {uid}", type="EXTERNAL", criticality=0, critical=False, credential_active=True, status="external")
+                g.add_edge(ext_id, target_res.id, key="CAN_READ", type="CAN_READ", status="allow", actions=["firestore.documents.get"], resources=[target_res.resource_name], statements=[f"rule:{rule.id}"])
 
 
 def external_exposure(g: nx.MultiDiGraph) -> dict:
-    from .attack_analysis import analyze
-
-    ext_nodes = sorted(n for n, d in g.nodes(data=True) if d.get("type") == "EXTERNAL_PRINCIPAL")
-    if not ext_nodes:
-        return {"entry_points": [], "reachable_critical": [], "unknown_critical": [], "paths": []}
-    res = analyze(g, ext_nodes)
-    return {
-        "entry_points": ext_nodes,
-        "reachable_critical": res["reachable_critical"],
-        "unknown_critical": res["unknown_critical"],
-        "paths": res["paths"],
-    }
+    external_nodes = [n for n, d in g.nodes(data=True) if d.get("type") == "EXTERNAL"]
+    exposed_resources = sorted(
+        {v for u, v, d in g.edges(data=True) if u in external_nodes and d.get("type") in ATTACK_EDGES}
+    )
+    return {"external_principals": external_nodes, "exposed_resources": exposed_resources}

@@ -11,6 +11,7 @@ resource "google_project_iam_custom_role" "aegistwin_controller_role" {
   permissions = [
     "resourcemanager.projects.get",
     "resourcemanager.projects.getIamPolicy",
+    "resourcemanager.projects.searchPolicyBindings",
     "iam.roles.get",
     "iam.denypolicies.list",
     "iam.serviceAccounts.get",

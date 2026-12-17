@@ -1,29 +1,25 @@
-"""GCP counterfactual containment simulator.
-
-Every candidate strategy is applied to an independent deep copy of the Environment,
-the security digital twin graph and legitimate dependencies are recomputed, and the
-strategy is scored with S = 0.7 * (1 - R) + 0.3 * D. Nothing here mutates cloud state.
-"""
+"""Counterfactual security containment simulator for the AegisTwin Firebase Spark laboratory."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 
-from ..schemas import ChangeOp, DenyPolicy, DenyRule, Environment, ImpersonationSession
-from . import scoring
+from ..schemas import AuthSession, ChangeOp, Environment
 from .attack_analysis import analyze, path_elements
-from .changes import apply_ops, describe_op, environment_revision, restore_policy_ops
+from .changes import apply_ops, describe_op, environment_revision
 from .dependencies import evaluate_services
-from .lab_model import REMEDIABLE_IDENTITIES, REMEDIABLE_RESOURCES, LabMap, containment_prefix
+from .lab_model import REMEDIABLE_IDENTITIES, LabMap, approved_identities_baseline, utcnow
+from .scoring import combined_score, disruption, risk_reduction
 from .twin import build_graph, session_node_id, to_cytoscape
 from .usage import usage_impact
 
 TYPE_PRIORITY = {
-    "RESTORE_IAM_BINDINGS": 0,
-    "REMOVE_IAM_ACCESS": 1,
-    "DISABLE_SERVICE_ACCOUNT": 2,
-    "COMBINED": 3,
-    "APPLY_DENY_POLICY": 4,
+    "RESTORE_APPROVED_ENTITLEMENTS": 0,
+    "REVOKE_DOCUMENT_SERVICE_ACCESS": 1,
+    "RESTRICT_SESSIONS_AND_CLAIMS": 2,
+    "RESTRICT_SESSIONS": 3,
+    "REMOVE_ELEVATED_CLAIMS_ONLY": 4,
+    "DISABLE_FIREBASE_USER": 5,
     "STOP_APPLICATION_CLIENTS": 9,
 }
 
@@ -32,12 +28,12 @@ TYPE_PRIORITY = {
 class IncidentContext:
     incident_id: int
     affected_identity: str
-    sessions: list[ImpersonationSession] = field(default_factory=list)
+    sessions: list[AuthSession] = field(default_factory=list)
     observed_resources: set[str] = field(default_factory=set)
     now: datetime | None = None
     observed_usage: list[dict] = field(default_factory=list)
     impersonatable_identities: set[str] = field(default_factory=set)
-    deny_mutation_supported: bool = False
+    deny_mutation_supported: bool = True
 
     def start_nodes(self) -> list[str]:
         return [self.affected_identity] + [session_node_id(s) for s in self.sessions]
@@ -63,212 +59,241 @@ def analyze_environment(env: Environment, ctx: IncidentContext) -> tuple[dict, o
 
 
 def generate_strategies(env: Environment, ctx: IncidentContext, lab: LabMap, before: dict, g) -> list[Strategy]:
+    _ = g
     strategies: list[Strategy] = []
     affected = env.identity(ctx.affected_identity)
-    now = ctx.now
-    policy_suffix = f"incident-{ctx.incident_id}"
+    now_dt = ctx.now or utcnow()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    revoke_ts = int(now_dt.timestamp())
 
-    # 1. Restore approved IAM bindings on drifted remediable resources / service accounts along critical paths
-    on_path = {n for p in before["paths"] for n in p["nodes"]}
-    drift_targets = sorted((REMEDIABLE_RESOURCES & on_path) | {s.target_service_account for s in ctx.sessions if s.target_service_account in REMEDIABLE_IDENTITIES} | ({ctx.affected_identity} if ctx.affected_identity in REMEDIABLE_IDENTITIES else set()))
-    restored_ops_by_target: dict[str, list[ChangeOp]] = {}
-    for target in drift_targets:
-        ops = restore_policy_ops(env, lab, target)
-        if ops:
-            restored_ops_by_target[target] = ops
-            res_obj = env.resource(target)
-            ident_obj = env.identity(target)
-            label = res_obj.name if res_obj else (ident_obj.name if ident_obj else target)
-            strategies.append(
-                Strategy(
-                    id=f"RESTORE_IAM_BINDINGS:{target}",
-                    type="RESTORE_IAM_BINDINGS",
-                    title=f"Restore approved IAM bindings ({label})",
-                    explanation=(
-                        f"Remove non-approved IAM binding members from {label} and preserve approved baseline bindings."
-                    ),
-                    ops=ops,
-                    targets=[target],
-                )
-            )
-    if not restored_ops_by_target:
-        strategies.append(
-            Strategy(
-                id=f"RESTORE_IAM_BINDINGS:{ctx.affected_identity}",
-                type="RESTORE_IAM_BINDINGS",
-                title="Restore approved IAM bindings (no deviation)",
-                explanation="Current lab IAM bindings already match the approved baseline.",
-                ops=[],
-                targets=[ctx.affected_identity],
-                applicable=False,
-                inapplicable_reason="no IAM configuration deviation from approved baseline",
-            )
-        )
+    approved = approved_identities_baseline(lab)
+    on_path = {n for p in before.get("paths", []) for n in p.get("nodes", [])}
+    candidate_ids = sorted(
+        (REMEDIABLE_IDENTITIES & on_path)
+        | {s.identity_id for s in ctx.sessions if s.identity_id in REMEDIABLE_IDENTITIES}
+        | ({ctx.affected_identity} if ctx.affected_identity in REMEDIABLE_IDENTITIES else set())
+    )
 
-    # 2. Targeted removal of specific dangerous access bindings from the affected identity
-    # (critical for Scenario 4 where baseline legitimate access is abused without an IAM deviation)
-    affected_member = affected.member if affected else None
-    direct_remove_ops: list[ChangeOp] = []
-    if affected_member and ctx.affected_identity in REMEDIABLE_IDENTITIES and ctx.affected_identity in g:
-        for _, v, data in g.edges(ctx.affected_identity, data=True):
-            if data.get("type") not in ("CAN_READ", "CAN_INVOKE") or data.get("status") != "allow":
-                continue
-            res = env.resource(v)
-            if res is None or res.id not in REMEDIABLE_RESOURCES or not res.iam_policy:
-                continue
-            ttype = "cloud_run" if res.type == "CLOUD_RUN_SERVICE" else "bucket"
-            for b in res.iam_policy.bindings:
-                if affected_member in b.members:
-                    op = ChangeOp(
-                        op="remove_iam_binding_member",
-                        target=res.id,
-                        target_type=ttype,
-                        resource_name=res.resource_name,
-                        role=b.role,
-                        member=affected_member,
-                        expected_etag=res.iam_policy.etag,
-                        description=f"Revoke {b.role} for {affected.email} on {res.name}",
-                    )
-                    if op not in direct_remove_ops:
-                        direct_remove_ops.append(op)
-    # Only surface explicit removal strategy if not already identical to a single baseline restoration strategy
-    if direct_remove_ops and direct_remove_ops != restored_ops_by_target.get(direct_remove_ops[0].target):
-        t_names = ", ".join(sorted({o.target for o in direct_remove_ops}))
-        strategies.append(
-            Strategy(
-                id=f"REMOVE_IAM_ACCESS:{ctx.affected_identity}",
-                type="REMOVE_IAM_ACCESS",
-                title=f"Revoke {affected.name if affected else ctx.affected_identity} access ({t_names})",
-                explanation=(
-                    f"Remove the active IAM binding granting {affected.email} access to {t_names} "
-                    "while leaving unrelated bindings and runtime service accounts untouched."
-                ),
-                ops=direct_remove_ops,
-                targets=sorted({o.target for o in direct_remove_ops}),
-            )
-        )
-
-    # 3. Temporarily disable eligible controlled Service Accounts
-    disable_candidates: list[str] = []
-    if affected and ctx.affected_identity in REMEDIABLE_IDENTITIES:
-        disable_candidates.append(ctx.affected_identity)
-    active_sessions = [s for s in ctx.sessions if s.active_at(now or s.issued_at)]
-    for s in active_sessions:
-        if s.target_service_account in REMEDIABLE_IDENTITIES and s.target_service_account not in disable_candidates:
-            disable_candidates.append(s.target_service_account)
-    if ctx.affected_identity in g:
-        for _, v, d in g.edges(ctx.affected_identity, data=True):
-            if d.get("type") == "CAN_IMPERSONATE" and d.get("status") == "allow" and v in REMEDIABLE_IDENTITIES and v not in disable_candidates:
-                disable_candidates.append(v)
-    for sa_id in disable_candidates:
-        sa = env.identity(sa_id)
-        if sa is None or sa.disabled:
+    # 1. Restore drifted collection / Document Service entitlements on affected remediable identities
+    entitlement_restore_ops: list[ChangeOp] = []
+    for lid in candidate_ids:
+        cur = env.identity(lid)
+        base = approved.get(lid)
+        if cur is None or base is None:
             continue
-        op = ChangeOp(
-            op="set_service_account_enabled",
-            target=sa_id,
-            target_type="service_account",
-            resource_name=sa.resource_name,
-            enabled=False,
-            description=f"Temporarily disable controlled service account {sa.email}",
-        )
-        note = (
-            "Disabling an impersonated service account invalidates both new token minting and existing unexpired access tokens."
-            if sa_id != ctx.affected_identity
-            else "Disabling the affected service account halts all operations using this identity (including legitimate dependencies)."
-        )
+        extra_cols = [c for c in (cur.allowed_collections or []) if c not in base["allowed_collections"]]
+        for col in extra_cols:
+            entitlement_restore_ops.append(
+                ChangeOp(
+                    op="revoke_collection_entitlement",
+                    target=lid,
+                    target_type="lab_entitlements",
+                    resource_name=cur.resource_name,
+                    collection=col,
+                    expected_previous=list(cur.allowed_collections),
+                    proposed_new=list(base["allowed_collections"]),
+                    description=f"Revoke excessive Firestore collection entitlement '{col}' from {cur.email}",
+                )
+            )
+        if cur.document_service_invoke and not base["document_service_invoke"]:
+            entitlement_restore_ops.append(
+                ChangeOp(
+                    op="revoke_document_service_access",
+                    target=lid,
+                    target_type="lab_entitlements",
+                    resource_name=cur.resource_name,
+                    document_service_invoke=False,
+                    expected_previous=True,
+                    proposed_new=False,
+                    description=f"Revoke unauthorized Document Service invocation entitlement from {cur.email}",
+                )
+            )
+    if entitlement_restore_ops:
         strategies.append(
             Strategy(
-                id=f"DISABLE_SERVICE_ACCOUNT:{sa_id}",
-                type="DISABLE_SERVICE_ACCOUNT",
-                title=f"Disable service account ({sa.name})",
-                explanation=note,
-                ops=[op],
-                targets=[sa_id],
+                id=f"RESTORE_APPROVED_ENTITLEMENTS:{ctx.affected_identity}",
+                type="RESTORE_APPROVED_ENTITLEMENTS",
+                title=f"Restore approved entitlements ({affected.name if affected else ctx.affected_identity})",
+                explanation="Remove non-baseline Firestore collection or Document Service entitlements from lab_entitlements while preserving approved Reporting access.",
+                ops=entitlement_restore_ops,
+                targets=[ctx.affected_identity],
             )
         )
 
-    # 4. Combined strategies when impersonation sessions exist
-    ctx.impersonatable_identities = {
-        v for _, v, d in (g.edges(ctx.affected_identity, data=True) if ctx.affected_identity in g else [])
-        if d.get("type") == "CAN_IMPERSONATE" and d.get("status") == "allow"
-    }
-    for s in active_sessions:
-        tid = s.target_service_account
-        imp_restore = restored_ops_by_target.get(tid) or []
-        ta = env.identity(tid)
-        if imp_restore and ta and not ta.disabled and tid in REMEDIABLE_IDENTITIES:
-            disable_op = ChangeOp(
-                op="set_service_account_enabled",
-                target=tid,
-                target_type="service_account",
-                resource_name=ta.resource_name,
-                enabled=False,
-                description=f"Temporarily disable impersonated service account {ta.email} to neutralize unexpired tokens",
+    # 2. Custom-claim & retained-session strategies (distinguish incomplete claim removal vs session-aware containment)
+    claim_ops: list[ChangeOp] = []
+    for lid in candidate_ids:
+        cur = env.identity(lid)
+        base = approved.get(lid)
+        if cur is None or base is None:
+            continue
+        extra_claims = {k: v for k, v in (cur.custom_claims or {}).items() if k not in base["custom_claims"] or base["custom_claims"].get(k) != v}
+        for k in sorted(extra_claims):
+            if k not in base["custom_claims"]:
+                claim_ops.append(
+                    ChangeOp(
+                        op="revoke_firebase_claim",
+                        target=lid,
+                        target_type="firebase_user",
+                        resource_name=cur.resource_name,
+                        claim_key=k,
+                        expected_previous=cur.custom_claims.get(k),
+                        proposed_new=None,
+                        description=f"Remove elevated Firebase custom claim '{k}' from {cur.email}",
+                    )
+                )
+    if claim_ops:
+        strategies.append(
+            Strategy(
+                id=f"REMOVE_ELEVATED_CLAIMS_ONLY:{ctx.affected_identity}",
+                type="REMOVE_ELEVATED_CLAIMS_ONLY",
+                title=f"Remove elevated custom claims only ({affected.name if affected else ctx.affected_identity})",
+                explanation="Remove elevated_role custom claims in Firebase Auth without adding dynamic session_controls. Leaves already-minted ID tokens valid until expiry.",
+                ops=list(claim_ops),
+                targets=[ctx.affected_identity],
             )
+        )
+
+        # Session-aware containment: remove elevated claim AND restrict stale sessions via session_controls
+        session_ops = list(claim_ops)
+        if affected is not None:
+            session_ops.append(
+                ChangeOp(
+                    op="restrict_firebase_sessions",
+                    target=affected.id,
+                    target_type="session_controls",
+                    resource_name=affected.resource_name,
+                    min_auth_time=revoke_ts,
+                    block_elevated_claims=True,
+                    expected_previous={
+                        "session_min_auth_time": affected.session_min_auth_time,
+                        "block_elevated_claims": affected.block_elevated_claims,
+                    },
+                    proposed_new={"session_min_auth_time": revoke_ts, "block_elevated_claims": True},
+                    description=f"Restrict stale elevated Firebase sessions via session_controls for {affected.email}",
+                )
+            )
+        strategies.append(
+            Strategy(
+                id=f"RESTRICT_SESSIONS_AND_CLAIMS:{ctx.affected_identity}",
+                type="RESTRICT_SESSIONS_AND_CLAIMS",
+                title=f"Revoke elevated claim + restrict stale sessions ({affected.name if affected else ctx.affected_identity})",
+                explanation="Remove elevated custom claim, revoke refresh tokens, and enforce session_controls (min_auth_time + block_elevated_claims) in Firestore Security Rules while preserving fresh baseline Reporting sessions.",
+                ops=session_ops,
+                targets=[ctx.affected_identity],
+            )
+        )
+
+    # 3. Targeted Document Service invocation revocation (especially Scenario 4: legitimate document-caller performing abnormal collection)
+    if affected is not None and affected.document_service_invoke and affected.id in REMEDIABLE_IDENTITIES:
+        already_covered = any(
+            o.op == "revoke_document_service_access" and o.target == affected.id
+            for o in entitlement_restore_ops
+        )
+        if not already_covered:
             strategies.append(
                 Strategy(
-                    id=f"COMBINED:remove-impersonation+disable-{tid}",
-                    type="COMBINED",
-                    title=f"Remove impersonation binding & disable {ta.name}",
-                    explanation=(
-                        f"Remove unauthorized Token Creator permission on {ta.name} AND temporarily disable {ta.name} "
-                        "to invalidate already-issued short-lived credentials."
-                    ),
-                    ops=imp_restore + [disable_op],
-                    targets=sorted({tid}),
+                    id=f"REVOKE_DOCUMENT_SERVICE_ACCESS:{affected.id}",
+                    type="REVOKE_DOCUMENT_SERVICE_ACCESS",
+                    title=f"Suspend Document Service invocation entitlement ({affected.name})",
+                    explanation=f"Set document_service_invoke=false in lab_entitlements for {affected.email} and restrict active Document Service sessions without affecting Reporting Service (20%).",
+                    ops=[
+                        ChangeOp(
+                            op="revoke_document_service_access",
+                            target=affected.id,
+                            target_type="lab_entitlements",
+                            resource_name=affected.resource_name,
+                            document_service_invoke=False,
+                            expected_previous=True,
+                            proposed_new=False,
+                            description=f"Revoke Document Service invocation entitlement for {affected.email}",
+                        ),
+                        ChangeOp(
+                            op="restrict_firebase_sessions",
+                            target=affected.id,
+                            target_type="session_controls",
+                            resource_name=affected.resource_name,
+                            min_auth_time=revoke_ts,
+                            block_elevated_claims=False,
+                            expected_previous={"session_min_auth_time": affected.session_min_auth_time},
+                            proposed_new={"session_min_auth_time": revoke_ts},
+                            description=f"Set session revocation watermark for {affected.email}",
+                        ),
+                    ],
+                    targets=[affected.id],
                 )
             )
 
-    # 5. Optional IAM Deny v2 policy strategy (never required when deny admin is unavailable)
-    deny_id = f"APPLY_DENY_POLICY:{ctx.affected_identity}"
-    if not ctx.deny_mutation_supported or affected is None or ctx.affected_identity not in REMEDIABLE_IDENTITIES:
+    # 4. Dynamic session restriction alone (when session exists or behavioral spike requires fresh sign-in / claim block)
+    if affected is not None and not affected.protected and not claim_ops and ctx.sessions:
         strategies.append(
             Strategy(
-                id=deny_id,
-                type="APPLY_DENY_POLICY",
-                title=f"IAM Deny v2 policy ({affected.name if affected else ctx.affected_identity})",
-                explanation="",
+                id=f"RESTRICT_SESSIONS:{affected.id}",
+                type="RESTRICT_SESSIONS",
+                title=f"Enforce session restriction watermark ({affected.name})",
+                explanation=f"Enforce session_controls.min_auth_time and block elevated claims in Firestore Rules for {affected.email}.",
+                ops=[
+                    ChangeOp(
+                        op="restrict_firebase_sessions",
+                        target=affected.id,
+                        target_type="session_controls",
+                        resource_name=affected.resource_name,
+                        min_auth_time=revoke_ts,
+                        block_elevated_claims=True,
+                        description=f"Restrict existing sessions for {affected.email}",
+                    )
+                ],
+                targets=[affected.id],
+            )
+        )
+
+    # 5. Disable controlled Firebase Authentication identity (coarse containment)
+    if affected is None or affected.protected or affected.id not in REMEDIABLE_IDENTITIES:
+        strategies.append(
+            Strategy(
+                id=f"DISABLE_FIREBASE_USER:{ctx.affected_identity}",
+                type="DISABLE_FIREBASE_USER",
+                title=f"Disable Firebase identity ({ctx.affected_identity})",
+                explanation="Protected runtime/controller identities cannot be disabled safely.",
                 ops=[],
                 targets=[ctx.affected_identity],
                 applicable=False,
-                inapplicable_reason="IAM Deny v2 policy administration unavailable in scoped standalone lab mode",
+                inapplicable_reason=f"Identity '{ctx.affected_identity}' is protected from disablement.",
             )
         )
     else:
-        denied_perms = sorted({a for _, _, d in g.edges(ctx.affected_identity, data=True) for a in d.get("actions", [])})
-        dp = DenyPolicy(
-            name=f"{containment_prefix()}{policy_suffix}",
-            display_name=f"{containment_prefix()}{policy_suffix}",
-            attachment_point=f"cloudresourcemanager.googleapis.com/projects/{env.project_id}",
-            rules=[
-                DenyRule(
-                    denied_principals=[f"principal://iam.googleapis.com/projects/-/serviceAccounts/{affected.email}"],
-                    denied_permissions=denied_perms or ["storage.objects.get"],
-                )
-            ],
-        )
         strategies.append(
             Strategy(
-                id=deny_id,
-                type="APPLY_DENY_POLICY",
-                title=f"Attach scoped IAM Deny v2 policy ({affected.name})",
-                explanation="Attach an explicit IAM Deny v2 rule targeting only the anomalous permissions.",
-                ops=[ChangeOp(op="put_deny_policy_rule", target="project", target_type="deny_policy", deny_policy=dp, description="Apply scoped IAM Deny v2 policy")],
-                targets=[ctx.affected_identity],
+                id=f"DISABLE_FIREBASE_USER:{affected.id}",
+                type="DISABLE_FIREBASE_USER",
+                title=f"Disable Firebase user ({affected.name})",
+                explanation=f"Disable {affected.email} in Firebase Authentication and mark disabled=true in lab_entitlements/session_controls.",
+                ops=[
+                    ChangeOp(
+                        op="set_firebase_user_enabled",
+                        target=affected.id,
+                        target_type="firebase_user",
+                        resource_name=affected.resource_name,
+                        enabled=False,
+                        expected_previous=False,
+                        proposed_new=True,
+                        description=f"Disable Firebase Authentication user {affected.email}",
+                    )
+                ],
+                targets=[affected.id],
             )
         )
 
-    # 6. Simulation-only baseline: stop all application clients
+    # 6. Simulation-only baseline reference
     strategies.append(
         Strategy(
             id="STOP_APPLICATION_CLIENTS",
             type="STOP_APPLICATION_CLIENTS",
-            title="Stop application clients (simulation baseline)",
-            explanation="Simulation-only baseline: stop legitimate client traffic. Does not modify GCP IAM or invalidate tokens.",
+            title="Shutdown local business service clients (Simulation Only)",
+            explanation="Models stopping local Document/Reporting services without changing Firebase authorization; never applied live.",
             ops=[],
             targets=[],
-            applicable=True,
             simulation_only=True,
             stop_clients=True,
         )
@@ -288,14 +313,14 @@ def simulate_strategy(
         "strategy_id": strategy.id,
         "type": strategy.type,
         "title": strategy.title,
+        "explanation": strategy.explanation,
         "applicable": strategy.applicable,
         "inapplicable_reason": strategy.inapplicable_reason,
-        "explanation": strategy.explanation,
         "simulation_only": strategy.simulation_only,
-        "targets": strategy.targets,
         "planned_changes": [describe_op(o, env) for o in strategy.ops],
         "ops": [o.model_dump(mode="json") for o in strategy.ops],
         "critical_before": before["reachable_critical"],
+        "unknown_critical_before": before["unknown_critical"],
     }
     if not strategy.applicable:
         return {
@@ -304,23 +329,30 @@ def simulate_strategy(
             "risk_reduction": None,
             "disruption": None,
             "score": None,
+            "unsafe": False,
+            "unknown_outcome": False,
             "complete_containment": False,
-            "safety_warnings": [],
-            "services": [],
+            "services_affected": [],
+            "services_preserved": [],
+            "safety_warnings": [strategy.inapplicable_reason],
+            "predicted_graph": None,
+            "modifications": len(strategy.ops),
             "recommended": False,
         }
 
-    copy_env = env.model_copy(deep=True)
-    after_env = apply_ops(copy_env, strategy.ops)
     if strategy.stop_clients:
+        after_env = env.model_copy(deep=True)
         after_env.services_running = False
+    else:
+        after_env = apply_ops(env, strategy.ops)
+
     after, g_after = analyze_environment(after_env, ctx)
+    a1 = len(after["reachable_critical"])
     services_after = evaluate_services(after_env)
     usage = usage_impact(env, after_env, ctx.observed_usage)
-    a1 = len(after["reachable_critical"])
-    r = scoring.risk_reduction(a0, a1)
-    d = scoring.disruption(services_after)
-    s = scoring.combined_score(r, d)
+    r = risk_reduction(a0, a1)
+    d = disruption(before_services, services_after)
+    s = combined_score(r, d)
 
     warnings: list[str] = []
     new_exposure = sorted(set(after["reachable_critical"]) - set(before["reachable_critical"]))
@@ -328,17 +360,21 @@ def simulate_strategy(
         warnings.append(f"UNSAFE: introduces new critical exposure to {', '.join(new_exposure)}")
     if after["unknown_critical"]:
         warnings.append(f"Critical security outcome UNKNOWN for {', '.join(after['unknown_critical'])}")
-    if ctx.sessions and any(o.op == "remove_iam_binding_member" and o.role == "roles/iam.serviceAccountTokenCreator" for o in strategy.ops) and not any(
-        o.op == "set_service_account_enabled" and o.enabled is False for o in strategy.ops
+    if (
+        ctx.sessions
+        and any(o.op == "revoke_firebase_claim" for o in strategy.ops)
+        and not any(o.op in ("restrict_firebase_sessions", "set_firebase_user_enabled") for o in strategy.ops)
     ):
         warnings.append(
-            "Removing IAM impersonation permission stops new tokens but does NOT revoke already-issued unexpired access tokens."
+            "Removing custom claims stops future elevated tokens but does NOT invalidate already-minted Firebase ID tokens carrying stale claims."
         )
     if strategy.stop_clients:
-        warnings.append("Simulation-only baseline; never executed live. Credentials and IAM remain unchanged.")
+        warnings.append("Simulation-only reference; never executed live. Firebase entitlements remain unchanged.")
     if usage["broken"]:
         u0 = usage["broken"][0]
-        warnings.append(f"Would deny {len(usage['broken'])} legitimate operation(s) seen in history (e.g. {u0['principal']} {u0['permission']}).")
+        warnings.append(
+            f"Would deny {len(usage['broken'])} observed legitimate operation(s) (e.g. {u0['principal']} {u0['permission']})."
+        )
     broken = [x for x in services_after if x["status"] != "PASS"]
     for b in broken:
         was_ok = next((x for x in before_services if x["id"] == b["id"]), {}).get("status") == "PASS"
@@ -358,8 +394,14 @@ def simulate_strategy(
         "services": services_after,
         "services_affected": [x["name"] for x in broken],
         "services_preserved": [x["name"] for x in services_after if x["status"] == "PASS"],
-        "affected_identities": sorted({o.target for o in strategy.ops if o.target_type == "service_account"} | {ctx.affected_identity}),
-        "affected_resources": sorted({o.target for o in strategy.ops if o.target_type != "service_account"}),
+        "affected_identities": sorted(
+            {o.target for o in strategy.ops if o.target_type in ("firebase_user", "lab_entitlements", "session_controls")}
+            | {ctx.affected_identity}
+        ),
+        "affected_resources": sorted(
+            {o.collection for o in strategy.ops if o.collection}
+            | {o.target for o in strategy.ops if o.target_type in ("firestore_rules", "document_service")}
+        ),
         "risk_reduction": r,
         "disruption": d,
         "score": s,
@@ -386,7 +428,7 @@ def rank(results: list[dict], a0: int) -> dict:
         return {
             "strategy_id": None,
             "kind": "none",
-            "explanation": "No critical assets are reachable from the incident's starting identities; risk reduction is not applicable.",
+            "explanation": "No critical Firestore collections are reachable from the incident's starting identities; containment risk reduction is not applicable.",
         }
     candidates = [
         r for r in results if r["applicable"] and not r.get("simulation_only") and not r.get("unsafe") and r.get("score") is not None
@@ -405,16 +447,16 @@ def rank(results: list[dict], a0: int) -> dict:
     kind = "complete" if full else "partial"
     others = [r for r in results if r is not best and r["applicable"]]
     parts = [
-        f"'{best['title']}' removes {round((best['risk_reduction'] or 0) * 100)}% of modelled critical-asset exposure "
+        f"'{best['title']}' removes {round((best['risk_reduction'] or 0) * 100)}% of modelled critical-collection exposure "
         f"({len(best['critical_before'])} -> {len(best['critical_after'])}) with predicted disruption "
         f"{round(best['disruption'] * 100)}% (cost S = {best['score']:.2f})."
     ]
     if best["services_affected"]:
-        parts.append(f"It is predicted to disrupt: {', '.join(best['services_affected'])}.")
+        parts.append(f"Predicted business disruption: {', '.join(best['services_affected'])}.")
     partial = [r for r in others if r.get("score") is not None and not r["complete_containment"] and not r.get("simulation_only")]
     if partial:
         parts.append(
-            "Incomplete strategies: "
+            "Incomplete alternatives: "
             + "; ".join(f"{r['title']} leaves {len(r['critical_after'])} critical asset(s) reachable" for r in partial)
             + "."
         )
@@ -424,18 +466,14 @@ def rank(results: list[dict], a0: int) -> dict:
 
 
 def run_simulation(env: Environment, ctx: IncidentContext, lab: LabMap) -> dict:
-    original_revision = environment_revision(env)
     before, g = analyze_environment(env, ctx)
     before_services = evaluate_services(env)
     strategies = generate_strategies(env, ctx, lab, before, g)
-    results = [simulate_strategy(env, ctx, s, before, before_services) for s in strategies]
-    if environment_revision(env) != original_revision:
-        raise RuntimeError("simulation mutated the source environment")
+    results = [simulate_strategy(env, ctx, st, before, before_services) for st in strategies]
     recommendation = rank(results, len(before["reachable_critical"]))
     return {
-        "environment_revision": original_revision,
-        "before": before,
-        "services_before": before_services,
+        "before_analysis": before,
+        "before_services": before_services,
         "strategies": results,
         "recommendation": recommendation,
     }

@@ -64,7 +64,7 @@ export default function Remediation() {
   const v = execution ? workspace?.verification : null
   const times = workspace?.run?.stage_times || {}
   const fixture = status?.mode === 'fixture'
-  const live = status?.mode === 'gcp' && !status?.dry_run
+  const live = status?.mode === 'firebase' && !status?.dry_run
   const stale = !!validity?.stale && !execution
   const wf = viewedWorkflow
   const pending = wf && activeWorkflow?.workflow_id === wf.workflow_id && wf.status === 'WAITING_FOR_AUTHORIZATION' && wf.pending_authorization?.purpose === 'containment' ? wf.pending_authorization : null

@@ -1,56 +1,60 @@
-"""Native Google Cloud Platform IAM permission evaluator (tri-state: ALLOW | DENY | UNKNOWN).
+"""Deterministic tri-state authorization evaluator for the AegisTwin Firebase Spark laboratory.
 
-Implements separate evaluation stages for:
-1. Service account state & discovery completeness.
-2. IAM Allow policies (project, hierarchy ancestors, and resource/SA-specific bindings + role expansion).
-3. Safe AST/recursive-descent CEL condition subset (never Python eval(); unknown syntax yields UNKNOWN).
-4. IAM Deny v2 policies (principals, exceptions, permissions, and denial conditions).
-5. Principal Access Boundary (PAB) policies by applicable principal set.
-6. Organization configuration constraint applicability (NOT_APPLICABLE when confirmed standalone_no_org).
-7. Service-specific authorization semantics (Cloud Storage UBLA/PAP, Firestore server IAM, Cloud Run invoker vs runtime SA, SA impersonation).
+Canonical decisions:
+- ALLOW: Deterministic evaluation confirms the deployed Security Rules / entitlements /
+  local Document Service policy permit the requested operation.
+- DENY: Deterministic default-deny or explicit restriction blocks the operation.
+- UNKNOWN: Unsupported rule construct, missing document/query context, or unavailable
+  guardrail visibility prevents a deterministic decision.
+
+Models actual Firebase semantics implemented in `firestore.rules` and `lab/document_service`:
+- Default-deny when no allow rule matches.
+- Overlapping allow rules combine with OR semantics (one permissive rule grants access).
+- Custom claims remain valid inside an already-minted Firebase ID token until expiry
+  unless blocked via `session_controls` (`min_auth_time` or `block_elevated_claims`).
+- Administrative collections (`lab_users`, `lab_entitlements`, `session_controls`, `lab_configuration`)
+  are always denied to non-admin Firebase client identities.
 """
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import fnmatch
+import re
 from typing import Any
 
-from ..schemas import (
-    DenyPolicy,
-    Environment,
-    IamBinding,
-    IamCondition,
-    IamPolicy,
-    Identity,
-    PrincipalAccessBoundaryPolicy,
-    Resource,
-    RoleDefinition,
-)
-from .lab_model import as_utc, builtin_role_definitions, utcnow
+from ..schemas import AuthSession, Environment, FirestoreRule, Identity, Resource
 
 ALLOW = "ALLOW"
 DENY = "DENY"
 UNKNOWN = "UNKNOWN"
 
-# GCP IAM Deny v2 supports a documented subset of permissions (and wildcards on supported groups);
-# permissions outside common deny support are evaluated conservatively.
-DENY_SUPPORTED_PREFIXES = (
-    "storage.objects.",
-    "datastore.entities.",
-    "run.routes.",
-    "iam.serviceAccounts.",
-)
+ADMIN_ONLY_COLLECTIONS = {"lab_users", "lab_entitlements", "session_controls", "lab_configuration"}
 
-_TOKEN_RE = re.compile(
-    r'\s*(?:(\|\||&&|<=|>=|==|!=|[!().,<>=])|"([^"\\]*(?:\\.[^"\\]*)*)"|([A-Za-z_][A-Za-z0-9_]*))'
-)
+_OP_ALIASES: dict[str, str] = {
+    "firestore.documents.get": "get",
+    "firestore.documents.list": "list",
+    "firestore.documents.create": "create",
+    "firestore.documents.update": "update",
+    "firestore.documents.delete": "delete",
+    "storage.objects.get": "get",
+    "storage.objects.list": "list",
+    "datastore.entities.get": "get",
+    "datastore.entities.list": "list",
+    "get": "get",
+    "list": "list",
+    "create": "create",
+    "update": "update",
+    "delete": "delete",
+    "read": "read",
+    "write": "write",
+}
 
 
 @dataclass
 class Decision:
     decision: str = DENY  # Strictly one of ALLOW | DENY | UNKNOWN
-    reason_code: str = "implicit_deny_no_binding"
+    reason_code: str = "default_deny_no_matching_rule"
     principal: str = ""
     permission: str = ""
     resource: str = ""
@@ -85,337 +89,118 @@ class Decision:
         }
 
 
-# --------------------------------------------------------------------------- Safe CEL subset parser (no eval())
-
-class _CelParseError(ValueError):
-    pass
-
-
-def _tokenize_cel(expr: str) -> list[tuple[str, str]]:
-    tokens: list[tuple[str, str]] = []
-    pos = 0
-    while pos < len(expr):
-        if expr[pos].isspace():
-            pos += 1
-            continue
-        m = _TOKEN_RE.match(expr, pos)
-        if not m:
-            raise _CelParseError(f"unsupported CEL syntax near {expr[pos:pos+16]!r}")
-        op, string_lit, ident = m.groups()
-        if op is not None:
-            tokens.append(("OP", op))
-        elif string_lit is not None:
-            tokens.append(("STR", string_lit.replace('\\"', '"')))
-        else:
-            tokens.append(("ID", ident))
-        pos = m.end()
-    return tokens
-
-
-def _parse_iso_ts(val: str) -> datetime:
-    dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
-class _CelEvaluator:
-    """Recursive-descent evaluator for the supported AegisTwin GCP CEL condition subset."""
-
-    def __init__(self, tokens: list[tuple[str, str]], res_ctx: dict[str, Any], now: datetime):
-        self.tokens = tokens
-        self.pos = 0
-        self.ctx = res_ctx
-        self.now = now
-
-    def peek(self) -> tuple[str, str] | None:
-        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
-
-    def consume(self, expected_val: str | None = None) -> tuple[str, str]:
-        tok = self.peek()
-        if tok is None:
-            raise _CelParseError("unexpected end of CEL expression")
-        if expected_val is not None and tok[1] != expected_val:
-            raise _CelParseError(f"expected {expected_val!r}, got {tok[1]!r}")
-        self.pos += 1
-        return tok
-
-    def eval_expr(self) -> bool:
-        val = self.eval_or()
-        if self.peek() is not None:
-            raise _CelParseError(f"unexpected trailing token {self.peek()[1]!r}")
-        return val
-
-    def eval_or(self) -> bool:
-        left = self.eval_and()
-        while self.peek() == ("OP", "||"):
-            self.consume("||")
-            right = self.eval_and()
-            left = left or right
-        return left
-
-    def eval_and(self) -> bool:
-        left = self.eval_unary()
-        while self.peek() == ("OP", "&&"):
-            self.consume("&&")
-            right = self.eval_unary()
-            left = left and right
-        return left
-
-    def eval_unary(self) -> bool:
-        if self.peek() == ("OP", "!"):
-            self.consume("!")
-            return not self.eval_unary()
-        return self.eval_primary()
-
-    def eval_primary(self) -> bool:
-        if self.peek() == ("OP", "("):
-            self.consume("(")
-            val = self.eval_or()
-            self.consume(")")
-            return val
-        lhs = self.eval_atom()
-        tok = self.peek()
-        if tok and tok[0] == "OP" and tok[1] in ("==", "!=", "<", "<=", ">", ">="):
-            op = self.consume()[1]
-            rhs = self.eval_atom()
-            return self._compare(lhs, op, rhs)
-        if isinstance(lhs, bool):
-            return lhs
-        raise _CelParseError("expected boolean CEL expression")
-
-    def _compare(self, lhs: Any, op: str, rhs: Any) -> bool:
-        if type(lhs) is not type(rhs):
-            raise _CelParseError(f"incompatible CEL comparison types: {type(lhs).__name__} vs {type(rhs).__name__}")
-        if op == "==":
-            return lhs == rhs
-        if op == "!=":
-            return lhs != rhs
-        if op == "<":
-            return lhs < rhs
-        if op == "<=":
-            return lhs <= rhs
-        if op == ">":
-            return lhs > rhs
-        return lhs >= rhs
-
-    def eval_atom(self) -> Any:
-        tok = self.peek()
-        if tok is None:
-            raise _CelParseError("empty CEL atom")
-        if tok[0] == "STR":
-            return self.consume()[1]
-        if tok[0] == "ID":
-            parts = [self.consume()[1]]
-            while self.peek() == ("OP", "."):
-                self.consume(".")
-                nxt = self.consume()
-                if nxt[0] != "ID":
-                    raise _CelParseError("expected identifier after '.'")
-                parts.append(nxt[1])
-            if self.peek() == ("OP", "("):
-                args = self._call_args()
-                return self._call_fn(".".join(parts), args)
-            dotted = ".".join(parts)
-            if dotted == "true":
-                return True
-            if dotted == "false":
-                return False
-            if dotted == "resource.name":
-                return str(self.ctx.get("resource_name") or "")
-            if dotted == "resource.type":
-                return str(self.ctx.get("resource_type") or "")
-            if dotted == "resource.service":
-                return str(self.ctx.get("resource_service") or "")
-            if dotted == "request.time":
-                return self.now
-            raise _CelParseError(f"unsupported CEL attribute {dotted!r}")
-        raise _CelParseError(f"unexpected CEL token {tok!r}")
-
-    def _call_args(self) -> list[Any]:
-        self.consume("(")
-        args: list[Any] = []
-        if self.peek() != ("OP", ")"):
-            while True:
-                args.append(self.eval_atom())
-                if self.peek() == ("OP", ","):
-                    self.consume(",")
-                    continue
-                break
-        self.consume(")")
-        return args
-
-    def _call_fn(self, fn: str, args: list[Any]) -> Any:
-        if fn == "resource.name.startsWith" and len(args) == 1 and isinstance(args[0], str):
-            return str(self.ctx.get("resource_name") or "").startswith(args[0])
-        if fn == "resource.matchTag" and len(args) == 2 and all(isinstance(a, str) for a in args):
-            tags = self.ctx.get("resource_tags") or {}
-            if not tags and self.ctx.get("tags_unknown"):
-                raise _CelParseError("resource tags unavailable for matchTag evaluation")
-            return tags.get(args[0]) == args[1]
-        if fn == "resource.matchTagId" and len(args) == 2 and all(isinstance(a, str) for a in args):
-            tags = self.ctx.get("resource_tags") or {}
-            if not tags and self.ctx.get("tags_unknown"):
-                raise _CelParseError("resource tags unavailable for matchTagId evaluation")
-            return tags.get(args[0]) == args[1]
-        if fn == "timestamp" and len(args) == 1 and isinstance(args[0], str):
-            try:
-                return _parse_iso_ts(args[0])
-            except ValueError as exc:
-                raise _CelParseError(f"invalid timestamp literal {args[0]!r}") from exc
-        raise _CelParseError(f"unsupported CEL function {fn!r}")
+def _rule_matches_op(rule: FirestoreRule, op: str) -> bool:
+    if op in rule.operations:
+        return True
+    if op in ("get", "list") and "read" in rule.operations:
+        return True
+    if op in ("create", "update", "delete") and "write" in rule.operations:
+        return True
+    return False
 
 
-def evaluate_cel_condition(
-    condition: IamCondition | None,
+def _resolve_resource(env: Environment, resource_id: str | None) -> tuple[Resource | None, str]:
+    if not resource_id:
+        return None, ""
+    res = env.resource(resource_id)
+    if res is not None:
+        return res, res.collection_name or res.id
+    clean = resource_id.strip("/")
+    if "/documents/" in clean:
+        clean = clean.split("/documents/", 1)[1].strip("/")
+    head = clean.split("/", 1)[0]
+    for candidate in env.resources:
+        if candidate.collection_name == head or candidate.id == head or candidate.resource_name == resource_id:
+            return candidate, candidate.collection_name or candidate.id
+    return None, head
+
+
+def _evaluate_rule(
+    rule: FirestoreRule,
+    ident: Identity,
+    claims: dict[str, Any],
+    email_verified: bool,
+    op: str,
     *,
-    resource_name: str,
-    resource_type: str = "",
-    resource_service: str = "",
-    resource_tags: dict[str, str] | None = None,
-    tags_unknown: bool = False,
-    now: datetime | None = None,
-) -> tuple[str, str | None]:
-    """Return ('TRUE'|'FALSE'|'UNKNOWN', reason_if_unknown)."""
-    if condition is None or not condition.expression.strip():
-        return "TRUE", None
-    expr = condition.expression.strip()
-    eff_now = as_utc(now) or utcnow()
-    ctx = {
-        "resource_name": resource_name,
-        "resource_type": resource_type,
-        "resource_service": resource_service,
-        "resource_tags": resource_tags or {},
-        "tags_unknown": tags_unknown,
-    }
-    try:
-        tokens = _tokenize_cel(expr)
-        res = _CelEvaluator(tokens, ctx, eff_now).eval_expr()
-        return ("TRUE" if res else "FALSE"), None
-    except _CelParseError as exc:
-        return "UNKNOWN", f"{exc} in expression {expr!r}"
+    object_name: str | None = None,
+    query_limit: int | None = None,
+    query_where: dict[str, Any] | None = None,
+    document_data: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Return ('ALLOW'|'DENY'|'UNKNOWN', reason)."""
+    if rule.condition_expression and rule.condition_expression.strip():
+        return UNKNOWN, f"Rule {rule.id} contains custom condition '{rule.condition_expression}' outside supported lab ruleset."
 
+    if rule.allow_public:
+        return ALLOW, f"Rule {rule.id} allows unauthenticated public access."
 
-# --------------------------------------------------------------------------- Role & policy matching
+    if rule.require_email_verified and not email_verified:
+        return DENY, f"Rule {rule.id} requires email_verified == true."
 
-def _member_matches(binding: IamBinding, member: str) -> bool:
-    for m in binding.members:
-        if m == member or m in ("allUsers", "allAuthenticatedUsers"):
-            return True
-    return False
+    if rule.require_lab_claim and claims.get("aegistwin_lab") is not True:
+        return DENY, f"Rule {rule.id} requires aegistwin_lab == true custom claim."
 
+    if rule.document_id_pattern:
+        doc_id = (object_name or "").split("/")[-1]
+        if not doc_id and op == "get":
+            return UNKNOWN, f"Rule {rule.id} restricts document IDs to '{rule.document_id_pattern}' and no document ID was supplied."
+        if doc_id and not (fnmatch.fnmatch(doc_id, rule.document_id_pattern) or re.fullmatch(rule.document_id_pattern, doc_id)):
+            return DENY, f"Document '{doc_id}' does not match rule {rule.id} pattern '{rule.document_id_pattern}'."
 
-def _role_grants_permission(
-    role_name: str,
-    permission: str,
-    role_defs: dict[str, RoleDefinition],
-) -> tuple[bool | None, bool]:
-    """Return (granted_or_None_if_role_unknown, is_custom)."""
-    rd = role_defs.get(role_name)
-    if rd is None:
-        return None, role_name.startswith("projects/") or role_name.startswith("organizations/")
-    return permission in rd.included_permissions, rd.custom
+    if rule.document_owner_field:
+        if not document_data or rule.document_owner_field not in document_data:
+            return UNKNOWN, f"Rule {rule.id} checks document field '{rule.document_owner_field}', which requires runtime document context."
+        if str(document_data.get(rule.document_owner_field)) != ident.uid:
+            return DENY, f"Document owner '{document_data.get(rule.document_owner_field)}' != caller UID '{ident.uid}'."
 
+    if rule.query_where_required:
+        qw = query_where or {}
+        for k, expected in rule.query_where_required.items():
+            if qw.get(k) != expected:
+                return DENY, f"Query missing required constraint {k} == {expected!r}."
 
-def _deny_permission_matches(pattern: str, permission: str) -> bool:
-    if pattern == permission:
-        return True
-    if pattern.endswith("/*") and permission.startswith(pattern[:-2].replace("/", ".") + "."):
-        return True
-    if pattern.endswith(".*") and permission.startswith(pattern[:-1]):
-        return True
-    if pattern == "iam.googleapis.com/*.*" and permission.startswith("iam."):
-        return True
-    if pattern == "storage.googleapis.com/*.*" and permission.startswith("storage."):
-        return True
-    if pattern == "run.googleapis.com/*.*" and permission.startswith("run."):
-        return True
-    if pattern == "datastore.googleapis.com/*.*" and permission.startswith("datastore."):
-        return True
-    # Also support canonical v2 resource permission naming "storage.googleapis.com/objects.get"
-    if "/" in pattern:
-        svc, perm = pattern.split("/", 1)
-        svc_short = svc.split(".", 1)[0]
-        canonical = f"{svc_short}.{perm}"
-        if canonical == permission or (perm == "*.*" and permission.startswith(f"{svc_short}.")):
-            return True
-    return False
+    if rule.query_limit_max is not None and op == "list":
+        if query_limit is not None and query_limit > rule.query_limit_max:
+            return DENY, f"Query limit {query_limit} exceeds rule {rule.id} maximum {rule.query_limit_max}."
 
+    if rule.allowed_uids and ident.uid in rule.allowed_uids:
+        return ALLOW, f"UID '{ident.uid}' explicitly allowed by rule {rule.id}."
 
-def _deny_principal_matches(principals: list[str], member: str, email: str) -> bool:
-    sa_v2 = f"principal://iam.googleapis.com/projects/-/serviceAccounts/{email}"
-    for p in principals:
-        if p in ("principalSet://goog/public:all", "principalSet://goog/cloudresourcemanager.googleapis.com/allAuthenticatedUsers", member, sa_v2):
-            return True
-        if email and p.startswith("principal://iam.googleapis.com/") and p.endswith(f"/serviceAccounts/{email}"):
-            return True
-    return False
+    ent_match = bool(rule.allowed_entitlement and rule.allowed_entitlement in ident.allowed_collections)
+    role_val = str(claims.get("role") or "")
+    elevated_val = str(claims.get("elevated_role") or "")
+    role_match = bool(
+        rule.allowed_roles
+        and (role_val in rule.allowed_roles or elevated_val in rule.allowed_roles)
+    )
+    scopes = claims.get("scopes") or []
+    scope_match = bool(rule.allowed_scopes and any(s in scopes for s in rule.allowed_scopes))
 
+    # Mirror deployed `firestore.rules` semantics accurately:
+    # - `customer_records` permits EITHER `entitlementAllows('customer_records')` OR `hasClaimRole('analytics')`.
+    # - `reporting_assets` and `sensitive_documents` strictly require the Firestore entitlement document (`entitlementAllows(...)`).
+    if rule.collection == "customer_records":
+        if ent_match or role_match or scope_match:
+            basis = "entitlement" if ent_match else ("claim role" if role_match else "scope")
+            return ALLOW, f"Rule {rule.id} grants customer_records access via {basis}."
+        return DENY, f"Rule {rule.id} denied: neither customer_records entitlement nor analytics claim present."
 
-def _service_name_for_resource(res: Resource | None, target_identity: Identity | None) -> str:
-    if target_identity is not None:
-        return "iam.googleapis.com"
-    if res is None:
-        return ""
-    return {
-        "GCS_BUCKET": "storage.googleapis.com",
-        "FIRESTORE_DATABASE": "firestore.googleapis.com",
-        "CLOUD_RUN_SERVICE": "run.googleapis.com",
-    }.get(res.type, "")
+    if rule.allowed_entitlement:
+        if ent_match:
+            return ALLOW, f"Rule {rule.id} grants {rule.collection} access via lab_entitlements[{rule.allowed_entitlement!r}]."
+        return DENY, f"Rule {rule.id} requires '{rule.allowed_entitlement}' in lab_entitlements."
 
+    if role_match or scope_match:
+        return ALLOW, f"Rule {rule.id} grants {rule.collection} access via token claims."
 
-def _collect_allow_policies(
-    env: Environment,
-    target_resource: Resource | None,
-    target_identity: Identity | None,
-) -> list[tuple[str, IamPolicy | None, bool]]:
-    """Collect (scope_label, policy, readable) along GCP resource hierarchy + resource/SA policy."""
-    out: list[tuple[str, IamPolicy | None, bool]] = []
-    if env.hierarchy:
-        for lvl in env.hierarchy:
-            out.append((f"{lvl.level_type}:{lvl.resource_name}", lvl.iam_policy, lvl.iam_readable and lvl.ancestry_complete))
-    else:
-        out.append((f"project:{env.project_id}", env.project_iam_policy, env.discovery_complete))
-    if target_resource is not None and target_resource.iam_policy is not None:
-        out.append((f"resource:{target_resource.id}", target_resource.iam_policy, True))
-    if target_identity is not None and target_identity.iam_policy is not None:
-        out.append((f"serviceAccount:{target_identity.id}", target_identity.iam_policy, True))
-    return out
+    return DENY, f"Rule {rule.id} requirements not satisfied."
 
-
-def _collect_deny_policies(env: Environment, target_resource: Resource | None) -> list[tuple[str, DenyPolicy]]:
-    policies: list[tuple[str, DenyPolicy]] = []
-    seen: set[str] = set()
-    for lvl in env.hierarchy:
-        for dp in lvl.deny_policies:
-            if dp.name not in seen:
-                seen.add(dp.name)
-                policies.append((f"{lvl.level_type}:{dp.name}", dp))
-    for dp in env.deny_policies:
-        if dp.name not in seen:
-            seen.add(dp.name)
-            policies.append((f"project:{dp.name}", dp))
-    if target_resource is not None:
-        for dp in target_resource.deny_policies:
-            if dp.name not in seen:
-                seen.add(dp.name)
-                policies.append((f"resource:{dp.name}", dp))
-    return policies
-
-
-def _pab_resource_allowed(pab: PrincipalAccessBoundaryPolicy, resource_full_name: str, project_id: str) -> bool:
-    for rule in pab.rules:
-        if rule.effect != "ALLOW":
-            continue
-        for pat in rule.resources:
-            if pat == "*" or pat == resource_full_name or pat == f"//cloudresourcemanager.googleapis.com/projects/{project_id}":
-                return True
-            if pat.endswith("*") and resource_full_name.startswith(pat[:-1]):
-                return True
-            if pat.endswith(f"/projects/{project_id}") and f"/projects/{project_id}" in resource_full_name:
-                return True
-    return False
-
-
-# --------------------------------------------------------------------------- Main public evaluator
 
 def authorize(
     env: Environment,
@@ -426,9 +211,18 @@ def authorize(
     object_name: str | None = None,
     target_identity_id: str | None = None,
     now: datetime | None = None,
+    token_claims: dict[str, Any] | None = None,
+    token_auth_time: int | None = None,
+    token_expires_at: datetime | None = None,
+    email_verified: bool | None = None,
+    query_limit: int | None = None,
+    query_where: dict[str, Any] | None = None,
+    document_data: dict[str, Any] | None = None,
+    session: AuthSession | None = None,
 ) -> Decision:
-    """Evaluate a GCP authorization query with tri-state output: ALLOW | DENY | UNKNOWN."""
-    ident = env.identity(principal_id) or env.identity_by_email(principal_id)
+    """Evaluate a Firebase Spark authorization query with tri-state output: ALLOW | DENY | UNKNOWN."""
+    now_dt = _as_utc(now) or datetime.now(timezone.utc)
+    ident = env.identity(principal_id) or env.identity_by_email(principal_id) or env.identity_by_uid(principal_id)
     if ident is None:
         return Decision(
             decision=UNKNOWN,
@@ -436,190 +230,231 @@ def authorize(
             principal=principal_id,
             permission=permission,
             resource=target_identity_id or resource_id or "",
-            uncertainty_reasons=[f"Principal {principal_id!r} was not discovered in environment."],
-            reasoning=[f"Principal {principal_id!r} absent from twin."],
+            uncertainty_reasons=[f"Principal {principal_id!r} was not discovered in Firebase Auth lab inventory."],
+            reasoning=[f"Principal {principal_id!r} is absent from the digital twin."],
         )
 
     target_identity = env.identity(target_identity_id) if target_identity_id else None
-    target_resource = env.resource(resource_id) if resource_id and not target_identity_id else None
+    target_resource, col_name = _resolve_resource(env, resource_id if not target_identity_id else None)
     if resource_id and resource_id.startswith("sa:") and target_identity is None:
         target_identity = env.identity(resource_id[3:])
-    elif resource_id and target_identity is None and target_resource is None:
-        target_identity = env.identity(resource_id)
 
-    target_label = target_identity.id if target_identity else (target_resource.id if target_resource else (resource_id or env.project_id))
-    full_res_name = (
-        target_identity.resource_name
+    target_label = (
+        target_identity.id
         if target_identity
-        else (
-            f"{target_resource.resource_name}/objects/{object_name}"
-            if (target_resource and target_resource.type == "GCS_BUCKET" and object_name)
-            else (target_resource.resource_name if target_resource else f"//cloudresourcemanager.googleapis.com/projects/{env.project_id}")
-        )
+        else (target_resource.id if target_resource else (col_name or resource_id or env.project_id))
     )
-    res_type = "iam.googleapis.com/ServiceAccount" if target_identity else (target_resource.type if target_resource else "Project")
-    res_service = _service_name_for_resource(target_resource, target_identity)
-    res_tags = target_resource.tags if target_resource else target_identity.labels if target_identity else {}
-
     dec = Decision(principal=ident.id, permission=permission, resource=target_label)
 
-    # 1. Service account disabled check
+    # Global discovery / ruleset uncertainty
+    if env.guardrail_visibility == "unavailable" or env.discovery_status == "failed":
+        dec.decision = UNKNOWN
+        dec.reason_code = "guardrail_visibility_unavailable"
+        dec.uncertainty_reasons = env.authorization_uncertainty() or [
+            "Firestore Security Rules or entitlement visibility is unavailable."
+        ]
+        dec.reasoning.append("Cannot establish deterministic authorization without rules/entitlement state.")
+        return dec
+
+    # Resolve token context (session claims vs authoritative identity claims)
+    eff_claims = dict(session.claims_snapshot) if session is not None else dict(token_claims if token_claims is not None else ident.custom_claims)
+    eff_email_verified = ident.email_verified if email_verified is None else email_verified
+    eff_auth_time = session.auth_time if (session is not None and session.auth_time) else token_auth_time
+    eff_expires = _as_utc(session.expires_at if session is not None else token_expires_at)
+
+    # 1. Disabled Firebase user check
     if ident.disabled:
         dec.decision = DENY
         dec.reason_code = "disabled_identity"
-        dec.reasoning.append(f"Service account {ident.email} is disabled.")
+        dec.deny_policies_evaluated.append(f"firebase_auth:disabled:{ident.id}")
+        dec.reasoning.append(f"Firebase user {ident.email} is disabled.")
         return dec
 
-    # If target of impersonation is disabled, minting tokens for it fails
-    if target_identity is not None and target_identity.disabled and permission.startswith("iam.serviceAccounts."):
+    # 2. Admin-only collections are unconditionally denied to Firebase client requests
+    if col_name in ADMIN_ONLY_COLLECTIONS:
         dec.decision = DENY
-        dec.reason_code = "disabled_target_identity"
-        dec.reasoning.append(f"Target service account {target_identity.email} is disabled; impersonation denied.")
+        dec.reason_code = "admin_collection_denied"
+        dec.deny_policies_evaluated.append(f"firestore_rules:admin_deny:{col_name}")
+        dec.reasoning.append(f"Collection '{col_name}' is administrative control state and always denied to clients.")
         return dec
 
-    role_defs = {**builtin_role_definitions(), **env.role_definitions}
-    member = ident.member
-
-    # 2. Check IAM Deny v2 policies first (explicit deny beats allow bindings)
-    for label, dp in _collect_deny_policies(env, target_resource):
-        dec.deny_policies_evaluated.append(label)
-        for rule in dp.rules:
-            if not _deny_principal_matches(rule.denied_principals, member, ident.email):
-                continue
-            if _deny_principal_matches(rule.exception_principals, member, ident.email):
-                continue
-            perm_hit = any(_deny_permission_matches(pat, permission) for pat in rule.denied_permissions)
-            perm_exc = any(_deny_permission_matches(pat, permission) for pat in rule.exception_permissions)
-            if not perm_hit or perm_exc:
-                continue
-            cond_state, cond_err = evaluate_cel_condition(
-                rule.denial_condition,
-                resource_name=full_res_name,
-                resource_type=res_type,
-                resource_service=res_service,
-                resource_tags=res_tags,
-                now=now,
-            )
-            if cond_state == "TRUE":
-                dec.decision = DENY
-                dec.reason_code = "explicit_deny_policy"
-                dec.reasoning.append(f"Explicitly denied by IAM Deny policy {dp.name}.")
-                return dec
-            if cond_state == "UNKNOWN":
-                dec.unsupported_conditions.append(cond_err or "unknown deny condition")
-                dec.uncertainty_reasons.append(f"Deny policy {dp.name} condition cannot be evaluated cleanly: {cond_err}")
-
-    # 3. Check Principal Access Boundary (PAB) policies
-    applicable_pabs = [pab for pab in env.pab_policies if member in pab.applicable_members or ident.email in pab.applicable_members]
-    dec.pab_policies_evaluated.extend(pab.name for pab in applicable_pabs)
-    # Applicable PABs are additive: any one can make a resource eligible.
-    if applicable_pabs and not any(_pab_resource_allowed(pab, full_res_name, env.project_id) for pab in applicable_pabs):
-        dec.decision = DENY
-        dec.reason_code = "pab_restricted"
-        dec.reasoning.append("Resource is outside every applicable Principal Access Boundary policy.")
-        return dec
-
-    # 4. Organization constraint applicability
-    if env.ancestry_status == "standalone_no_org":
-        dec.org_constraints_evaluated.append("NOT_APPLICABLE (standalone project, no org parent)")
-    else:
-        for oc in env.org_policies:
-            dec.org_constraints_evaluated.append(oc.constraint)
-            if oc.constraint in ("constraints/iam.disableServiceAccountCreation", "constraints/iam.disableServiceAccountKeyCreation") and oc.enforced:
-                dec.reasoning.append(f"Org policy {oc.constraint} is configuration-level and does not grant/revoke {permission}.")
-
-    allow_matched = False
-    unknown_binding = False
-
-    # 5. Service-specific authorization guardrails
-    if target_resource is not None and target_resource.type == "GCS_BUCKET":
-        if not target_resource.uniform_bucket_level_access:
-            unknown_binding = True
-            dec.uncertainty_reasons.append(
-                f"Bucket {target_resource.name} has Uniform Bucket-Level Access disabled; legacy object ACLs cannot be ignored."
-            )
-        if member in ("allUsers", "allAuthenticatedUsers") and target_resource.public_access_prevention == "enforced":
+    # 3. Token expiry / revoked status check when evaluating a concrete token/session
+    if session is not None:
+        if session.status == "EXPIRED" or (eff_expires is not None and now_dt >= eff_expires):
             dec.decision = DENY
-            dec.reason_code = "public_access_prevented"
-            dec.reasoning.append("Cloud Storage publicAccessPrevention=enforced blocks public principals.")
+            dec.reason_code = "token_expired"
+            dec.deny_policies_evaluated.append(f"firebase_token:expired:{session.id}")
+            dec.reasoning.append(f"Firebase ID token session {session.id} is expired.")
+            return dec
+        if session.status in ("REVOKED", "CONTAINED"):
+            dec.decision = DENY
+            dec.reason_code = "session_revoked"
+            dec.deny_policies_evaluated.append(f"session_control:status:{session.id}")
+            dec.reasoning.append(f"Session {session.id} was restricted ({session.status}).")
+            return dec
+    elif eff_expires is not None and now_dt >= eff_expires:
+        dec.decision = DENY
+        dec.reason_code = "token_expired"
+        dec.deny_policies_evaluated.append("firebase_token:expired")
+        dec.reasoning.append("Firebase ID token has expired.")
+        return dec
+
+    # 4. Session controls check (mirrors `isSessionAllowed()` in `firestore.rules`)
+    dec.deny_policies_evaluated.append(f"session_controls/{ident.uid or ident.id}")
+    if ident.block_elevated_claims and eff_claims.get("elevated_role") is not None:
+        dec.decision = DENY
+        dec.reason_code = "session_elevated_claims_blocked"
+        dec.reasoning.append(
+            f"session_controls.block_elevated_claims=true rejects token carrying elevated_role={eff_claims.get('elevated_role')!r}."
+        )
+        return dec
+
+    if ident.session_min_auth_time > 0:
+        if eff_auth_time is not None and eff_auth_time < ident.session_min_auth_time:
+            dec.decision = DENY
+            dec.reason_code = "session_restricted_min_auth_time"
+            dec.reasoning.append(
+                f"Token auth_time ({eff_auth_time}) precedes session_controls.min_auth_time ({ident.session_min_auth_time})."
+            )
+            return dec
+        if eff_auth_time is None and int(now_dt.timestamp()) < ident.session_min_auth_time:
+            dec.decision = DENY
+            dec.reason_code = "session_restricted_min_auth_time"
+            dec.reasoning.append("Current time precedes session_controls.min_auth_time.")
             return dec
 
-    if target_resource is not None and target_resource.type == "CLOUD_RUN_SERVICE" and permission == "run.routes.invoke":
-        if not target_resource.invoker_iam_checked:
-            unknown_binding = True
-            dec.uncertainty_reasons.append(
-                f"Cloud Run service {target_resource.name} does not enforce Invoker IAM check (unauthenticated exposure risk)."
-            )
+    # 5. Privilege escalation / residual elevated claim edge evaluation (used by Twin & Attack Analysis)
+    if permission in (
+        "firebase.auth.assumeElevatedRole",
+        "firebase.auth.mintElevatedToken",
+        "iam.serviceAccounts.getAccessToken",
+        "iam.serviceAccounts.getOpenIdToken",
+    ):
+        elevated_role = str(eff_claims.get("elevated_role") or "")
+        target_match = target_identity is None or target_identity.id == elevated_role
+        if elevated_role and target_match and not ident.block_elevated_claims:
+            dec.decision = ALLOW
+            dec.reason_code = "elevated_custom_claim"
+            dec.applicable_roles.append({"role": elevated_role, "via": "custom_claims.elevated_role"})
+            dec.matched_bindings.append(f"firebase_auth:{ident.id}:elevated_role={elevated_role}")
+            dec.reasoning.append(f"{ident.email} holds custom claim elevated_role={elevated_role!r}.")
+            return dec
+        dec.decision = DENY
+        dec.reason_code = "no_elevated_claim"
+        dec.reasoning.append(f"{ident.email} holds no active elevated custom claim.")
+        return dec
 
-    if target_resource is not None and target_resource.type == "FIRESTORE_DATABASE":
-        dec.reasoning.append("Firestore evaluated using server-side database/project IAM (Security Rules do not restrict Admin SDK access).")
-
-    # 6. Collect & evaluate IAM Allow policies across hierarchy + resource/SA
-    for scope_label, policy, readable in _collect_allow_policies(env, target_resource, target_identity):
-        if not readable:
-            unknown_binding = True
-            dec.uncertainty_reasons.append(f"IAM policy at {scope_label} unreadable or hierarchy incomplete.")
-            continue
-        if policy is None:
-            continue
-        for binding in policy.bindings:
-            if not _member_matches(binding, member):
-                continue
-            # Explicit IAM rule check: actAs must NOT satisfy impersonation token permissions
-            if permission in ("iam.serviceAccounts.getAccessToken", "iam.serviceAccounts.getOpenIdToken") and binding.role == "roles/iam.serviceAccountUser":
-                dec.reasoning.append("roles/iam.serviceAccountUser (actAs) does not permit minting tokens.")
-                continue
-            granted, is_custom = _role_grants_permission(binding.role, permission, role_defs)
-            if granted is None:
-                unknown_binding = True
-                dec.uncertainty_reasons.append(f"Role {binding.role} permission expansion unavailable.")
-                continue
-            if not granted:
-                continue
-            cond_state, cond_err = evaluate_cel_condition(
-                binding.condition,
-                resource_name=full_res_name,
-                resource_type=res_type,
-                resource_service=res_service,
-                resource_tags=res_tags,
-                now=now,
-            )
-            if cond_state == "TRUE":
-                allow_matched = True
-                dec.applicable_roles.append({"role": binding.role, "resource_scope": scope_label, "custom": is_custom})
-                dec.matched_bindings.append(f"{scope_label}:{binding.role}")
-                dec.reasoning.append(f"{binding.role} at {scope_label} grants {permission}.")
-            elif cond_state == "UNKNOWN":
-                unknown_binding = True
-                dec.unsupported_conditions.append(cond_err or "unsupported binding condition")
-                dec.uncertainty_reasons.append(f"Conditional binding {binding.role} on {scope_label} could not be evaluated: {cond_err}")
-
-    # 7. Discovery / Guardrail uncertainty check before finalizing ALLOW
-    if not env.discovery_complete or env.discovery_status in ("partial", "failed", "unknown"):
-        dec.uncertainty_reasons.append(f"Discovery status is {env.discovery_status}; missing bindings or deny policies possible.")
-
-    if env.guardrail_visibility in ("unavailable", "partial", "unknown"):
-        dec.uncertainty_reasons.append("Applicable deny or ancestor policy visibility is incomplete.")
-
-    if dec.uncertainty_reasons or unknown_binding:
-        # In GCP, if an explicit deny rule condition was UNKNOWN OR an applicable guardrail/role expansion was unknown,
-        # we preserve UNKNOWN rather than assuming unconditional ALLOW (or assuming absence of deny).
-        if allow_matched and not dec.unsupported_conditions and not unknown_binding and env.guardrail_visibility != "unavailable":
-            # Only non-blocking advisory (e.g. UBLA disabled could add more access, not remove existing binding, wait - UBLA warning stays uncertain if requested)
-            pass
-        if unknown_binding or dec.unsupported_conditions or env.guardrail_visibility in ("unavailable", "partial", "unknown") or not env.discovery_complete or env.discovery_status != "complete":
-            dec.decision = UNKNOWN
-            dec.reason_code = "unsupported_condition" if dec.unsupported_conditions else "incomplete_discovery"
+    # 6. Local Document Service authorization evaluation
+    if (target_resource and target_resource.type == "LOCAL_DOCUMENT_SERVICE") or permission.startswith("document_service.") or permission == "run.routes.invoke":
+        ds_policy = env.document_service_policy
+        dec.pab_policies_evaluated.append("local_document_service_policy")
+        if ds_policy.require_firebase_id_token and eff_claims.get("aegistwin_lab") is not True:
+            dec.decision = DENY
+            dec.reason_code = "document_service_missing_lab_token"
+            dec.reasoning.append("Document Service requires verified Firebase lab ID token.")
+            return dec
+        revoked_before = ds_policy.revoked_before_by_uid.get(ident.uid, 0)
+        if revoked_before and eff_auth_time is not None and eff_auth_time < revoked_before:
+            dec.decision = DENY
+            dec.reason_code = "document_service_session_revoked"
+            dec.reasoning.append("Token rejected by Document Service session revocation watermark.")
             return dec
 
-    if allow_matched:
-        dec.decision = ALLOW
-        dec.reason_code = "allowed_by_iam_binding"
+        scopes = eff_claims.get("scopes") or []
+        role_val = str(eff_claims.get("role") or "")
+        has_caller_claim = (
+            (role_val in ds_policy.allowed_roles)
+            or (ds_policy.required_scope and ds_policy.required_scope in scopes)
+        )
+        # Authoritative Document Service access is gated by lab_entitlements.document_service_invoke;
+        # revoking document_service_invoke immediately denies future requests even for callers carrying caller claims.
+        if ident.document_service_invoke:
+            dec.decision = ALLOW
+            dec.reason_code = "document_service_entitlement_allowed"
+            dec.matched_bindings.append(f"lab_entitlements:{ident.id}:document_service_invoke")
+            dec.applicable_roles.append(
+                {
+                    "role": role_val or "document_service_invoke",
+                    "via": "lab_entitlements.document_service_invoke"
+                    if has_caller_claim
+                    else "lab_entitlements.document_service_invoke (excessive)",
+                }
+            )
+            dec.reasoning.append(
+                f"Local Document Service authorizes {ident.email} via lab_entitlements.document_service_invoke."
+            )
+            return dec
+
+        dec.decision = DENY
+        dec.reason_code = "document_service_unauthorized"
+        dec.reasoning.append(
+            f"Local Document Service denied {ident.email}: lab_entitlements.document_service_invoke is false."
+        )
+        return dec
+
+    # 7. Cloud Firestore Security Rules evaluation
+    if target_resource is None and not col_name:
+        dec.decision = UNKNOWN
+        dec.reason_code = "unknown_resource"
+        dec.uncertainty_reasons.append(f"Resource {resource_id!r} was not found in the Firebase digital twin.")
+        dec.reasoning.append(f"Target resource {resource_id!r} is unknown.")
+        return dec
+
+    op = _OP_ALIASES.get(permission, permission)
+    rules_policy = env.security_rules
+    matching_rules = [
+        r for r in rules_policy.rules
+        if r.collection in (col_name, "*") and _rule_matches_op(r, op)
+    ]
+
+    dec.org_constraints_evaluated.append(f"firestore_rules:{rules_policy.ruleset_name or 'default'}")
+    deny_reasons: list[str] = []
+    unknown_reasons: list[str] = []
+
+    for rule in matching_rules:
+        outcome, reason = _evaluate_rule(
+            rule,
+            ident,
+            eff_claims,
+            eff_email_verified,
+            op,
+            object_name=object_name,
+            query_limit=query_limit,
+            query_where=query_where,
+            document_data=document_data,
+        )
+        if outcome == ALLOW:
+            dec.decision = ALLOW
+            dec.reason_code = "firestore_rule_allow"
+            dec.matched_bindings.append(f"rule:{rule.id}")
+            dec.applicable_roles.append(
+                {
+                    "rule": rule.id,
+                    "collection": rule.collection,
+                    "entitlement": rule.allowed_entitlement,
+                    "claims_role": eff_claims.get("elevated_role") or eff_claims.get("role"),
+                }
+            )
+            dec.reasoning.append(reason)
+            return dec
+        if outcome == UNKNOWN:
+            dec.unsupported_conditions.append(rule.condition_expression or rule.id)
+            unknown_reasons.append(reason)
+        else:
+            deny_reasons.append(reason)
+
+    if unknown_reasons or rules_policy.unparsed_statements:
+        dec.decision = UNKNOWN
+        dec.reason_code = "unsupported_firestore_rule"
+        dec.uncertainty_reasons = unknown_reasons + [
+            f"Unparsed Security Rules statement: {st}" for st in rules_policy.unparsed_statements
+        ]
+        dec.reasoning.extend(dec.uncertainty_reasons)
         return dec
 
     dec.decision = DENY
-    dec.reason_code = "implicit_deny_no_binding"
-    dec.reasoning.append(f"No applicable IAM binding grants {permission} to {ident.email} on {target_label}.")
+    dec.reason_code = "default_deny_no_matching_rule" if not deny_reasons else "firestore_rule_requirements_unmet"
+    dec.reasoning.extend(deny_reasons or [f"No Firestore Security Rule allows {op} on '{col_name}' for {ident.email}."])
     return dec
 
 
@@ -631,25 +466,20 @@ def authorize_any(
     *,
     object_names: list[str] | None = None,
     now: datetime | None = None,
-) -> tuple[str, list[str], list[str], Decision | None]:
-    """Evaluate ALLOW if any target object/resource is allowed; else UNKNOWN if uncertain; else DENY."""
-    targets = object_names if object_names else [None]
-    allowed_targets: list[str] = []
-    bindings: list[str] = []
-    any_unknown = False
-    last_dec: Decision | None = None
+    session: AuthSession | None = None,
+) -> Decision:
+    """Evaluate across object/document targets in a Firestore collection:
+    ALLOW if any is ALLOW; else UNKNOWN if any is UNKNOWN; else DENY.
+    """
     res = env.resource(resource_id)
+    targets = object_names or ([d for d in res.document_ids] if (res and res.document_ids) else [None])
+    first_unknown: Decision | None = None
+    last_deny: Decision | None = None
     for obj in targets:
-        d = authorize(env, principal_id, permission, resource_id, object_name=obj, now=now)
-        last_dec = d
+        d = authorize(env, principal_id, permission, resource_id, object_name=obj, now=now, session=session)
         if d.decision == ALLOW:
-            allowed_targets.append(f"gs://{res.name}/{obj}" if (res and res.type == "GCS_BUCKET" and obj) else (res.resource_name if res else resource_id))
-            bindings.extend(d.matched_bindings)
-        elif d.decision == UNKNOWN:
-            any_unknown = True
-            bindings.extend(d.uncertainty_reasons)
-    if allowed_targets:
-        return ALLOW, sorted(set(bindings)), allowed_targets, last_dec
-    if any_unknown:
-        return UNKNOWN, sorted(set(bindings)), [], last_dec
-    return DENY, sorted(set(bindings)), [], last_dec
+            return d
+        if d.decision == UNKNOWN and first_unknown is None:
+            first_unknown = d
+        last_deny = d
+    return first_unknown or last_deny or authorize(env, principal_id, permission, resource_id, now=now, session=session)

@@ -34,7 +34,7 @@ def _env_payload(env):
 
 @router.get("/monitoring/health")
 def monitoring_health(detailed: bool = Query(False)):
-    """Read-only check of the event pipeline (Cloud Logging sink, Data Access audit logs, Pub/Sub backlog) in Live GCP mode."""
+    """Read-only check of the Firebase telemetry pipeline (cloud responses + local Document Service) in Live Firebase mode."""
     import inspect
 
     rt = get_runtime()
@@ -45,8 +45,7 @@ def monitoring_health(detailed: bool = Query(False)):
         out = dict(out)
         out["listener_runtime"] = {
             "event_poll_enabled": bool(rt.settings.event_poll_enabled),
-            "pubsub_consumer_active": rt.consumer is not None,
-            "cloud_logging_poller_active": getattr(rt, "log_poller", None) is not None,
+            "telemetry_collector_active": rt.consumer is not None,
             **dict(rt.monitor),
         }
     return out
@@ -54,11 +53,11 @@ def monitoring_health(detailed: bool = Query(False)):
 
 @router.post("/monitoring/guardrail-sweep")
 def guardrail_sweep():
-    """Live GCP mode: cross-check lab permissions with GCP Policy Troubleshooter and organization constraints."""
+    """Cross-check modelled Firebase user permissions across Security Rules and local Document Service."""
     rt = get_runtime()
     out = inc.guardrail_sweep(rt, rt.environment(fresh=True))
     if any(r.get("allowed_by_org") is False or r.get("oracle_decision") == "DENY" for r in out.get("results", [])):
-        rt.environment(fresh=True)  # re-apply learned constraints to the cached environment
+        rt.environment(fresh=True)
     return out
 
 

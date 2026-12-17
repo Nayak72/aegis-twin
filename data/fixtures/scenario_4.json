@@ -2,36 +2,18 @@
   "id": "abnormal_data_collection",
   "number": 4,
   "title": "Abnormal legitimate data collection",
-  "description": "The authorized Document Caller identity performs an abnormal burst of private Cloud Run invocations without any IAM deviation. Full containment disrupts the 80%-weighted Document Service.",
+  "description": "The authorized Document Service caller performs a bounded suspicious burst of legitimate Document Service requests beyond its normal rate profile. No authorization configuration change occurred beforehand; containment disrupts the 80%-weighted Document Service while preserving the 20%-weighted Reporting Service.",
   "affected_identity": "document-caller",
-  "critical_targets": [
-    "sensitive-bucket",
-    "firestore-db"
-  ],
-  "expected_result": "Suspicious collection path is contained, with measured 80% business-service disruption on the Document Service path.",
+  "critical_targets": ["customer-records", "sensitive-documents"],
+  "expected_result": "Suspending Document Service access for document-caller eliminates bulk collection exposure (R=100%, measured business disruption ~80% Document Service impacted while Reporting Service stays operational).",
   "setup_operations": [],
   "events_file": "scenario_4_events.json",
   "controlled_activity": [
     {
       "identity": "document-caller",
-      "call": "cloud_run_invoke",
-      "customer_ids": [
-        "CUST001",
-        "CUST002",
-        "CUST003",
-        "CUST004",
-        "CUST005",
-        "CUST006",
-        "CUST007",
-        "CUST008",
-        "CUST009",
-        "CUST010",
-        "CUST001",
-        "CUST002",
-        "CUST003",
-        "CUST004",
-        "CUST005"
-      ]
+      "call": "document_service_process_burst",
+      "resource": "document-service",
+      "customer_ids": ["CUST001", "CUST002", "CUST003", "CUST004", "CUST005", "CUST001", "CUST002", "CUST003"]
     }
   ],
   "expected_evidence_categories": [
@@ -39,5 +21,5 @@
     "unexpected_identity_behavior",
     "critical_data_access"
   ],
-  "reset_requirements": "Restore Document Caller IAM access or re-enable SA to restore 100% baseline service availability."
+  "reset_requirements": "Restore document_service_invoke=true and clear session restrictions on document-caller so Document Service returns operational."
 }

@@ -1,12 +1,12 @@
-"""Controlled GCP scenario definitions, preview, activation, and offline fixture replay."""
+"""Controlled Firebase Spark scenario definitions, preview, activation, and offline fixture replay."""
 from __future__ import annotations
 
+from collections import Counter
 import contextvars
+from datetime import datetime, timedelta
 import json
 import sys
 import uuid
-from collections import Counter
-from datetime import datetime, timedelta
 
 _intent_owner_var: contextvars.ContextVar[tuple[str | None, int]] = contextvars.ContextVar(
     "aegistwin_intent_owner", default=(None, 0)
@@ -25,7 +25,6 @@ from ..config import DATA_DIR, REPO_ROOT
 from ..core.changes import describe_op, environment_revision, results_match_operations
 from ..core.lab_model import utcnow
 from ..core.safety import SafetyError, approval_expiry, validate_ops, validate_project
-from ..core.threat_intelligence import credential_ref
 from ..database import session_scope
 from ..errors import ServiceError, bad_request, conflict, not_found
 from ..schemas import ChangeOp, ScenarioRunRequest
@@ -35,14 +34,14 @@ from .runtime import Runtime
 DATASETS = {"normal": "normal_events.json", **{f"scenario_{i}": f"scenario_{i}_events.json" for i in range(1, 5)}}
 ACTIVITY_IDENTITIES = {"reports": "reports", "document-caller": "document-caller"}
 ACTIVITY_RECOVERY = {
-    "NO_TEST_CREDENTIALS": "Configure impersonation credentials for {principal} and reset before re-running.",
-    "SA_DISABLED": "Controlled service account {principal} is disabled; run Lab Reset with re-enable SAs when safe.",
-    "ACCESS_DENIED": "GCP denied the scenario activity even after IAM propagation retries; reset and verify baseline.",
-    "AUTHENTICATION_FAILED": "Cloud Run / GCP token authentication failed (401); check OIDC audience and ADC setup.",
-    "CREDENTIAL_EXPIRED": "Temporary credential expired; reset the lab and re-run.",
-    "NETWORK_ERROR": "Network error calling GCP endpoint; inspect connectivity and re-run.",
-    "THROTTLED": "GCP quota/rate limit reached (429); wait briefly and re-run.",
-    "MISSING_RESOURCE": "Lab resource missing; verify Terraform deployment before re-running.",
+    "NO_TEST_CREDENTIALS": "Retained ID token missing or synthetic user password unset. Run setup_firebase.py and Lab Reset.",
+    "USER_DISABLED": "Controlled Firebase user {principal} is disabled; run Lab Reset.",
+    "ACCESS_DENIED": "Firebase Security Rules or local Document Service denied the request; reset and verify baseline.",
+    "AUTHENTICATION_FAILED": "Firebase ID token authentication failed (401); check WEB_API_KEY and user setup.",
+    "CREDENTIAL_EXPIRED": "Temporary Firebase ID token expired; reset and re-run.",
+    "NETWORK_ERROR": "Network error calling Firebase / local Document Service endpoint.",
+    "THROTTLED": "Spark quota or daily run limit reached; inspect Spark quota banner.",
+    "MISSING_RESOURCE": "Synthetic Firestore document missing; run scripts/setup_firebase.py.",
 }
 
 
@@ -59,12 +58,15 @@ def live_preconditions(rt: Runtime, sc: dict) -> list[dict]:
         checks.append(validate_project(rt.adapter))
     except SafetyError as exc:
         checks.append({"check": "operator identity", "status": "FAIL", "detail": str(exc)})
-    binding = getattr(rt.adapter, "test_identity_binding", None)
     for principal in required_principals(sc):
-        if binding is None:
-            continue
-        b = binding(principal, refresh=True)
-        checks.append({"check": f"test identity {principal}", "status": b["status"], "detail": b["detail"]})
+        has_pw = bool(rt.settings.password_for(principal))
+        checks.append(
+            {
+                "check": f"synthetic identity {principal}",
+                "status": "PASS" if has_pw else "FAIL",
+                "detail": f"Credentials configured for {rt.lab.identity_email(principal)}" if has_pw else f"Missing password for {principal}",
+            }
+        )
     return checks
 
 
@@ -78,38 +80,60 @@ def expected_activity_specs(sc: dict) -> list[dict]:
             raise ValueError("controlled_activity has an unknown identity")
         call = step.get("call")
         actor = ACTIVITY_IDENTITIES[step["identity"]]
-        if call == "gcs_get_object":
-            values, label = step.get("keys"), "storage.objects.get {}"
-            source, op_name, op_actor = "storage.googleapis.com", "storage.objects.get", actor
-        elif call == "cloud_run_invoke":
-            values, label = step.get("customer_ids"), "run.routes.invoke {}"
-            source, op_name, op_actor = "document_service", "run.routes.invoke", actor
-        elif call == "impersonate_then_firestore_get":
-            if step.get("target_sa") != "analytics":
-                raise ValueError("controlled target_sa must be analytics")
-            values, label = step.get("customer_ids"), "GetDocument {} (impersonated)"
+        if call == "firestore_get_document":
+            for key in step.get("keys") or []:
+                expected.append(
+                    {
+                        "step": f"firestore.get {key}",
+                        "service_name": "firestore.googleapis.com",
+                        "operation": "firestore.documents.get",
+                        "actor_identity": actor,
+                    }
+                )
+        elif call == "sign_in_and_retain_token":
+            target_role = step.get("target_role") or "analytics"
             expected.append(
                 {
-                    "step": "GenerateAccessToken analytics",
-                    "service_name": "iamcredentials.googleapis.com",
-                    "operation": "iam.serviceAccounts.getAccessToken",
+                    "step": f"firebase.auth.signInWithPassword ({actor} role={target_role})",
+                    "service_name": "identitytoolkit.googleapis.com",
+                    "operation": "firebase.auth.signInWithPassword",
                     "actor_identity": actor,
                 }
             )
-            source, op_name, op_actor = "firestore.googleapis.com", "datastore.entities.get", step["target_sa"]
+        elif call == "firestore_get_with_retained_token":
+            for key in step.get("keys") or []:
+                expected.append(
+                    {
+                        "step": f"retained_token.firestore.get {key}",
+                        "service_name": "firestore.googleapis.com",
+                        "operation": "firestore.documents.get",
+                        "actor_identity": actor,
+                    }
+                )
+        elif call == "document_service_process":
+            cust_id = step.get("customer_id") or "CUST001"
+            expected.append(
+                {
+                    "step": f"document_service.process {cust_id}",
+                    "service_name": "document_service",
+                    "operation": "document_service.process",
+                    "actor_identity": actor,
+                }
+            )
+        elif call == "document_service_process_burst":
+            for cust_id in step.get("customer_ids") or []:
+                expected.append(
+                    {
+                        "step": f"document_service.process {cust_id}",
+                        "service_name": "document_service",
+                        "operation": "document_service.process",
+                        "actor_identity": actor,
+                    }
+                )
         else:
             raise ValueError(f"unsupported controlled_activity call {call!r}")
-        if not isinstance(values, list) or not values:
-            raise ValueError("controlled_activity step has no targets")
-        expected.extend(
-            {"step": label.format(val), "service_name": source, "operation": op_name, "actor_identity": op_actor}
-            for val in values
-        )
-    by_label = {}
-    for item in expected:
-        prior = by_label.setdefault(item["step"], item)
-        if prior != item:
-            raise ValueError("controlled_activity contains duplicate step labels")
+    if not expected:
+        raise ValueError("controlled_activity produced zero expected steps")
     return expected
 
 
@@ -198,9 +222,9 @@ def preview(rt: Runtime, scenario_id: str) -> dict:
         "environment_revision": revision,
         "requires_approval": not rt.settings.is_fixture,
         "dry_run": rt.settings.dry_run and not rt.settings.is_fixture,
-        "warning": "Applies a deliberately risky, lab-only IAM change to synthetic GCP resources."
+        "warning": "Applies a controlled authorization deviation to synthetic Firebase lab resources."
         if ops
-        else "No IAM change; runs bounded controlled activity only.",
+        else "No authorization configuration change; executes bounded controlled activity only.",
     }
 
 
@@ -212,25 +236,26 @@ def render_dataset(rt: Runtime, dataset: str, run_id: str | None = None) -> tupl
     now = utcnow()
     max_off = max(r["_offset_seconds"] for r in raw["records"])
     base = now - timedelta(seconds=max_off + 5)
-    text = json.dumps(raw["records"]).replace("imp-fx-token-01", f"imp-{run[:8]}-01")
+    text = json.dumps(raw["records"]).replace("cred:fx-elevated-sess-01", f"cred:fx-{run[:8]}-01")
     records = rt.lab.render(json.loads(text))
-    for rec in records:
+    for idx, rec in enumerate(records):
         off = rec.pop("_offset_seconds")
         ts = (base + timedelta(seconds=off)).strftime("%Y-%m-%dT%H:%M:%SZ")
         rec["timestamp"] = ts
-        proto = rec.get("protoPayload") or {}
-        resp = proto.get("response") or {}
-        if str(resp.get("expireTime", "")).startswith("OFFSET+"):
-            resp["expireTime"] = (base + timedelta(seconds=int(resp["expireTime"][7:]))).strftime("%Y-%m-%dT%H:%M:%SZ")
-        rec["insertId"] = f"{rec.get('insertId', 'fx')}-r{run}"
+        rec["request_timestamp"] = ts
+        rec["response_timestamp"] = ts
+        rec["event_id"] = f"{dataset}-{run}-{idx:03d}"
+        rec["project_id"] = rt.lab.project_id
         rec["_aegis_exercise"] = f"run-{run}"
+        if "token_expires_at" not in rec and rec.get("issued_credential_ref"):
+            rec["token_expires_at"] = (base + timedelta(seconds=off + 3600)).strftime("%Y-%m-%dT%H:%M:%SZ")
     return records, {"run_id": run, "base_time": base.isoformat(), "labels": raw.get("labels", {}), "description": raw.get("description")}
 
 
 def replay(rt: Runtime, dataset: str) -> dict:
-    """Offline prerecorded dataset replay (strictly rejected in Live GCP mode)."""
+    """Offline prerecorded dataset replay (strictly blocked in Live Firebase mode)."""
     if not rt.settings.is_fixture:
-        raise conflict("replay_disallowed_live_gcp", "Synthetic dataset replay is blocked in Live GCP mode.")
+        raise conflict("replay_disallowed_live_firebase", "Synthetic dataset replay is blocked in Live Firebase mode.")
     records, meta = render_dataset(rt, dataset)
     result = inc.ingest_records(rt, records, "fixture")
     return {"dataset": dataset, "data_source": "fixture", **meta, **result}
@@ -244,7 +269,7 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest, run_id: str | No
         env = rt.environment(fresh=True)
         if not rt.settings.is_fixture and not preconsumed:
             if not (req.operation_token and req.approved_by and req.acknowledge):
-                raise bad_request("approval_required", "Live GCP requires a previewed operation token, approved_by, and acknowledge.")
+                raise bad_request("approval_required", "Live Firebase requires an approved authorization token.")
             with session_scope() as db:
                 inc._consume_operation(db, "scenario_preview", scenario_id, req.operation_token, environment_revision(env))
         try:
@@ -261,7 +286,7 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest, run_id: str | No
             "window_start": window_start.isoformat(),
             "dry_run": dry,
             "window_end": (utcnow() + timedelta(minutes=30)).isoformat(),
-            "ops": [f"{o.op}:{o.target}:{o.role}" for o in ops],
+            "ops": [f"{o.op}:{o.target}:{o.collection or o.claim_key or ''}" for o in ops],
         }
         records, meta = render_dataset(rt, f"scenario_{sc['number']}", run_id) if rt.settings.is_fixture else (None, None)
         if rt.settings.is_fixture:
@@ -301,24 +326,24 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest, run_id: str | No
                 "setup_results": results,
                 "events": meta,
                 **ingest,
-                "note": "Fixture scenario: offline GCP state mutated and labeled fixture LogEntries replayed.",
+                "note": "Fixture scenario: offline Firebase state mutated and labeled fixture evidence replayed.",
             }
 
         if rt.settings.dry_run:
             return {
                 "scenario_id": scenario_id,
-                "mode": "gcp",
+                "mode": "firebase",
                 "status": "DRY_RUN",
                 "setup_results": rt.adapter.apply_changes(ops, dry_run=True),
                 "activity_results": [],
-                "note": "AEGIS_DRY_RUN=true: no GCP IAM configuration changed and no controlled activity ran.",
+                "note": "AEGIS_DRY_RUN=true: fail-closed mutation guard active; no Firebase state changed.",
             }
 
         try:
             expected_specs = expected_activity_specs(sc)
             expected_steps = [item["step"] for item in expected_specs]
         except ValueError as exc:
-            return {"scenario_id": scenario_id, "mode": "gcp", "status": "SETUP_FAILED", "setup_results": [], "error": f"invalid controlled_activity: {exc}"}
+            return {"scenario_id": scenario_id, "mode": "firebase", "status": "SETUP_FAILED", "setup_results": [], "error": f"invalid controlled_activity: {exc}"}
 
         try:
             if owner_id and fencing_token:
@@ -331,30 +356,30 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest, run_id: str | No
                     intent_id = lab_controller.begin_operation_intent(
                         rt.settings.environment_id, "workflow", owner_id, run_id, fencing_token, digest, idx, op_item.model_dump(mode="json")
                     )
-                    res = rt.adapter.apply_changes([op_item], dry_run=False)
+                    res = rt.adapter.apply_changes([op_item], dry_run=False, correlation_id=run_id, exercise=f"run-{run_id}")
                     item = res[0] if res else {"op": op_item.op, "target": op_item.target, "status": "failed"}
                     results.append(item)
                     lab_controller.finish_operation_intent(intent_id, "APPLIED" if item.get("status") == "applied" else "FAILED", item)
                     if item.get("status") != "applied":
                         break
             else:
-                results = rt.adapter.apply_changes(ops, dry_run=False)
+                results = rt.adapter.apply_changes(ops, dry_run=False, correlation_id=run_id, exercise=f"run-{run_id}")
         except Exception as exc:  # noqa: BLE001
             return {
                 "scenario_id": scenario_id,
-                "mode": "gcp",
+                "mode": "firebase",
                 "status": "SETUP_FAILED",
                 "setup_results": [],
                 "error": f"{type(exc).__name__}: {exc}"[:300],
                 "partially_applied": "unknown",
-                "recovery_steps": ["Refresh GCP discovery and run Lab Reset."],
+                "recovery_steps": ["Refresh Firebase discovery and run Lab Reset."],
             }
 
         if not results_match_operations(ops, results):
             applied = [r for r in results if isinstance(r, dict) and r.get("status") == "applied"] if isinstance(results, list) else []
             return {
                 "scenario_id": scenario_id,
-                "mode": "gcp",
+                "mode": "firebase",
                 "status": "SETUP_FAILED",
                 "setup_results": results,
                 "partially_applied": True if applied else "unknown",
@@ -370,43 +395,37 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest, run_id: str | No
             sys.path.insert(0, str(REPO_ROOT / "lab"))
         import scenarios as lab_scenarios
 
-        clients = {
-            lid: rt.adapter.test_client_bundle(lid)
-            for lid in ("reports", "document-caller")
-            if hasattr(rt.adapter, "test_client_bundle") and rt.adapter.test_client_bundle(lid) is not None
-        }
-        sa_emails = {"analytics": rt.lab.sa_email("analytics")}
         try:
-            activity = lab_scenarios.run_activity(
-                sc["controlled_activity"],
-                clients,
-                rt.lab.names,
-                sa_emails,
-                max_calls=rt.settings.max_probe_calls_per_run,
-            )
+            activity = lab_scenarios.run_activity(rt.adapter, sc, correlation_id=f"run-{run_id or uuid.uuid4().hex[:8]}")
         except Exception as exc:  # noqa: BLE001
             activity = {"results": [{"step": "activity", "outcome": "UNKNOWN", "detail": f"{type(exc).__name__}: {exc}"[:300]}]}
 
-        for issued in activity.pop("issued_sessions", []):
-            if hasattr(rt.adapter, "impersonation_credentials"):
-                rt.adapter.impersonation_credentials[credential_ref(issued["id"])] = issued
         status, problems = classify_activity(activity["results"], expected_steps)
         if status == "EXECUTED":
-            metadata = {item["step"]: item for item in expected_specs}
-            for result in activity["results"]:
-                result.update({k: v for k, v in metadata[result["step"]].items() if k != "step"})
+            for result, exp in zip(activity["results"], expected_specs):
+                result.update({k: v for k, v in exp.items() if k != "step"})
+
+        # Immediately drain Firebase telemetry & run detection for this live activity
+        from .event_listener import poll_now
+
+        try:
+            poll_now(rt)
+        except Exception:  # noqa: BLE001
+            pass
+
         try:
             rt.environment(fresh=True)
         except ServiceError:
             pass
+
         note = {
-            "EXECUTED": "Setup applied and controlled GCP activity succeeded. Audit and request logs arrive via Cloud Logging Sink -> Pub/Sub.",
-            "ACTIVITY_PARTIAL": "Setup applied but some controlled steps failed; evidence may be incomplete.",
-            "ACTIVITY_FAILED": "Setup applied but NO controlled step succeeded; reset the lab and inspect details.",
+            "EXECUTED": "Setup applied and controlled Firebase user requests succeeded; telemetry ingested from cloud responses and local Document Service.",
+            "ACTIVITY_PARTIAL": "Setup applied cleanly, though one or more controlled probes did not succeed; inspect evidence.",
+            "ACTIVITY_FAILED": "Setup applied cleanly, but controlled Firebase requests did not execute successfully.",
         }[status]
         return {
             "scenario_id": scenario_id,
-            "mode": "gcp",
+            "mode": "firebase",
             "status": status,
             "setup_results": results,
             "activity_results": activity["results"],

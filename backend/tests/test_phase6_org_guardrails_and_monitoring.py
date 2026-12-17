@@ -61,6 +61,25 @@ def test_multiple_principal_boundaries_are_additive(fixture_env):
     assert set(result.pab_policies_evaluated) == {"report-only", "sensitive-only"}
 
 
+def test_incomplete_boundary_visibility_does_not_assume_denial(fixture_env):
+    env, lab = fixture_env
+    env = scenario_env(env, lab, 1)
+    env.pab_policies.append(PrincipalAccessBoundaryPolicy(
+        name="partial", principal_set="test", applicable_members=[lab.member("reports")],
+        rules=[PrincipalAccessBoundaryRule(resources=[env.resource("report-bucket").resource_name])]))
+    env.guardrail_visibility = "partial"
+    assert authorize(env, "reports", "storage.objects.get", "sensitive-bucket").decision == UNKNOWN
+
+
+def test_unrecognized_boundary_enforcement_version_is_unknown(fixture_env):
+    env, lab = fixture_env
+    env = scenario_env(env, lab, 1)
+    env.pab_policies.append(PrincipalAccessBoundaryPolicy(
+        name="future", principal_set="test", applicable_members=[lab.member("reports")], enforcement_version="99",
+        rules=[PrincipalAccessBoundaryRule(resources=[env.resource("sensitive-bucket").resource_name])]))
+    assert authorize(env, "reports", "storage.objects.get", "sensitive-bucket").decision == UNKNOWN
+
+
 @pytest.mark.parametrize("level", ["folder", "organization"])
 def test_unreadable_ancestor_keeps_authorization_unknown(fixture_env, level):
     env, lab = fixture_env

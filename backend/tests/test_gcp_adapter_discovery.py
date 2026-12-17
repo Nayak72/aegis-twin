@@ -34,6 +34,7 @@ def discovery_clients(tmp_path, monkeypatch):
     run = NS(get_service=lambda **kwargs: service, get_iam_policy=lambda **kwargs: policy)
     monkeypatch.setattr(gcp_discovery, "controller_credentials", lambda settings: (object(), None, None, None, False))
     monkeypatch.setattr(gcp_discovery, "_discover_deny_policies", lambda *args: ([], True))
+    monkeypatch.setattr(gcp_discovery, "_confirm_no_standalone_pab_bindings", lambda creds, number, warnings: warnings.append("Principal Access Boundary visibility unknown") or False)
     monkeypatch.setattr(resourcemanager_v3, "ProjectsClient", lambda **kwargs: rm)
     monkeypatch.setattr(iam_admin_v1, "IAMClient", lambda **kwargs: iam)
     monkeypatch.setattr(storage, "Client", lambda **kwargs: gcs)
@@ -113,6 +114,47 @@ def test_deny_discovery_reads_all_pages_and_fails_closed_on_partial(monkeypatch)
     warnings = []
     policies, complete = gcp_discovery._discover_deny_policies(None, "123", warnings)
     assert not complete and not policies and warnings
+
+
+@pytest.mark.parametrize(("pages", "expected"), [
+    ([{"policyBindings": [], "nextPageToken": "next"}, {"policyBindings": []}], True),
+    ([{"policyBindings": [{"name": "binding"}]}], False),
+    ([{"policyBindings": [], "nextPageToken": "repeat"}, {"policyBindings": [], "nextPageToken": "repeat"}], False),
+    ([{"policyBindings": "invalid"}], False),
+])
+def test_standalone_pab_search_requires_complete_empty_result(monkeypatch, pages, expected):
+    from google.auth.transport import requests as auth_requests
+    calls = []
+    class Session:
+        def __init__(self, creds): pass
+        def get(self, url, **kwargs):
+            calls.append(dict(kwargs["params"]))
+            page = pages[min(len(calls) - 1, len(pages) - 1)]
+            return NS(status_code=200, json=lambda: page)
+    monkeypatch.setattr(auth_requests, "AuthorizedSession", Session)
+    warnings = []
+    assert gcp_discovery._confirm_no_standalone_pab_bindings(None, "123", warnings) is expected
+    assert bool(warnings) is (not expected)
+    assert calls[0]["target"] == "//cloudresourcemanager.googleapis.com/projects/123"
+
+
+def test_standalone_pab_search_denied_is_unknown(monkeypatch):
+    from google.auth.transport import requests as auth_requests
+    class Session:
+        def __init__(self, creds): pass
+        def get(self, url, **kwargs): return NS(status_code=403)
+    monkeypatch.setattr(auth_requests, "AuthorizedSession", Session)
+    warnings = []
+    assert not gcp_discovery._confirm_no_standalone_pab_bindings(None, "123", warnings)
+    assert warnings and "UNKNOWN" in warnings[0]
+
+
+def test_confirmed_empty_pab_search_can_preserve_standalone_visibility(discovery_clients, monkeypatch):
+    cfg, lab, _, _ = discovery_clients
+    monkeypatch.setattr(gcp_discovery, "_confirm_no_standalone_pab_bindings", lambda *args: True)
+    env = gcp_discovery.discover_environment(cfg, lab, verify_cloud_asset=False)
+    assert env.guardrail_visibility == "standalone_no_org"
+    assert not any("Principal Access Boundary" in w for w in env.warnings)
 
 
 def test_dry_run_uses_no_credentials(tmp_path, monkeypatch):

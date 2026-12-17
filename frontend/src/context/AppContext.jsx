@@ -53,7 +53,7 @@ export function AppProvider({ children }) {
   const [view, setViewState] = useState(() => readJson(sessionStorage, VIEW_KEY, { mode: 'active', scenarioId: null, runId: null }))
   const [strategies, setStrategies] = useState(() => readJson(sessionStorage, STRATEGY_KEY, {}))
   const [busyAction, setBusyAction] = useState(null)
-  const [runDialog, setRunDialog] = useState(null) // { scenarioId } for the global Live GCP run dialog
+  const [runDialog, setRunDialog] = useState(null) // { scenarioId } for the global Live Firebase run dialog
   const [signInOpen, setSignInOpen] = useState(false)
   const actionLock = useRef(false)
 
@@ -127,7 +127,8 @@ export function AppProvider({ children }) {
   }, [scenarios, scenarioId, activeScenarioId, selectScenarioRaw])
 
   const historicalView = view.mode === 'historical' && view.scenarioId === scenarioId && !!view.runId
-  const viewedRunId = historicalView ? view.runId : null
+  const activeBindingRunId = !historicalView && activeScenarioId === scenarioId ? activeRunId : null
+  const viewedRunId = historicalView ? view.runId : activeBindingRunId
   const ws = useApi((s) => (scenarioId ? api.workspace(scenarioId, viewedRunId, s) : Promise.resolve(null)),
     ['workspace', scenarioId, viewedRunId], 8000, { enabled: !!scenarioId, refreshKey: contextRevision })
   const workspace = ws.data && ws.data.scenario?.id === scenarioId ? ws.data : null
@@ -136,8 +137,10 @@ export function AppProvider({ children }) {
   const historical = !!workspace?.historical
   const mutationsAllowed = !!workspace?.execution_eligibility?.mutations_allowed
   const validity = workspace?.simulation?.validity || null
-  // The workflow (if any) that owns the viewed run; pages show its stages instead of manual step buttons.
-  const viewedWorkflow = workflow && workflow.scenario_id === scenarioId && (!runId || !workflow.run_id || workflow.run_id === runId) ? workflow : null
+  // Bind strictly to the viewed run (historical view only binds when workflow.run_id === viewedRunId).
+  const viewedWorkflow = historicalView
+    ? (workflow && workflow.run_id === viewedRunId ? workflow : null)
+    : (workflow && workflow.scenario_id === scenarioId && (!runId || !workflow.run_id || workflow.run_id === runId) ? workflow : null)
   const scopeRef = useRef(null)
   scopeRef.current = `${scenarioId}|${runId}|${simulationId}`
   const scope = strategyScope(scenarioId, runId, simulationId)
@@ -187,7 +190,7 @@ export function AppProvider({ children }) {
 
   // ---------------------------------------------------------------- shared lab actions
   const startScenario = useCallback(async (id, opts = {}) => {
-    if (!fixture && !opts.preview) { setRunDialog({ scenarioId: id }); return null } // Live GCP: preview + authorize first
+    if (!fixture && !opts.preview) { setRunDialog({ scenarioId: id }); return null } // Live Firebase: preview + authorize first
     return runAction('start', async () => {
       const key = intentKey('start', id)
       const body = { idempotency_key: key }
@@ -237,6 +240,8 @@ export function AppProvider({ children }) {
         coordinate_active_workflow: coordinate ?? !!eligibility.reset_requires_coordination,
       })
       clearIntent()
+      setStrategies({})
+      sessionStorage.removeItem(STRATEGY_KEY)
       setView({ mode: 'active', scenarioId: null, runId: null })
       return r
     } catch (e) {

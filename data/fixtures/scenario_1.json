@@ -1,34 +1,28 @@
 {
-  "id": "excessive_storage_access",
+  "id": "excessive_firestore_access",
   "number": 1,
-  "title": "Excessive Cloud Storage access",
-  "description": "A bounded IAM deviation grants the reporting service account storage.objectViewer on the sensitive Cloud Storage bucket beyond its reporting duties.",
+  "title": "Excessive Firestore permissions",
+  "description": "An authorization deviation grants the controlled reporting Firebase user collection entitlement to read protected sensitive_documents in Cloud Firestore beyond its reporting scope.",
   "affected_identity": "reports",
-  "critical_targets": [
-    "sensitive-bucket"
-  ],
-  "expected_result": "Unauthorized sensitive bucket access is removed; Reporting Service stays functional with 0% disruption.",
+  "critical_targets": ["sensitive-documents"],
+  "expected_result": "Unauthorized sensitive_documents entitlement is revoked; Reporting Service stays operational with 0% business disruption.",
   "setup_operations": [
     {
-      "op": "add_iam_binding_member",
-      "target": "sensitive-bucket",
-      "target_type": "bucket",
-      "resource_name": "//storage.googleapis.com/projects/_/buckets/${sensitive_bucket}",
-      "role": "roles/storage.objectViewer",
-      "member": "serviceAccount:${reports_sa_email}",
-      "description": "Controlled scenario deviation granting sensitive-bucket read to reports SA"
+      "op": "grant_collection_entitlement",
+      "target": "reports",
+      "target_type": "lab_entitlements",
+      "collection": "sensitive_documents",
+      "description": "Grant temporary excessive sensitive_documents entitlement to aegistwin-reports"
     }
   ],
   "events_file": "scenario_1_events.json",
   "controlled_activity": [
     {
       "identity": "reports",
-      "call": "gcs_get_object",
-      "resource": "sensitive-bucket",
-      "keys": [
-        "documents/customer001.json",
-        "documents/customer002.json"
-      ]
+      "call": "firestore_get_document",
+      "collection": "sensitive_documents",
+      "resource": "sensitive-documents",
+      "keys": ["customer001.json", "customer002.json"]
     }
   ],
   "expected_evidence_categories": [
@@ -36,5 +30,5 @@
     "unexpected_resource_access",
     "critical_data_access"
   ],
-  "reset_requirements": "Restore approved bucket IAM bindings and confirm sensitive objects are denied to reports SA."
+  "reset_requirements": "Restore approved lab_entitlements for aegistwin-reports and verify sensitive_documents returns PERMISSION_DENIED while reporting_assets succeeds."
 }

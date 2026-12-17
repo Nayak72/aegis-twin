@@ -1,25 +1,45 @@
-// Deterministic layered layout: services / service accounts -> impersonation sessions -> Cloud Run -> data stores.
-// Positions are computed from the full (unfiltered) snapshot so before/after canvases place shared nodes identically.
+// Deterministic layered layout for the Firebase Spark Security Digital Twin.
+// Positions are computed from the union of compared snapshots so identical nodes stay aligned.
 export const LAYER = {
+  FIREBASE_PROJECT: 0,
+  BUSINESS_SERVICE: 0,
   APPLICATION_SERVICE: 0,
+  EXTERNAL: 0,
   EXTERNAL_PRINCIPAL: 0,
+  FIREBASE_USER: 0,
   SERVICE_ACCOUNT: 0,
+  ROLE: 1,
+  ENTITLEMENT: 1,
+  AUTH_SESSION: 1,
   IMPERSONATION_SESSION: 1,
+  LOCAL_DOCUMENT_SERVICE: 2,
   CLOUD_RUN_SERVICE: 2,
-  GCS_BUCKET: 3,
+  FIRESTORE_COLLECTION: 3,
   FIRESTORE_DATABASE: 3,
+  GCS_BUCKET: 3,
+  FIRESTORE_DOCUMENT: 4,
 }
-export const LAYER_NAMES = ['Services & identities', 'Impersonation', 'Cloud Run', 'Data']
-export const COL_W = 250
-export const ROW_H = 74
+export const LAYER_NAMES = ['Identities & Services', 'Roles, Entitlements & Sessions', 'Local Service', 'Collections', 'Documents']
+export const COL_W = 240
+export const ROW_H = 72
 const TYPE_ORDER = [
+  'FIREBASE_PROJECT',
+  'BUSINESS_SERVICE',
   'APPLICATION_SERVICE',
+  'EXTERNAL',
   'EXTERNAL_PRINCIPAL',
+  'FIREBASE_USER',
   'SERVICE_ACCOUNT',
+  'ROLE',
+  'ENTITLEMENT',
+  'AUTH_SESSION',
   'IMPERSONATION_SESSION',
+  'LOCAL_DOCUMENT_SERVICE',
   'CLOUD_RUN_SERVICE',
-  'GCS_BUCKET',
+  'FIRESTORE_COLLECTION',
   'FIRESTORE_DATABASE',
+  'GCS_BUCKET',
+  'FIRESTORE_DOCUMENT',
 ]
 
 export function layerOf(type) {
@@ -42,7 +62,6 @@ export function layeredPositions(nodes) {
   return pos
 }
 
-// One canonical position map for every compared canvas: computed from the union of all compared snapshots.
 export function canonicalPositions(graphs) {
   const seen = new Map()
   for (const g of graphs) for (const n of g?.nodes || []) if (!seen.has(n.data.id)) seen.set(n.data.id, n)

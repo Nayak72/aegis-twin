@@ -1,160 +1,139 @@
 {
-  "description": "Approved least-privilege GCP baseline for the AegisTwin laboratory. ${...} placeholders are rendered from the GCP lab resource map (fixture baseline or Terraform outputs).",
-  "roles": {
-    "roles/storage.objectViewer": {
-      "title": "Storage Object Viewer",
-      "included_permissions": [
-        "storage.objects.get",
-        "storage.objects.list"
-      ],
-      "custom": false
-    },
-    "roles/storage.objectAdmin": {
-      "title": "Storage Object Admin",
-      "included_permissions": [
-        "storage.objects.get",
-        "storage.objects.list",
-        "storage.objects.create",
-        "storage.objects.delete",
-        "storage.objects.update"
-      ],
-      "custom": false
-    },
-    "roles/datastore.viewer": {
-      "title": "Cloud Datastore Viewer (Firestore read)",
-      "included_permissions": [
-        "datastore.entities.get",
-        "datastore.entities.list"
-      ],
-      "custom": false
-    },
-    "roles/run.invoker": {
-      "title": "Cloud Run Invoker",
-      "included_permissions": [
-        "run.routes.invoke"
-      ],
-      "custom": false
-    },
-    "roles/iam.serviceAccountTokenCreator": {
-      "title": "Service Account Token Creator",
-      "included_permissions": [
-        "iam.serviceAccounts.get",
-        "iam.serviceAccounts.getAccessToken",
-        "iam.serviceAccounts.getOpenIdToken",
-        "iam.serviceAccounts.signBlob",
-        "iam.serviceAccounts.signJwt",
-        "iam.serviceAccounts.implicitDelegation"
-      ],
-      "custom": false
-    },
-    "roles/iam.serviceAccountOpenIdTokenCreator": {
-      "title": "Service Account OpenID Connect Identity Token Creator",
-      "included_permissions": [
-        "iam.serviceAccounts.get",
-        "iam.serviceAccounts.getOpenIdToken"
-      ],
-      "custom": false
-    },
-    "roles/iam.serviceAccountUser": {
-      "title": "Service Account User (actAs)",
-      "included_permissions": [
-        "iam.serviceAccounts.get",
-        "iam.serviceAccounts.actAs"
-      ],
-      "custom": false
-    },
-    "roles/logging.viewer": {
-      "title": "Logs Viewer",
-      "included_permissions": [
-        "logging.logEntries.list",
-        "logging.logs.list"
-      ],
-      "custom": false
-    },
-    "roles/pubsub.subscriber": {
-      "title": "Pub/Sub Subscriber",
-      "included_permissions": [
-        "pubsub.subscriptions.consume",
-        "pubsub.subscriptions.get"
-      ],
-      "custom": false
-    }
-  },
+  "description": "Approved least-privilege Firebase Spark baseline for the AegisTwin laboratory. Models deterministic default-deny Firestore Security Rules, narrowly scoped Firebase Auth custom claims, controlled entitlement documents, session controls, and local Document Service authorization.",
   "identities": {
     "controller": {
-      "name": "${controller_sa_name}",
-      "email": "${controller_sa_email}",
+      "name": "aegistwin-controller",
+      "email": "${controller_email}",
       "protected": true,
-      "description": "Authorized runtime controller and reset orchestrator (protected from scenario containment)."
+      "description": "Administrative operator/provisioning identity (protected from scenario tampering; never used to probe Security Rules)."
     },
     "reports": {
-      "name": "${reports_sa_name}",
-      "email": "${reports_sa_email}",
+      "name": "aegistwin-reports",
+      "email": "${reports_email}",
       "protected": false,
-      "description": "Reporting identity authorized only to read non-sensitive reporting bucket assets at baseline."
+      "description": "Synthetic reporting identity authorized only to read non-sensitive reporting_assets in Firestore at baseline.",
+      "approved_claims": {
+        "role": "reports",
+        "aegistwin_lab": true,
+        "scopes": ["reporting_assets:read"]
+      },
+      "approved_entitlements": {
+        "allowed_collections": ["reporting_assets"],
+        "document_service_invoke": false,
+        "disabled": false
+      }
     },
     "document": {
-      "name": "${document_sa_name}",
-      "email": "${document_sa_email}",
+      "name": "aegistwin-document",
+      "email": "${document_email}",
       "protected": true,
-      "description": "Cloud Run document-processing service runtime identity (protected from direct scenario tampering)."
+      "description": "Protected runtime identity used by the locally hosted Document Service to read customer_records and sensitive_documents in Firestore.",
+      "approved_claims": {
+        "role": "document_runtime",
+        "aegistwin_lab": true,
+        "scopes": ["customer_records:read", "sensitive_documents:read"]
+      },
+      "approved_entitlements": {
+        "allowed_collections": ["customer_records", "sensitive_documents", "reporting_assets"],
+        "document_service_invoke": false,
+        "disabled": false
+      }
     },
     "analytics": {
-      "name": "${analytics_sa_name}",
-      "email": "${analytics_sa_email}",
+      "name": "aegistwin-analytics",
+      "email": "${analytics_email}",
       "protected": false,
-      "description": "Limited analytics identity with Firestore viewer access and zero baseline impersonators."
+      "description": "Synthetic analytics identity authorized for customer_records read/list (query-constrained) in Firestore.",
+      "approved_claims": {
+        "role": "analytics",
+        "aegistwin_lab": true,
+        "scopes": ["customer_records:read"]
+      },
+      "approved_entitlements": {
+        "allowed_collections": ["customer_records"],
+        "document_service_invoke": false,
+        "disabled": false
+      }
     },
     "document-caller": {
-      "name": "${document_caller_sa_name}",
-      "email": "${document_caller_sa_email}",
+      "name": "aegistwin-document-caller",
+      "email": "${document_caller_email}",
       "protected": false,
-      "description": "Legitimate Cloud Run invoker for the Document Service."
+      "description": "Legitimate caller authorized to invoke the locally hosted Document Service using a genuine Firebase user ID token.",
+      "approved_claims": {
+        "role": "document_caller",
+        "aegistwin_lab": true,
+        "scopes": ["document_service:invoke"]
+      },
+      "approved_entitlements": {
+        "allowed_collections": [],
+        "document_service_invoke": true,
+        "disabled": false
+      }
     }
   },
-  "project_iam_bindings": [
-    {
-      "role": "roles/datastore.viewer",
-      "members": [
-        "serviceAccount:${document_sa_email}",
-        "serviceAccount:${analytics_sa_email}"
-      ]
-    }
-  ],
-  "resource_iam_bindings": {
-    "report-bucket": [
+  "security_rules": {
+    "rules_version": "2",
+    "default_deny": true,
+    "rules": [
       {
-        "role": "roles/storage.objectViewer",
-        "members": [
-          "serviceAccount:${reports_sa_email}"
-        ]
-      }
-    ],
-    "sensitive-bucket": [
+        "id": "baseline-reporting-assets-get",
+        "collection": "reporting_assets",
+        "operations": ["get"],
+        "allowed_roles": ["reports", "document_runtime"],
+        "allowed_entitlement": "reporting_assets",
+        "require_email_verified": true,
+        "require_lab_claim": true,
+        "description": "Allow verified lab identities with reporting_assets entitlement to read non-sensitive reporting_assets."
+      },
       {
-        "role": "roles/storage.objectViewer",
-        "members": [
-          "serviceAccount:${document_sa_email}"
-        ]
-      }
-    ],
-    "document-service": [
+        "id": "baseline-reporting-assets-list",
+        "collection": "reporting_assets",
+        "operations": ["list"],
+        "allowed_roles": ["reports", "document_runtime"],
+        "allowed_entitlement": "reporting_assets",
+        "require_email_verified": true,
+        "require_lab_claim": true,
+        "query_limit_max": 25,
+        "description": "Allow bounded collection queries (limit <= 25) on reporting_assets."
+      },
       {
-        "role": "roles/run.invoker",
-        "members": [
-          "serviceAccount:${document_caller_sa_email}"
-        ]
+        "id": "baseline-customer-records-get",
+        "collection": "customer_records",
+        "operations": ["get"],
+        "allowed_roles": ["analytics"],
+        "allowed_entitlement": "customer_records",
+        "require_email_verified": true,
+        "require_lab_claim": true,
+        "description": "Allow analytics claim role or customer_records entitlement to read synthetic customer_records."
+      },
+      {
+        "id": "baseline-customer-records-list",
+        "collection": "customer_records",
+        "operations": ["list"],
+        "allowed_roles": ["analytics"],
+        "allowed_entitlement": "customer_records",
+        "require_email_verified": true,
+        "require_lab_claim": true,
+        "query_limit_max": 10,
+        "description": "Allow bounded queries (limit <= 10) on customer_records."
+      },
+      {
+        "id": "baseline-sensitive-documents-get",
+        "collection": "sensitive_documents",
+        "operations": ["get"],
+        "allowed_roles": ["document_runtime"],
+        "allowed_entitlement": "sensitive_documents",
+        "require_email_verified": true,
+        "require_lab_claim": true,
+        "description": "Restrict sensitive_documents reads strictly to identities with sensitive_documents entitlement."
       }
     ]
   },
-  "service_account_iam_bindings": {
-    "controller": [],
-    "reports": [],
-    "document": [],
-    "analytics": [],
-    "document-caller": []
-  },
-  "approved_containment_roles": {
-    "deny_prefix": "aegistwin-containment-"
+  "document_service_policy": {
+    "require_firebase_id_token": true,
+    "allowed_roles": ["document_caller"],
+    "required_scope": "document_service:invoke",
+    "runtime_identity": "document"
   }
 }

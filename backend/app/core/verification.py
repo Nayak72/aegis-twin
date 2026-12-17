@@ -1,4 +1,4 @@
-"""Post-remediation verification: fresh GCP discovery + graph re-analysis + independent probes."""
+"""Post-remediation verification: fresh Firebase discovery + graph re-analysis + independent user-token probes."""
 from __future__ import annotations
 
 import time
@@ -8,9 +8,8 @@ from . import scoring
 from .lab_model import sample_data
 from .simulator import IncidentContext, analyze_environment
 
-# Strict GCP probe result taxonomy (Section 26)
 ALLOWED_OUTCOMES = {"ALLOWED"}
-CONTAINED_OUTCOMES = {"ACCESS_DENIED", "SA_DISABLED"}
+CONTAINED_OUTCOMES = {"ACCESS_DENIED", "USER_DISABLED", "SESSION_RESTRICTED", "SA_DISABLED"}
 INCONCLUSIVE_OUTCOMES = {
     "AUTHENTICATION_FAILED",
     "INVALID_CREDENTIAL",
@@ -25,22 +24,39 @@ INCONCLUSIVE_OUTCOMES = {
 
 
 def dangerous_probes(before: dict, ctx: IncidentContext) -> list[dict]:
-    """Generate independent probes covering direct/indirect exposure and residual temporary tokens."""
+    """Generate independent user-token probes covering direct, workload-mediated, and stale-token exposure."""
     sessions = {f"session:{s.id}": s for s in ctx.sessions}
     data = sample_data()
-    first_doc = sorted(data.get("sensitive_documents", {"documents/cust-1001.txt": {}}))[0]
+    sens_raw = data.get("sensitive_documents") or {}
+    if isinstance(sens_raw, dict) and sens_raw:
+        first_sens = sorted(sens_raw.keys())[0]
+    elif isinstance(sens_raw, list) and sens_raw:
+        first_sens = sens_raw[0].get("id") or sens_raw[0].get("doc_id") or "customer001.json"
+    else:
+        first_sens = "customer001.json"
     probes: list[dict] = []
     seen: set[tuple[str, str]] = set()
 
     for p in before.get("paths", []):
-        start, nxt = p["nodes"][0], p["nodes"][1]
+        nodes = p.get("nodes") or []
+        if len(nodes) < 2:
+            continue
+        # Handle both [user -> target] and [user -> session -> target]
+        start, nxt = nodes[0], nodes[1]
+        if nxt in sessions and len(nodes) >= 3:
+            start, nxt = nxt, nodes[2]
         key = (start, nxt)
         if key in seen:
             continue
         seen.add(key)
-        hop = p["hops"][0]
+
+        hop_types: set[str] = set()
+        for h in p.get("hops", []):
+            if h.get("from") == start and h.get("to") == nxt:
+                hop_types.update(h.get("edge_types", []))
+
         spec: dict = {
-            "principal": ctx.affected_identity if start not in sessions else None,
+            "principal": ctx.affected_identity if start not in sessions else sessions[start].identity_id,
             "session": sessions.get(start),
             "start": start,
             "target": nxt,
@@ -48,56 +64,89 @@ def dangerous_probes(before: dict, ctx: IncidentContext) -> list[dict]:
         }
         if start not in sessions:
             spec["principal"] = start
-        if "CAN_IMPERSONATE" in hop["edge_types"]:
-            spec.update(kind="impersonate_sa", target_sa=nxt, label=f"{start} -> impersonate {nxt}")
-        elif "CAN_INVOKE" in hop["edge_types"]:
-            spec.update(kind="cloud_run_invoke", resource=nxt, customer_id="CUST001", label=f"{start} -> invoke {nxt}")
-        elif nxt == "sensitive-bucket":
-            spec.update(kind="gcs_get", resource=nxt, object_name=first_doc, label=f"{start} -> storage.objects.get {nxt}/{first_doc}")
-        elif start in sessions and nxt == "firestore-db":
+
+        if "CAN_INVOKE" in hop_types or nxt == "document-service":
             spec.update(
-                kind="impersonation_token_use",
-                resource=nxt,
-                collection="customers",
+                kind="document_service_invoke",
+                resource="document-service",
                 customer_id="CUST001",
-                label=f"{start} (pre-issued token) -> firestore.get customers/CUST001",
+                label=f"{start} -> invoke Local Document Service (/process CUST001)",
+            )
+        elif start in sessions:
+            col = "customer_records" if nxt == "customer-records" else "sensitive_documents"
+            doc_id = "CUST001" if col == "customer_records" else first_sens
+            spec.update(
+                kind="retained_token_use",
+                resource=nxt,
+                collection=col,
+                document_id=doc_id,
+                label=f"{start} (retained ID token) -> firestore.get {col}/{doc_id}",
+            )
+        elif nxt == "sensitive-documents":
+            spec.update(
+                kind="firestore_get",
+                resource=nxt,
+                collection="sensitive_documents",
+                document_id=first_sens,
+                label=f"{start} -> firestore.get sensitive_documents/{first_sens}",
+            )
+        elif nxt == "customer-records":
+            spec.update(
+                kind="firestore_get",
+                resource=nxt,
+                collection="customer_records",
+                document_id="CUST001",
+                label=f"{start} -> firestore.get customer_records/CUST001",
             )
         else:
-            spec.update(kind="firestore_get", resource=nxt, collection="customers", customer_id="CUST001", label=f"{start} -> firestore.get {nxt}")
+            spec.update(
+                kind="firestore_get",
+                resource=nxt,
+                collection="sensitive_documents",
+                document_id=first_sens,
+                label=f"{start} -> firestore.get {nxt}/{first_sens}",
+            )
         probes.append(spec)
     return probes
 
 
 def service_probes() -> list[dict]:
     data = sample_data()
-    first_report = sorted(data.get("report_files", {"reports/daily-summary.csv": {}}))[0]
+    rep_raw = data.get("reporting_assets") or data.get("report_files") or {}
+    if isinstance(rep_raw, dict) and rep_raw:
+        first_report = sorted(rep_raw.keys())[0]
+    elif isinstance(rep_raw, list) and rep_raw:
+        first_report = rep_raw[0].get("id") or rep_raw[0].get("doc_id") or "report-2026-01.csv"
+    else:
+        first_report = "report-2026-01.csv"
     return [
         {
             "service": "reporting-service",
-            "kind": "gcs_get",
+            "kind": "firestore_get",
             "principal": "reports",
-            "resource": "report-bucket",
-            "object_name": first_report,
-            "label": "Reporting Service: read approved report artifact",
+            "resource": "reporting-assets",
+            "collection": "reporting_assets",
+            "document_id": first_report,
+            "label": f"Reporting Service: read reporting_assets/{first_report} (20% weight)",
             "expect": "allowed",
         },
         {
             "service": "document-service",
-            "kind": "cloud_run_invoke",
+            "kind": "document_service_invoke",
             "principal": "document-caller",
             "resource": "document-service",
             "customer_id": "CUST001",
-            "label": "Document Service: authenticated invoke for CUST001",
+            "label": "Document Service: authenticated invoke for CUST001 (80% weight)",
             "expect": "allowed",
         },
     ]
 
 
-MAX_BACKOFF_SECONDS = 30.0
+MAX_BACKOFF_SECONDS = 20.0
 
 
 def run_probe(adapter, spec: dict, retries: int, backoff: float, settle_on: str | None = None) -> dict:
-    """Bounded retries with exponential backoff to handle GCP IAM propagation latency."""
+    """Bounded retries with exponential backoff to handle Firestore entitlement propagation."""
     settle_on = settle_on or spec["expect"]
     confirmations = 2 if retries > 0 else 1
     attempts, streak = 0, 0
@@ -117,11 +166,9 @@ def run_probe(adapter, spec: dict, retries: int, backoff: float, settle_on: str 
             status = "PASS"
         elif res.outcome in ALLOWED_OUTCOMES:
             status = "FAIL"
-        elif res.outcome == "CREDENTIAL_EXPIRED" and spec["kind"] == "impersonation_token_use":
-            # Expired original temporary credential cannot be used, though report honestly
+        elif res.outcome == "CREDENTIAL_EXPIRED" and spec["kind"] == "retained_token_use":
             status = "PASS"
         else:
-            # AUTHENTICATION_FAILED, MISSING_RESOURCE, APPLICATION_ERROR, NO_TEST_CREDENTIALS, UNKNOWN -> UNKNOWN
             status = "UNKNOWN"
     else:
         if res.outcome in ALLOWED_OUTCOMES:
@@ -169,69 +216,55 @@ def verify(
             p,
             retries,
             backoff,
-            settle_on="contained" if service_names.get(p["service"], p["service"]) in predicted_broken_names else "allowed",
+            settle_on="contained" if service_names.get(p["service"]) in predicted_broken_names else "allowed",
         )
         for p in service_probes()
     ]
 
-    if any(p["status"] == "FAIL" for p in sec) or actual_after:
-        security_status = "FAIL"
-    elif any(p["status"] == "UNKNOWN" for p in sec) or after["unknown_critical"]:
-        security_status = "UNKNOWN"
-    elif not sec and not before.get("reachable_critical"):
-        security_status = "NOT_APPLICABLE"
-    else:
-        security_status = "PASS"
+    sec_fail = any(x["status"] == "FAIL" for x in sec) or bool(actual_after)
+    sec_unknown = any(x["status"] == "UNKNOWN" for x in sec) or bool(after["unknown_critical"]) or (not env_after.discovery_complete)
+    sec_obj = "FAIL" if sec_fail else ("UNKNOWN" if sec_unknown else "PASS")
 
-    weights = {s.id: s.criticality for s in env_after.services}
-    names = {s.id: s.name for s in env_after.services}
-    services = {}
-    for p in svc:
-        services[p["service"]] = {
-            "id": p["service"],
-            "name": names.get(p["service"], p["service"]),
-            "status": p["status"],
-            "operational": p["status"] == "PASS",
-            "detail": p["detail"],
-            "criticality": weights.get(p["service"], 0),
+    svc_by_id = {x["service"]: x for x in svc}
+    all_weights = sum(s.criticality for s in env_after.services) or 1
+    broken_weight = sum(s.criticality for s in env_after.services if svc_by_id.get(s.id, {}).get("status") != "PASS")
+    actual_disruption = round(broken_weight / all_weights, 4)
+
+    if any(x["status"] == "UNKNOWN" for x in svc):
+        svc_obj = "UNKNOWN"
+    elif broken_weight:
+        svc_obj = "DISRUPTED"
+    else:
+        svc_obj = "PASS"
+
+    services = {
+        s["service"]: {
+            "status": "OPERATIONAL" if s["status"] == "PASS" else ("UNKNOWN" if s["status"] == "UNKNOWN" else "DISRUPTED"),
+            "probe_status": s["status"],
+            "outcome": s["outcome"],
+            "detail": s["detail"],
         }
-    unknown_service = any(s["status"] == "UNKNOWN" for s in services.values())
-    actual_disruption = None if unknown_service else scoring.disruption(list(services.values()))
-    predicted_disruption = (predicted or {}).get("disruption")
-    predicted_broken = set((predicted or {}).get("services_affected") or [])
-    actual_broken = {s["name"] for s in services.values() if s["status"] == "FAIL"}
-
-    if predicted is None or unknown_service or security_status == "UNKNOWN":
-        matched = "UNKNOWN"
-    else:
-        matched = "PASS" if (sorted(actual_after) == sorted(predicted_after or []) and predicted_broken == actual_broken) else "FAIL"
-    availability = "UNKNOWN" if unknown_service else ("PASS" if not actual_broken else "FAIL")
-    known = [p for p in sec + svc if p["status"] != "UNKNOWN"]
-    if mode == "fixture":
-        confidence = "Simulated (fixture permission-engine probes)"
-    else:
-        confidence = "High" if len(known) == len(sec + svc) else ("Low" if not known else "Medium")
+        for s in svc
+    }
 
     return {
-        "security_objective": security_status,
+        "mode": mode,
+        "security_objective": sec_obj,
+        "service_objective": svc_obj,
+        "overall": "PASS" if (sec_obj == "PASS" and svc_obj == "PASS") else ("FAIL" if sec_obj == "FAIL" else sec_obj),
         "critical_assets_still_reachable": actual_after,
-        "unknown_critical": after["unknown_critical"],
-        "predicted_critical_after": predicted_after,
+        "unknown_critical_assets": after["unknown_critical"],
+        "predicted_critical_assets": predicted_after,
+        "prediction_matched": predicted_after is None or set(actual_after) == set(predicted_after),
+        "security_probes": sec,
+        "service_probes": svc,
+        "services": services,
         "document_service": services.get("document-service", {}).get("status", "UNKNOWN"),
         "reporting_service": services.get("reporting-service", {}).get("status", "UNKNOWN"),
-        "services": list(services.values()),
-        "availability_status": availability,
-        "predicted_disruption": predicted_disruption,
         "actual_disruption": actual_disruption,
-        "prediction_matched": matched,
-        "verification_confidence": confidence,
-        "security_checks": sec,
-        "service_checks": svc,
-        "graph_after": after,
-        "mode": mode,
-        "note": (
-            "A predicted disruption observed in Fixture mode is simulated."
-            if mode == "fixture"
-            else "Measured GCP service impact matches real authenticated service probes."
-        ),
+        "predicted_disruption": (predicted or {}).get("disruption"),
+        "uncertainty": scoring.disruption([], []),
+        "discovery_complete": env_after.discovery_complete,
+        "authorization_uncertainty": env_after.authorization_uncertainty(),
+        "after_analysis": after,
     }

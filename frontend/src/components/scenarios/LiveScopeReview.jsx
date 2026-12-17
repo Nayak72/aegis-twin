@@ -18,8 +18,8 @@ function OperationList({ title, operations }) {
 export default function LiveScopeReview({ scope, error, loading, scenarioName }) {
   return <section aria-labelledby="live-scope-title" className="mt-4 border border-line rounded-lg bg-panel p-4">
     <h3 id="live-scope-title" className="font-medium">Live activation scope review · {scenarioName}</h3>
-    <p className="text-xs text-muted mt-1">Review only. No GCP changes are made and this does not authorize a run.</p>
-    {loading && <p role="status" className="text-xs mt-3">Discovering the GCP lab and preparing the review…</p>}
+    <p className="text-xs text-muted mt-1">Review only. No Firebase changes are made and this does not authorize a run.</p>
+    {loading && <p role="status" className="text-xs mt-3">Discovering Firebase Spark state and preparing review…</p>}
     {error && <p role="alert" className="text-xs text-bad mt-3">Scope review failed: {error.message}</p>}
     {scope && <>
       <dl className="mt-3 grid sm:grid-cols-[160px_1fr] gap-1 text-xs break-all">

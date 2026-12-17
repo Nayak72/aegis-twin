@@ -5,28 +5,28 @@
       "name": "Document Service",
       "criticality": 8,
       "identity": "document-caller",
-      "description": "Authorized caller invokes the private Cloud Run document service, whose runtime service account reads customer documents from Cloud Storage and customer records from Firestore.",
+      "description": "Authorized caller invokes the locally hosted Document Service with a Firebase user ID token; its runtime identity reads customer_records and sensitive_documents from Cloud Firestore.",
       "requirements": [
         {
-          "id": "document_caller_can_invoke_cloud_run",
+          "id": "document_caller_can_invoke_service",
           "principal": "document-caller",
-          "permission": "run.routes.invoke",
+          "permission": "document_service.invoke",
           "resource": "document-service",
           "requires_active_identity": true
         },
         {
-          "id": "runtime_sa_can_read_documents",
+          "id": "runtime_can_read_sensitive_documents",
           "principal": "document",
-          "permission": "storage.objects.get",
-          "resource": "sensitive-bucket",
-          "object_prefix": "documents/",
+          "permission": "firestore.documents.get",
+          "resource": "sensitive-documents",
+          "document_prefix": "customer",
           "requires_active_identity": true
         },
         {
-          "id": "runtime_sa_can_read_customers",
+          "id": "runtime_can_read_customer_records",
           "principal": "document",
-          "permission": "datastore.entities.get",
-          "resource": "firestore-db",
+          "permission": "firestore.documents.get",
+          "resource": "customer-records",
           "requires_active_identity": true
         }
       ]
@@ -36,14 +36,14 @@
       "name": "Reporting Service",
       "criticality": 2,
       "identity": "reports",
-      "description": "Reporting service account reads non-sensitive report artifacts from the reporting Cloud Storage bucket.",
+      "description": "Reporting identity reads non-sensitive reporting_assets documents from Cloud Firestore using its Firebase user ID token.",
       "requirements": [
         {
-          "id": "reports_can_read_report_assets",
+          "id": "reports_can_read_reporting_assets",
           "principal": "reports",
-          "permission": "storage.objects.get",
-          "resource": "report-bucket",
-          "object_prefix": "reports/",
+          "permission": "firestore.documents.get",
+          "resource": "reporting-assets",
+          "document_prefix": "report-",
           "requires_active_identity": true
         }
       ]

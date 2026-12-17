@@ -1,0 +1,325 @@
+"""Independent non-administrative Firebase user ID token verification probes."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+import requests
+
+from ..config import Settings
+from ..core.lab_model import IDENTITY_IDS, LabMap, utcnow
+from .firebase_auth import (
+    FIRESTORE_BASE,
+    FirebaseAuthError,
+    get_retained_session_token,
+    sign_in_user,
+)
+from .firebase_evidence import record_telemetry_event
+from .fixture import ProbeResult
+
+
+def _emit_probe_event(
+    adapter,
+    *,
+    service_name: str,
+    operation: str,
+    principal: str,
+    uid: str,
+    email: str,
+    resource: str,
+    collection: str = "",
+    document_id: str | None = None,
+    http_status: int,
+    outcome: str,
+    firebase_error: str = "",
+    correlation_id: str | None = None,
+    credential_ref: str | None = None,
+    evidence_source: str = "verification_probe",
+) -> None:
+    now_iso = utcnow().isoformat()
+    record_telemetry_event(
+        {
+            "service_name": service_name,
+            "operation": operation,
+            "actor_identity": principal,
+            "actor_uid": uid,
+            "actor_email": email,
+            "target_resources": [resource],
+            "collection": collection,
+            "document_id": document_id,
+            "resource_name": f"{collection}/{document_id}" if (collection and document_id) else resource,
+            "http_status": http_status,
+            "firebase_error_code": firebase_error or None,
+            "outcome": outcome,
+            "request_timestamp": now_iso,
+            "response_timestamp": now_iso,
+            "correlation_id": correlation_id,
+            "credential_ref": credential_ref,
+            "evidence_source": evidence_source,
+            "project_id": adapter.settings.firebase_project_id,
+        }
+    )
+
+
+def _firestore_get_with_user_token(
+    settings: Settings,
+    *,
+    id_token: str,
+    collection: str,
+    document_id: str,
+) -> tuple[int, dict[str, Any], str]:
+    """Execute a genuine Firestore REST GET using ONLY a non-admin Firebase user ID token."""
+    pid = settings.firebase_project_id
+    db = settings.firestore_database or "(default)"
+    url = f"{FIRESTORE_BASE}/projects/{pid}/databases/{db}/documents/{collection}/{document_id}"
+    resp = requests.get(
+        url,
+        headers={"Authorization": f"Bearer {id_token}"},
+        timeout=12,
+    )
+    err_code = ""
+    body: dict[str, Any] = {}
+    try:
+        body = resp.json()
+        err_code = str((body.get("error") or {}).get("status") or "")
+    except Exception:  # noqa: BLE001
+        body = {}
+    return resp.status_code, body, err_code
+
+
+def _invoke_local_doc_service(
+    settings: Settings,
+    *,
+    id_token: str,
+    customer_id: str,
+    correlation_id: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Invoke the locally hosted Document Service with a genuine caller Firebase ID token."""
+    base = (settings.local_document_service_url or "").rstrip("/")
+    candidate_urls = []
+    if base:
+        candidate_urls.append(f"{base}/process")
+    backend_url = f"http://{settings.backend_host}:{settings.backend_port}/document-service/process"
+    if backend_url not in candidate_urls:
+        candidate_urls.append(backend_url)
+
+    payload = {"customer_id": customer_id}
+    if correlation_id:
+        payload["correlation_id"] = correlation_id
+    headers = {"Authorization": f"Bearer {id_token}"}
+
+    last_exc: Exception | None = None
+    for url in candidate_urls:
+        try:
+            resp = requests.post(url, json=payload, headers=headers, timeout=12)
+            try:
+                body = resp.json()
+            except Exception:  # noqa: BLE001
+                body = {"detail": resp.text[:240]}
+            return resp.status_code, body
+        except requests.RequestException as exc:
+            last_exc = exc
+            continue
+
+    # If external localhost server isn't listening (e.g., standalone CLI check), execute router directly in-process
+    try:
+        from fastapi.testclient import TestClient
+        from lab.document_service.main import create_app
+
+        client = TestClient(create_app(settings=settings))
+        resp = client.post("/process", json=payload, headers=headers)
+        return resp.status_code, resp.json()
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"Document Service unreachable: {last_exc or exc}") from exc
+
+
+def run_probe(adapter, spec: dict[str, Any]) -> ProbeResult:
+    """Verify actual Firebase Security Rules or Document Service authorization using non-admin user ID tokens."""
+    settings: Settings = adapter.settings
+    lab: LabMap = adapter.lab
+    kind = spec.get("kind") or "firestore_get"
+    principal = spec.get("principal") or (spec.get("session").identity_id if spec.get("session") else "reports")
+    correlation_id = spec.get("correlation_id")
+
+    if hasattr(adapter, "record_cloud_ops"):
+        allowed_quota, quota_msg = adapter.record_cloud_ops("probe", 1)
+        if not allowed_quota:
+            return ProbeResult(outcome="THROTTLED", detail=quota_msg, source="spark-quota-guard")
+
+    # 1. Retained ID token probe (Scenario 2) — NEVER refreshes token
+    if kind == "retained_token_use":
+        sess = spec.get("session")
+        sess_id = sess.id if sess is not None else spec.get("session_id")
+        entry = get_retained_session_token(str(sess_id or ""))
+        if entry is None:
+            return ProbeResult(
+                outcome="NO_TEST_CREDENTIALS",
+                detail="Retained Firebase ID token is unavailable in memory (likely cleared by backend restart); cannot verify stale token outcome deterministically.",
+                source="firebase-auth-memory",
+            )
+        now_dt = datetime.now(timezone.utc)
+        if entry.get("expires_at") and now_dt >= entry["expires_at"]:
+            return ProbeResult(
+                outcome="CREDENTIAL_EXPIRED",
+                detail="Retained Firebase ID token exceeded its 1-hour lifetime.",
+                source="firebase-cloud-response",
+            )
+        collection = spec.get("collection") or "customer_records"
+        doc_id = spec.get("document_id") or "CUST001"
+        try:
+            code, body, err_code = _firestore_get_with_user_token(
+                settings,
+                id_token=entry["id_token"],
+                collection=collection,
+                document_id=doc_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return ProbeResult(outcome="NETWORK_ERROR", detail=f"Firestore probe error: {type(exc).__name__}", source="firebase-cloud-response")
+
+        if code == 200:
+            outcome = "ALLOWED"
+            detail = f"Retained Firebase ID token STILL ALLOWED to read {collection}/{doc_id} (HTTP 200)."
+            ev_outcome = "success"
+        elif code in (401, 403):
+            outcome = "ACCESS_DENIED"
+            detail = f"Firestore Security Rules denied retained ID token on {collection}/{doc_id} (HTTP {code} {err_code})."
+            ev_outcome = "denied"
+        elif code == 404:
+            outcome = "MISSING_RESOURCE"
+            detail = f"Document {collection}/{doc_id} returned HTTP 404."
+            ev_outcome = "failure"
+        else:
+            outcome = "APPLICATION_ERROR"
+            detail = f"Firestore probe returned HTTP {code} ({err_code})."
+            ev_outcome = "failure"
+
+        _emit_probe_event(
+            adapter,
+            service_name="firestore.googleapis.com",
+            operation="firestore.documents.get",
+            principal=principal,
+            uid=entry.get("uid", ""),
+            email=entry.get("email", ""),
+            resource=spec.get("resource") or "customer-records",
+            collection=collection,
+            document_id=doc_id,
+            http_status=code,
+            outcome=ev_outcome,
+            firebase_error=err_code,
+            correlation_id=correlation_id,
+            credential_ref=str(sess_id),
+            evidence_source=spec.get("evidence_source") or "verification_probe",
+        )
+        return ProbeResult(outcome=outcome, detail=detail, response={"http_status": code, "firebase_error_code": err_code}, source="firebase-cloud-response")
+
+    # 2. Sign in freshly as synthetic Firebase user (no Admin SDK!)
+    if principal not in IDENTITY_IDS:
+        return ProbeResult(outcome="UNKNOWN", detail=f"Unsupported probe identity '{principal}'", source="firebase-auth")
+
+    try:
+        tok_info = sign_in_user(settings, principal, lab.identity_email(principal))
+    except FirebaseAuthError as exc:
+        msg = str(exc).upper()
+        if "USER_DISABLED" in msg:
+            _emit_probe_event(
+                adapter,
+                service_name="identitytoolkit.googleapis.com",
+                operation="firebase.auth.signInWithPassword",
+                principal=principal,
+                uid=lab.identity_uid(principal),
+                email=lab.identity_email(principal),
+                resource=spec.get("resource") or principal,
+                http_status=400,
+                outcome="denied",
+                firebase_error="USER_DISABLED",
+                correlation_id=correlation_id,
+                evidence_source=spec.get("evidence_source") or "verification_probe",
+            )
+            return ProbeResult(outcome="USER_DISABLED", detail=f"Firebase user {principal} disabled (USER_DISABLED).", source="firebase-auth")
+        if "NO" in msg and "CREDENTIALS" in msg:
+            return ProbeResult(outcome="NO_TEST_CREDENTIALS", detail=str(exc), source="firebase-auth")
+        return ProbeResult(outcome="AUTHENTICATION_FAILED", detail=f"Firebase sign-in failed for {principal}: {exc}", source="firebase-auth")
+    except Exception as exc:  # noqa: BLE001
+        return ProbeResult(outcome="NETWORK_ERROR", detail=f"Firebase sign-in network error: {type(exc).__name__}", source="firebase-auth")
+
+    id_token = tok_info["idToken"]
+    uid = tok_info["localId"]
+    email = tok_info["email"]
+
+    # 3. Direct Firestore Security Rules probe
+    if kind == "firestore_get":
+        collection = spec.get("collection") or "sensitive_documents"
+        doc_id = spec.get("document_id") or "customer001.json"
+        try:
+            code, _body, err_code = _firestore_get_with_user_token(
+                settings,
+                id_token=id_token,
+                collection=collection,
+                document_id=doc_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return ProbeResult(outcome="NETWORK_ERROR", detail=f"Firestore HTTP error: {type(exc).__name__}", source="firebase-cloud-response")
+
+        if code == 200:
+            outcome, ev_outcome = "ALLOWED", "success"
+            detail = f"Firestore allowed {principal} GET {collection}/{doc_id} (HTTP 200)."
+        elif code in (401, 403):
+            outcome, ev_outcome = "ACCESS_DENIED", "denied"
+            detail = f"Firestore Security Rules denied {principal} GET {collection}/{doc_id} (HTTP {code} {err_code})."
+        elif code == 404:
+            outcome, ev_outcome = "MISSING_RESOURCE", "failure"
+            detail = f"Firestore document {collection}/{doc_id} not found (HTTP 404)."
+        elif code == 429:
+            outcome, ev_outcome = "THROTTLED", "failure"
+            detail = f"Firestore returned HTTP 429 RESOURCE_EXHAUSTED."
+        else:
+            outcome, ev_outcome = "APPLICATION_ERROR", "failure"
+            detail = f"Firestore returned HTTP {code} ({err_code})."
+
+        _emit_probe_event(
+            adapter,
+            service_name="firestore.googleapis.com",
+            operation="firestore.documents.get",
+            principal=principal,
+            uid=uid,
+            email=email,
+            resource=spec.get("resource") or collection.replace("_", "-"),
+            collection=collection,
+            document_id=doc_id,
+            http_status=code,
+            outcome=ev_outcome,
+            firebase_error=err_code,
+            correlation_id=correlation_id,
+            evidence_source=spec.get("evidence_source") or "verification_probe",
+        )
+        return ProbeResult(outcome=outcome, detail=detail, response={"http_status": code, "firebase_error_code": err_code}, source="firebase-cloud-response")
+
+    # 4. Local Document Service HTTP invoke probe
+    if kind == "document_service_invoke":
+        customer_id = spec.get("customer_id") or "CUST001"
+        try:
+            code, body = _invoke_local_doc_service(
+                settings,
+                id_token=id_token,
+                customer_id=customer_id,
+                correlation_id=correlation_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return ProbeResult(outcome="NETWORK_ERROR", detail=str(exc), source="local-document-service")
+
+        if code == 200:
+            outcome, ev_outcome = "ALLOWED", "success"
+            detail = f"Local Document Service authorized {principal} and read {customer_id} from Cloud Firestore (HTTP 200)."
+        elif code in (401, 403):
+            outcome, ev_outcome = "ACCESS_DENIED", "denied"
+            detail = f"Local Document Service rejected {principal} (HTTP {code}: {body.get('detail', 'denied')})."
+        elif code == 404:
+            outcome, ev_outcome = "MISSING_RESOURCE", "failure"
+            detail = f"Customer record {customer_id} missing (HTTP 404)."
+        else:
+            outcome, ev_outcome = "APPLICATION_ERROR", "failure"
+            detail = f"Local Document Service returned HTTP {code}: {body.get('detail', '')}"
+
+        return ProbeResult(outcome=outcome, detail=detail, response={"http_status": code, "body": body}, source="local-document-service")
+
+    return ProbeResult(outcome="UNKNOWN", detail=f"Unsupported probe kind '{kind}'", source="firebase-verification")

@@ -171,7 +171,7 @@ def login_operator(
         raise ServiceError(
             503,
             "operator_auth_unavailable",
-            "Live GCP operator authentication secret is not configured (set AEGIS_OPERATOR_SECRET or AEGIS_API_TOKEN).",
+            "Live Firebase operator authentication secret is not configured (set AEGIS_OPERATOR_SECRET or AEGIS_API_TOKEN).",
         )
 
     if not hmac.compare_digest(secret.encode("utf-8"), configured_secret.encode("utf-8")):
@@ -220,7 +220,7 @@ def login_operator(
         "csrf_token": raw_csrf,
         "expires_at": expires.isoformat(),
         "auth_configured": True,
-        "audit_note": "Authenticated locally via shared operator secret; distinct from GCP IAM execution principal.",
+        "audit_note": "Authenticated locally via shared operator secret; distinct from Firebase ADC execution principal and synthetic user tokens.",
     }
 
 
@@ -324,12 +324,12 @@ def require_operator_session(
         raise ServiceError(
             401,
             "operator_auth_unavailable",
-            "Live GCP mutations fail closed until AEGIS_OPERATOR_SECRET (or AEGIS_API_TOKEN) is configured and signed in.",
+            "Live Firebase mutations fail closed until AEGIS_OPERATOR_SECRET (or AEGIS_API_TOKEN) is configured and signed in.",
         )
     raise ServiceError(
         401,
         "operator_session_required",
-        "Sign in as an authenticated operator (/api/auth/login) before mutating Live GCP resources.",
+        "Sign in as an authenticated operator (/api/auth/login) before mutating Live Firebase resources.",
     )
 
 
@@ -343,10 +343,10 @@ def create_cli_operator_context(settings: Settings, *, operator_name: str, secre
         raise ServiceError(
             401,
             "operator_auth_unavailable",
-            "Live GCP CLI reset fails closed until AEGIS_OPERATOR_SECRET (or AEGIS_API_TOKEN) is configured.",
+            "Live Firebase CLI reset fails closed until AEGIS_OPERATOR_SECRET (or AEGIS_API_TOKEN) is configured.",
         )
     if not secret or not hmac.compare_digest(secret.encode("utf-8"), configured.encode("utf-8")):
-        raise ServiceError(401, "invalid_credentials", "Valid operator secret is required for Live GCP CLI reset.")
+        raise ServiceError(401, "invalid_credentials", "Valid operator secret is required for Live Firebase CLI reset.")
     session_id = f"opsess-cli-{secrets.token_hex(10)}"
     now = utcnow()
     expires = now + timedelta(seconds=max(60, settings.session_ttl_seconds))
