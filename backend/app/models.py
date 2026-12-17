@@ -508,6 +508,24 @@ class TelemetryInboxRow(Base):
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class FirebaseSessionRow(Base):
+    """Durable session metadata; bearer credentials remain only in process memory."""
+    __tablename__ = "firebase_sessions"
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    environment_id: Mapped[str] = mapped_column(String(64), index=True)
+    workflow_id: Mapped[str | None] = mapped_column(String(48), nullable=True, index=True)
+    run_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    identity_id: Mapped[str] = mapped_column(String(64))
+    uid: Mapped[str] = mapped_column(String(128))
+    claims_json: Mapped[str] = mapped_column(Text, default="{}")
+    auth_time: Mapped[int] = mapped_column(Integer)
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    verification_status: Mapped[str] = mapped_column(String(24), default="PENDING")
+    containment_state: Mapped[str] = mapped_column(String(24), default="UNKNOWN")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class SchemaMigrationRow(Base):
     """Versioned migration audit trail."""
     __tablename__ = "schema_migrations"

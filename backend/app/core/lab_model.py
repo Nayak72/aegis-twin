@@ -239,7 +239,7 @@ def _build_identities_map(emails: dict[str, str], uids: dict[str, str] | None = 
     out: dict[str, dict[str, Any]] = {}
     for logical in IDENTITY_IDS:
         entry = ident_cfg.get(logical, {})
-        uid = (uids or {}).get(logical) or _fixture_uid(logical)
+        uid = _fixture_uid(logical) if uids is None else uids.get(logical, "")
         email = emails[logical]
         out[logical] = {
             "id": logical,
@@ -326,9 +326,6 @@ def firebase_lab_map(settings) -> LabMap:
     service_url = settings.local_document_service_url
     emails = _identity_emails_from_settings(settings)
     uids = {logical: str((settings.firebase_names or {}).get(f"uid_{logical}") or "") for logical in IDENTITY_IDS}
-    for logical in IDENTITY_IDS:
-        if not uids[logical]:
-            uids[logical] = _fixture_uid(logical)
     identities = _build_identities_map(emails, uids=uids)
     resources = _build_resources_map(project_id, database, region, service_url)
     return LabMap(

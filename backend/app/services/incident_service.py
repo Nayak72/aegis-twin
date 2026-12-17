@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import uuid
 from datetime import datetime, timedelta
 
 from sqlalchemy import func, select, update
@@ -163,6 +164,8 @@ def verification_match(specs: list[dict]) -> list[dict]:
             continue
         target = "document-service" if spec.get("kind") == "document_service_invoke" else spec.get("resource")
         m = {"actor_identity": actor, "event_name": name}
+        if spec.get("correlation_id"):
+            m["correlation_id"] = spec["correlation_id"]
         if target:
             m["target_resources"] = [target]
         doc_id = spec.get("document_id") or spec.get("object_name")
@@ -178,6 +181,8 @@ def open_verification_window(db, reference: str, specs: list[dict]) -> int:
     retries while IAM changes propagate) are classified controlled_verification instead of attacker activity (no false
     R06 burst). The match is exact per probe (see verification_match). The window is provisional: it is closed by
     _close_operation_window as soon as the probes finish."""
+    for spec in specs:
+        spec.setdefault("correlation_id", f"verify-{uuid.uuid4().hex}")
     return record_operation(db, "verification", reference, {
         "match": verification_match(specs), "window_start": audit_window_start().isoformat(),
         "window_end": (utcnow() + timedelta(minutes=30)).isoformat()}).id
@@ -231,8 +236,11 @@ def operation_contexts(db, env_id: str | None = None) -> list[dict]:
                 nxt = next((b for b in run_starts if b > start_t), None)
                 if nxt is not None and nxt < parse_time(end):
                     end = (nxt - timedelta(microseconds=1)).isoformat()
-            out.append({"kind": row.kind.replace("scenario_", ""), "window_start": d["window_start"], "window_end": end,
-                        "match": d["match"], "exercise": (d.get("boundary") or {}).get("id")})
+            for match in d["match"]:
+                if match.get("correlation_id"):
+                    out.append({"kind": row.kind.replace("scenario_", ""), "window_start": d["window_start"], "window_end": end,
+                                "match": [match], "correlation_id": match["correlation_id"],
+                                "exercise": (d.get("boundary") or {}).get("id")})
     return out
 
 
@@ -277,6 +285,8 @@ def ingest_records(rt: Runtime, records: list[dict], data_source: str, received:
                 continue
             if db.scalar(select(EventRow.id).where(EventRow.environment_id == rt.settings.environment_id, EventRow.event_id == ev["event_id"])):
                 duplicates += 1
+                # A previous attempt may have stored the event but failed during detection or attribution.
+                new_times.append(parse_time(ev["event_time"]))
                 continue
             t = parse_time(ev["event_time"])
             db.add(EventRow(environment_id=rt.settings.environment_id, event_id=ev["event_id"], event_time=t, received_at=received, event_source=ev["event_source"],
@@ -310,12 +320,12 @@ def run_detection(rt: Runtime, since: datetime, allow_create: bool = True) -> di
     created, updated, closed = [], [], []
     with _detection_lock, session_scope() as db:
         rows = db.scalars(select(EventRow).where(EventRow.environment_id == env_id, EventRow.event_time >= lower).order_by(EventRow.event_time)).all()
-        events = []
+        events_by_source = {}
         for r in rows:
             ev = json.loads(r.normalized_data_json)
             if r.run_id and r.data_source == "live" and not str(r.run_id).startswith("legacy-"):
                 ev["attributed_exercise"] = f"run-{r.run_id}"
-            events.append(ev)
+            events_by_source.setdefault(r.data_source, []).append(ev)
         ctx = DetectionContext(
             rt.lab,
             burst_seconds=s.correlation_window_seconds,
@@ -325,7 +335,14 @@ def run_detection(rt: Runtime, since: datetime, allow_create: bool = True) -> di
             boundaries=exercise_boundaries(db, env_id),
             expected_cidrs=expected_networks(rt),
         )
-        drafts, labels = detect(events, ctx)
+        # A discovery snapshot is a separate observation, not an instrumented request.
+        # Mixing it into a live request cluster makes an otherwise valid live incident
+        # depend on an unattributed drift event and can block the evidence gate.
+        drafts, labels = [], {}
+        for events in events_by_source.values():
+            source_drafts, source_labels = detect(events, ctx)
+            drafts.extend(source_drafts)
+            labels.update(source_labels)
         for r in rows:  # persist classification labels (setup / verification / observed)
             d = json.loads(r.normalized_data_json)
             if d.get("classification") != labels.get(r.event_id):
@@ -902,13 +919,17 @@ def verify(rt: Runtime, incident_id: int, req: VerifyRequest) -> dict:
             # Provisional window (probe runtime is unknown up front); closed below as soon as the probes finish.
             from ..core.verification import dangerous_probes, service_probes
 
-            verification_op_id = open_verification_window(db, f"incident-{incident_id}",
-                                                          dangerous_probes(before or {}, ctx) + service_probes())
+            security_specs = dangerous_probes(before or {}, ctx)
+            service_specs = service_probes()
+            for spec in security_specs + service_specs:
+                spec["run_id"] = row.run_id
+            verification_op_id = open_verification_window(db, f"incident-{incident_id}", security_specs + service_specs)
         try:
             env_after = rt.environment(fresh=True)
             retries = 0 if rt.settings.is_fixture else rt.settings.verification_retries
             backoff = 0 if rt.settings.is_fixture else rt.settings.verification_backoff_seconds
-            result = run_verification(rt.adapter, env_after, ctx, before, predicted, retries, backoff, rt.settings.mode)
+            result = run_verification(rt.adapter, env_after, ctx, before, predicted, retries, backoff, rt.settings.mode,
+                                      security_specs=security_specs, service_specs=service_specs)
         finally:
             _close_operation_window(verification_op_id)
         result["strategy"] = predicted["title"]

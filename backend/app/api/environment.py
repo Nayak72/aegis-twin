@@ -41,6 +41,16 @@ def monitoring_health(detailed: bool = Query(False)):
     fn = rt.adapter.monitoring_health
     params = inspect.signature(fn).parameters
     out = fn(detailed=detailed) if "detailed" in params else fn()
+    if not rt.settings.is_fixture:
+        from ..adapters.firebase_evidence import monitoring_health as firebase_monitoring_health
+        collector = rt.log_poller
+        health = firebase_monitoring_health(
+            rt.settings,
+            last_poll_at=collector.last_poll_at if collector is not None and collector._running else None,
+            last_error=collector.last_error if collector is not None else "Telemetry collector is not running",
+        )
+        if isinstance(out, dict):
+            out = {**out, **health}
     if detailed and isinstance(out, dict):
         out = dict(out)
         out["listener_runtime"] = {

@@ -166,8 +166,6 @@ def run_probe(adapter, spec: dict, retries: int, backoff: float, settle_on: str 
             status = "PASS"
         elif res.outcome in ALLOWED_OUTCOMES:
             status = "FAIL"
-        elif res.outcome == "CREDENTIAL_EXPIRED" and spec["kind"] == "retained_token_use":
-            status = "PASS"
         else:
             status = "UNKNOWN"
     else:
@@ -202,12 +200,13 @@ def verify(
     retries: int,
     backoff: float,
     mode: str,
+    *, security_specs: list[dict] | None = None, service_specs: list[dict] | None = None,
 ) -> dict:
     after, _ = analyze_environment(env_after, ctx)
     actual_after = after["reachable_critical"]
     predicted_after = (predicted or {}).get("critical_after")
 
-    sec = [run_probe(adapter, p, retries, backoff) for p in dangerous_probes(before, ctx)]
+    sec = [run_probe(adapter, p, retries, backoff) for p in (security_specs if security_specs is not None else dangerous_probes(before, ctx))]
     predicted_broken_names = set((predicted or {}).get("services_affected") or [])
     service_names = {s.id: s.name for s in env_after.services}
     svc = [
@@ -218,7 +217,7 @@ def verify(
             backoff,
             settle_on="contained" if service_names.get(p["service"]) in predicted_broken_names else "allowed",
         )
-        for p in service_probes()
+        for p in (service_specs if service_specs is not None else service_probes())
     ]
 
     sec_fail = any(x["status"] == "FAIL" for x in sec) or bool(actual_after)

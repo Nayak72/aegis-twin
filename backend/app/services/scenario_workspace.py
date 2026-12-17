@@ -10,7 +10,7 @@ import hashlib
 import json
 import logging
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import select, update
@@ -1142,13 +1142,29 @@ def _switch_plan(rt: Runtime, scenario_id: str, env, cutoff=None) -> dict:
         prev = _active_row(db, rt.settings.environment_id)
         prev_id = prev.run_id if prev else None
     sessions = known_sessions(environment_id=rt.settings.environment_id)
+    if cutoff is None and scenario_id == "risky_privileged_session" and not rt.settings.is_fixture:
+        rep = env.identity("reports")
+        if rep and rep.block_elevated_claims:
+            if rep.custom_claims.get("elevated_role"):
+                raise conflict("session_baseline_required", "Remove the existing elevated claim through an authorized Lab Reset before preparing another privileged session.")
+            from ..adapters.firebase_auth import sign_in_user, verify_firebase_id_token
+            marker = sign_in_user(rt.settings, "reports", rep.email)
+            marker_claims = verify_firebase_id_token(marker["idToken"], rt.settings.firebase_project_id)
+            if (not rep.uid or marker.get("localId") != rep.uid or marker_claims.get("sub") != rep.uid
+                    or marker_claims.get("elevated_role") is not None or not marker_claims.get("auth_time")):
+                raise conflict("session_watermark_unverified", "Could not establish a verified non-elevated Firebase session watermark.")
+            cutoff = datetime.fromtimestamp(int(marker_claims["auth_time"]) + 1, tz=timezone.utc)
     cutoff = cutoff or utcnow()
     restore, notes = restoration_plan(env, rt.lab, True, sessions, cutoff=cutoff)
     setup = [ChangeOp(**rt.lab.render(o)) for o in sc["setup_operations"]]
     if scenario_id == "risky_privileged_session":
         rep = env.identity("reports")
+        restored_rep = apply_ops(env, restore).identity("reports")
+        if not rt.settings.is_fixture and restored_rep and restored_rep.block_elevated_claims and rep and not rep.block_elevated_claims:
+            raise conflict("session_baseline_required", "Restore and verify the baseline before preparing a new privileged session; the restoration plan would add session protection.")
         if rep and rep.block_elevated_claims:
-            # Keep monotonic min_auth_time to permanently block older tokens while allowing the new fresh session
+            # A verified non-elevated Firebase sign-in established this frozen cutoff;
+            # old tokens have auth_time strictly before it, including same-second tokens.
             setup.insert(
                 0,
                 ChangeOp(
@@ -1219,10 +1235,10 @@ def mark_recovery(operation: str, reason: str, environment_id: str | None = None
     )
 
 
-def stage_prepare_plan(rt: Runtime, scenario_id: str, env=None, prev_run_id: str | None = None) -> dict:
+def stage_prepare_plan(rt: Runtime, scenario_id: str, env=None, prev_run_id: str | None = None, cutoff=None) -> dict:
     """Extracted Stage Helper: compute baseline restoration + scenario setup plan cleanly."""
     env = env if env is not None else rt.environment(fresh=True)
-    return _switch_plan(rt, scenario_id, env)
+    return _switch_plan(rt, scenario_id, env, cutoff=cutoff)
 
 
 def stage_restore_baseline(
@@ -1328,7 +1344,7 @@ def stage_activate_scenario(
     try:
         token_ctx = scenario_service.set_intent_owner(owner_id, fencing_token)
         try:
-            result = scenario_service.run(rt, scenario_id, req, run_id=run_id, preconsumed=True)
+            result = scenario_service.run(rt, scenario_id, req, run_id=run_id, preconsumed=True, approved_setup_ops=plan["setup"])
         finally:
             scenario_service.reset_intent_owner(token_ctx)
     except Exception as exc:
@@ -1351,20 +1367,17 @@ def stage_activate_scenario(
         status = result.get("status")
         details = _details(row)
         details["activity_status"] = status
+        if result.get("ingestion_error"):
+            details["ingestion_error"] = result["ingestion_error"]
         if not fixture:
-            details["activity_requests"] = [
-                {
-                    "step": r.get("step"),
-                    "outcome": r.get("outcome"),
-                    "request_id": r.get("request_id"),
-                    "event_source": r.get("event_source") or r.get("service_name"),
-                    "event_name": r.get("event_name") or r.get("operation"),
-                    "service_name": r.get("service_name") or r.get("event_source"),
-                    "operation": r.get("operation") or r.get("event_name"),
-                    "actor_identity": r.get("actor_identity"),
-                }
-                for r in result.get("activity_results", [])
-            ]
+            observed = {r.get("request_id"): r for r in result.get("activity_results", []) if r.get("request_id")}
+            requests = details.get("activity_requests") or []
+            for request in requests:
+                result_item = observed.get(request.get("request_id"))
+                if result_item:
+                    request["outcome"] = result_item.get("outcome")
+                    request["detail"] = result_item.get("detail")
+            details["activity_requests"] = requests
         _set_details(row, details)
         if status == "SETUP_FAILED":
             d = _details(row)
@@ -1432,7 +1445,7 @@ def reconcile_run_evidence(rt: Runtime, scenario_id: str, run_id: str) -> dict:
         rerun_since = None
         with session_scope() as db:
             row = _explicit_run(db, scenario_id, run_id, env_id)
-            if row is not None and row.active and not row.archived and row.incident_id is None:
+            if row is not None and row.active and not row.archived and row.simulation_id is None:
                 since = as_utc(row.created_at) - timedelta(seconds=60)
                 has_live = db.scalar(
                     select(EventRow.id)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 
@@ -107,6 +108,8 @@ def _classify_http_status(
             isinstance(body, dict)
             and body.get("status") == "ok"
             and isinstance(body.get("record"), dict)
+            and isinstance(body.get("document"), dict)
+            and bool(body.get("document_key"))
             and body.get("downstream_firestore_verified") is True
         ):
             return "APPLICATION_ERROR", "failure", "HTTP 200 response did not confirm verified downstream Firestore read."
@@ -123,7 +126,14 @@ def _classify_http_status(
     if code == 403:
         if "BILLING" in detail_upper or "SERVICE_DISABLED" in err_upper or "QUOTA" in err_upper:
             return "APPLICATION_ERROR", "failure", f"HTTP 403 non-authorization failure ({err_code}: {detail_text})."
-        return "ACCESS_DENIED", "denied", f"HTTP 403 {err_code or 'PERMISSION_DENIED'}"
+        if expect_firestore_doc and "MISSING OR INSUFFICIENT PERMISSIONS" in detail_upper:
+            return "ACCESS_DENIED", "denied", "Firestore Security Rules denied the request."
+        if expect_doc_service_ok and any(reason in detail_upper for reason in (
+            "LACKS DOCUMENT_SERVICE_INVOKE ENTITLEMENT", "SESSION REVOKED BY SESSION_CONTROLS",
+            "ELEVATED SESSION BLOCKED BY SESSION_CONTROLS", " IS DISABLED",
+        )):
+            return "ACCESS_DENIED", "denied", f"Document Service caller authorization denied the request: {detail_text}"
+        return "APPLICATION_ERROR", "failure", f"HTTP 403 authorization cause is inconclusive ({err_code}: {detail_text})."
 
     if code == 404 or "NOT_FOUND" in err_upper:
         return "MISSING_RESOURCE", "failure", f"HTTP 404 resource not found ({detail_text or err_code})."
@@ -140,7 +150,10 @@ def _invoke_local_doc_service(
 ) -> tuple[int, dict[str, Any]]:
     """Invoke the locally hosted Document Service over HTTP with a genuine caller Firebase ID token."""
     base = (settings.local_document_service_url or "").rstrip("/")
-    if not (base.startswith("http://127.0.0.1") or base.startswith("http://localhost")):
+    parsed = urlsplit(base)
+    if (parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"}
+            or parsed.port != settings.backend_port or parsed.path != "/document-service" or parsed.username or parsed.password
+            or parsed.query or parsed.fragment):
         raise RuntimeError(f"Refusing to send Firebase ID token to non-local Document Service URL: {base!r}")
 
     url = f"{base}/process"
@@ -150,7 +163,7 @@ def _invoke_local_doc_service(
     headers = {"Authorization": f"Bearer {id_token}"}
 
     try:
-        resp = requests.post(url, json=payload, headers=headers, timeout=12)
+        resp = requests.post(url, json=payload, headers=headers, timeout=(3, settings.document_service_timeout_seconds), allow_redirects=False)
         try:
             body = resp.json()
         except Exception:  # noqa: BLE001
@@ -170,7 +183,8 @@ def run_probe(adapter, spec: dict[str, Any]) -> ProbeResult:
 
     if hasattr(adapter, "record_cloud_ops"):
         qkind = spec.get("quota_kind") or "probe"
-        allowed_quota, quota_msg = adapter.record_cloud_ops(qkind, 1)
+        estimated = 7 if kind == "document_service_invoke" else (1 if kind == "retained_token_use" else 2)
+        allowed_quota, quota_msg = adapter.record_cloud_ops(qkind, 1, run_id=spec.get("run_id"), estimated_ops=estimated)
         if not allowed_quota:
             return ProbeResult(outcome="THROTTLED", detail=quota_msg, source="spark-quota-guard")
 

@@ -86,7 +86,7 @@ class FixtureLab:
         env.discovered_at = utcnow()
         return env
 
-    def mint_and_retain_session(self, logical_id: str, target_role: str, *, correlation_id: str | None = None, exercise: str | None = None) -> dict[str, Any]:
+    def mint_and_retain_session(self, logical_id: str, target_role: str, *, correlation_id: str | None = None, exercise: str | None = None, run_id: str | None = None, workflow_id: str | None = None) -> dict[str, Any]:
         _ = exercise
         env = self._load()
         ident = env.identity(logical_id)

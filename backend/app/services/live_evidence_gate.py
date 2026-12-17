@@ -47,10 +47,18 @@ def _correlation_progress(db, env_id: str, scenario_id: str, run_id: str, reques
         except (ValueError, TypeError, AttributeError):
             continue
         expected = expected_by_id.get(req_id)
-        if expected and _operation_matches(event, expected) and event.actor_identity == expected["actor_identity"]:
+        if (expected and _operation_matches(event, expected) and event.actor_identity == expected["actor_identity"]
+                and (not expected.get("actor_uid") or ndata.get("actor_uid") == expected["actor_uid"])
+                and (not expected.get("document_id") or ndata.get("document_id") == expected["document_id"])
+                and (not expected.get("resource") or expected["resource"] in (ndata.get("target_resources") or []))
+                and ndata.get("project_id") == run_project_id(env_id)):
             correlated.add(req_id)
     missing = [rid for rid in request_ids if rid not in correlated]
     return correlated, missing
+
+
+def run_project_id(environment_id: str) -> str:
+    return environment_id.removeprefix("firebase:")
 
 
 def readiness(scenario_id: str, run_id: str) -> dict:

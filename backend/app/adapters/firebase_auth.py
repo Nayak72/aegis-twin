@@ -12,6 +12,7 @@ import google.auth
 from google.auth.transport.requests import AuthorizedSession, Request as GoogleAuthRequest
 from google.oauth2 import id_token as google_id_token
 import requests
+from cachecontrol import CacheControl
 
 from ..config import Settings
 from ..core.lab_model import IDENTITY_IDS, LabMap
@@ -156,7 +157,7 @@ def _operator_principal(creds) -> str:
                     return str(email)
         except Exception:  # noqa: BLE001
             pass
-    return "adc-authorized-operator"
+    return ""
 
 
 def _verify_project_bindings(sess: AuthorizedSession, pid: str, api_key: str) -> tuple[bool, str, dict[str, Any]]:
@@ -236,6 +237,8 @@ def validate_operator(settings: Settings, lab: LabMap) -> dict[str, Any]:
             "detail": f"Firestore database '{db_id}' unavailable (HTTP {db_resp.status_code}).",
         }
     db_data = db_resp.json()
+    if not db_data.get("locationId"):
+        return {"status": "FAIL", "detail": "Firestore database location could not be verified from the Firebase API."}
     free_tier = db_data.get("freeTier")
     edition = db_data.get("databaseEdition") or "STANDARD"
 
@@ -282,6 +285,8 @@ def validate_operator(settings: Settings, lab: LabMap) -> dict[str, Any]:
             }
 
     principal = _operator_principal(sess.credentials)
+    if not principal:
+        return {"status": "FAIL", "detail": "Unable to verify the effective ADC principal. Check the current application-default credentials and token identity."}
     return {
         "status": "PASS",
         "detail": (
@@ -291,7 +296,7 @@ def validate_operator(settings: Settings, lab: LabMap) -> dict[str, Any]:
         "principal": principal,
         "project_id": pid,
         "project_number": actual_number or settings.firebase_project_number,
-        "location": db_data.get("locationId") or settings.region,
+        "location": db_data["locationId"],
         "database_edition": edition,
         "free_tier": bool(free_tier) if free_tier is not None else False,
         "billing_status": billing_status,
@@ -519,10 +524,20 @@ def sign_in_user(settings: Settings, logical_id: str, email: str | None = None) 
         "idToken": raw_jwt,
         "localId": str(payload.get("localId") or claims.get("user_id") or ""),
         "email": str(payload.get("email") or user_email),
-        "expires_at": now + timedelta(seconds=expires_in),
+        "expires_at": datetime.fromtimestamp(int(claims["exp"]), tz=timezone.utc) if claims.get("exp") else now + timedelta(seconds=expires_in),
         "auth_time": auth_time,
         "claims": claims,
     }
+
+
+class _BoundedCertRequest(GoogleAuthRequest):
+    def __call__(self, *args, **kwargs):
+        kwargs.setdefault("timeout", 8)
+        return super().__call__(*args, **kwargs)
+
+
+_TOKEN_CERT_LOCK = threading.Lock()
+_TOKEN_CERT_REQUEST = _BoundedCertRequest(session=CacheControl(requests.Session()))
 
 
 def verify_firebase_id_token(id_token: str, project_id: str) -> dict[str, Any]:
@@ -530,11 +545,12 @@ def verify_firebase_id_token(id_token: str, project_id: str) -> dict[str, Any]:
     if not id_token or not project_id:
         raise FirebaseAuthError("Missing Firebase ID token or project_id")
     try:
-        claims = google_id_token.verify_firebase_token(
-            id_token,
-            GoogleAuthRequest(),
-            audience=project_id,
-        )
+        with _TOKEN_CERT_LOCK:
+            claims = google_id_token.verify_firebase_token(
+                id_token,
+                _TOKEN_CERT_REQUEST,
+                audience=project_id,
+            )
     except Exception as exc:  # noqa: BLE001
         raise FirebaseAuthError(f"Invalid Firebase ID token: {type(exc).__name__}") from exc
     if not claims or not claims.get("sub"):

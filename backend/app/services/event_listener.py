@@ -96,6 +96,7 @@ class _CollectorLoop:
             try:
                 self.collector.poll_once()
             except Exception as exc:  # noqa: BLE001
+                self.collector.last_error = f"{type(exc).__name__}: telemetry collector failed"
                 log.warning("Firebase telemetry drain error: %s", exc)
             self._stop.wait(self.interval_seconds)
 
@@ -108,10 +109,11 @@ def start_listener(rt: Runtime) -> bool:
         return True
 
     def handle(records, _source=None):
-        filtered = _since_start(rt, records)
-        if not filtered:
+        if not records:
             return 0
-        res = inc.ingest_records(rt, filtered, "live")
+        # Durable inbox entries may predate this process (or the first listener start).
+        # Never discard them based on a process-local monitoring start timestamp.
+        res = inc.ingest_records(rt, records, "live")
         rt.monitor["events_ingested"] = int(rt.monitor.get("events_ingested", 0)) + int(res.get("stored", 0))
         rt.monitor["last_received_at"] = utcnow().isoformat()
         return int(res.get("stored", 0))

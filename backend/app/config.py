@@ -61,6 +61,7 @@ class Settings:
     firebase_auth_domain: str = ""
     firestore_database: str = "(default)"
     local_document_service_url: str = "http://127.0.0.1:8000/document-service"
+    document_service_timeout_seconds: float = 75.0
     firebase_names: dict[str, str] = field(default_factory=dict)
 
     controller_email: str = "aegistwin-controller@aegistwin.local"
@@ -312,6 +313,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         firebase_auth_domain="" if mode == "fixture" else (e("FIREBASE_AUTH_DOMAIN", "") or "").strip(),
         firestore_database=fb_names.get("firestore-db", "(default)"),
         local_document_service_url=fb_names.get("document-service-url", "http://127.0.0.1:8000/document-service"),
+        document_service_timeout_seconds=max(15.0, min(120.0, float(e("DOCUMENT_SERVICE_TIMEOUT_SECONDS", "75")))),
         firebase_names=fb_names,
         controller_email=fb_names["controller"],
         reports_email=fb_names["reports"],

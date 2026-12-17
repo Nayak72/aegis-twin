@@ -15,16 +15,16 @@ function OperationList({ title, operations }) {
   </div>
 }
 
-export default function LiveScopeReview({ scope, error, loading, scenarioName }) {
+export default function LiveScopeReview({ scope, error, loading, waiting, scenarioName, onRetry }) {
   return <section aria-labelledby="live-scope-title" className="mt-4 border border-line rounded-lg bg-panel p-4">
     <h3 id="live-scope-title" className="font-medium">Live activation scope review · {scenarioName}</h3>
     <p className="text-xs text-muted mt-1">Review only. No Firebase changes are made and this does not authorize a run.</p>
-    {loading && <p role="status" className="text-xs mt-3">Discovering Firebase Spark state and preparing review…</p>}
-    {error && <p role="alert" className="text-xs text-bad mt-3">Scope review failed: {error.message}</p>}
+    {loading && <p role="status" className="text-xs mt-3">{waiting ? 'Another operation is finishing. The review will retry automatically…' : 'Discovering Firebase Spark state and preparing review…'}</p>}
+    {error && <div role="alert" className="text-xs text-bad mt-3">Scope review failed: {error.message} {onRetry && <button type="button" className="text-accent underline ml-2" onClick={onRetry}>Retry review</button>}</div>}
     {scope && <>
       <dl className="mt-3 grid sm:grid-cols-[160px_1fr] gap-1 text-xs break-all">
         <dt className="text-muted">Project · region</dt><dd>{scope.project_id || scope.account} · {scope.region}</dd>
-        <dt className="text-muted">Operator principal</dt><dd>{scope.operator_principal || scope.operator_arn}</dd>
+        <dt className="text-muted">Operator principal</dt><dd>{scope.cloud_principal || scope.operator_principal || scope.operator_arn}</dd>
         <dt className="text-muted">Affected identity</dt><dd>{scope.affected_identity}</dd>
         <dt className="text-muted">Critical targets</dt><dd>{scope.critical_targets.join(', ') || 'None specified'}</dd>
         <dt className="text-muted">Previous run</dt><dd>{scope.previous_run || 'None'}</dd>

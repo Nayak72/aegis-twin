@@ -139,6 +139,13 @@ export function WorkflowTimeline() {
           Stages<ChevronDown size={12} className={expanded ? 'rotate-180' : ''} /></button>
       </div>
       {contextError && <p className="text-warn mt-1">Lab context unavailable: {contextError.message}. Showing the last state received.</p>}
+      {!active && workflow.error_code && <div className="mt-2 text-fg2" role="alert">
+        <span className="font-medium">Workflow {workflow.workflow_id}</span>
+        {' · '}Failed stage: {stageLabel(steps.find((s) => s.status === 'FAILED' || s.status === 'BLOCKED')?.id || workflow.stage)}
+        {' · '}Code: <span className="mono">{workflow.error_code}</span>
+        <p className="mt-1">{workflow.error_message || 'See the workflow report for details.'}</p>
+        {workflow.recovery_required && <p className="mt-1 text-warn">Baseline restoration or recovery verification is required before another scenario.</p>}
+      </div>}
       {expanded && <ol className="mt-2 grid sm:grid-cols-2 lg:grid-cols-4 gap-x-6 gap-y-1" aria-label="Workflow stages">
         {steps.map((s) => <li key={s.id} className="flex items-center gap-2 min-w-0">
           <span className={cx('w-2 h-2 rounded-full shrink-0', STEP_DOT[s.status] || STEP_DOT.PENDING)} aria-hidden />

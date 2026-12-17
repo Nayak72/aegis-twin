@@ -88,6 +88,8 @@ def expected_activity_specs(sc: dict) -> list[dict]:
                         "service_name": "firestore.googleapis.com",
                         "operation": "firestore.documents.get",
                         "actor_identity": actor,
+                        "document_id": key,
+                        "resource": step.get("resource") or "sensitive-documents",
                     }
                 )
         elif call == "sign_in_and_retain_token":
@@ -108,6 +110,8 @@ def expected_activity_specs(sc: dict) -> list[dict]:
                         "service_name": "firestore.googleapis.com",
                         "operation": "firestore.documents.get",
                         "actor_identity": actor,
+                        "document_id": key,
+                        "resource": step.get("resource") or "customer-records",
                     }
                 )
         elif call == "document_service_process":
@@ -118,6 +122,8 @@ def expected_activity_specs(sc: dict) -> list[dict]:
                     "service_name": "document_service",
                     "operation": "document_service.process",
                     "actor_identity": actor,
+                    "document_id": cust_id,
+                    "resource": "document-service",
                 }
             )
         elif call == "document_service_process_burst":
@@ -128,6 +134,8 @@ def expected_activity_specs(sc: dict) -> list[dict]:
                         "service_name": "document_service",
                         "operation": "document_service.process",
                         "actor_identity": actor,
+                        "document_id": cust_id,
+                        "resource": "document-service",
                     }
                 )
         else:
@@ -261,10 +269,10 @@ def replay(rt: Runtime, dataset: str) -> dict:
     return {"dataset": dataset, "data_source": "fixture", **meta, **result}
 
 
-def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest, run_id: str | None = None, preconsumed: bool = False) -> dict:
+def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest, run_id: str | None = None, preconsumed: bool = False, approved_setup_ops: list[ChangeOp] | None = None) -> dict:
     owner_id, fencing_token = _intent_owner_var.get()
     sc = _get(rt, scenario_id)
-    ops = _ops(rt, sc)
+    ops = approved_setup_ops if approved_setup_ops is not None else _ops(rt, sc)
     with rt.exclusive("scenario_service.run"):
         env = rt.environment(fresh=True)
         if not rt.settings.is_fixture and not preconsumed:
@@ -395,23 +403,48 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest, run_id: str | No
             sys.path.insert(0, str(REPO_ROOT / "lab"))
         import scenarios as lab_scenarios
 
+        activity_prefix = f"activity-{uuid.uuid4().hex}"
+        record_result = None
+        if run_id and preconsumed:
+            from ..models import ScenarioRunRow
+            from sqlalchemy import select
+            with session_scope() as db:
+                run_row = db.scalars(select(ScenarioRunRow).where(ScenarioRunRow.environment_id == rt.settings.environment_id, ScenarioRunRow.run_id == run_id)).one()
+                run_details = json.loads(run_row.details_json or "{}")
+                run_details["activity_requests"] = [
+                    {**spec, "request_id": f"{activity_prefix}-{index}", "outcome": "PENDING",
+                     "actor_uid": rt.lab.identity_uid(spec["actor_identity"])}
+                    for index, spec in enumerate(expected_specs)
+                ]
+                run_row.details_json = json.dumps(run_details, default=str)
+            def record_result(result):
+                with session_scope() as db:
+                    current = db.scalars(select(ScenarioRunRow).where(ScenarioRunRow.environment_id == rt.settings.environment_id, ScenarioRunRow.run_id == run_id)).one()
+                    details = json.loads(current.details_json or "{}")
+                    for item in details.get("activity_requests") or []:
+                        if item.get("request_id") == result.get("request_id"):
+                            item.update(outcome=result.get("outcome"), detail=result.get("detail"))
+                            break
+                    current.details_json = json.dumps(details, default=str)
         try:
-            activity = lab_scenarios.run_activity(rt.adapter, sc, correlation_id=f"run-{run_id or uuid.uuid4().hex[:8]}")
+            activity = lab_scenarios.run_activity(rt.adapter, sc, correlation_id=activity_prefix, run_id=run_id, workflow_id=owner_id, record_result=record_result)
         except Exception as exc:  # noqa: BLE001
             activity = {"results": [{"step": "activity", "outcome": "UNKNOWN", "detail": f"{type(exc).__name__}: {exc}"[:300]}]}
 
         status, problems = classify_activity(activity["results"], expected_steps)
-        if status == "EXECUTED":
-            for result, exp in zip(activity["results"], expected_specs):
-                result.update({k: v for k, v in exp.items() if k != "step"})
+        for result, exp in zip(activity["results"], expected_specs):
+            result.update({k: v for k, v in exp.items() if k != "step"})
 
         # Immediately drain Firebase telemetry & run detection for this live activity
         from .event_listener import poll_now
 
+        ingestion_error = None
         try:
             poll_now(rt)
-        except Exception:  # noqa: BLE001
-            pass
+            if rt.log_poller is not None and rt.log_poller.last_error:
+                ingestion_error = rt.log_poller.last_error[:300]
+        except Exception as exc:  # noqa: BLE001
+            ingestion_error = f"{type(exc).__name__}: {exc}"[:300]
 
         try:
             rt.environment(fresh=True)
@@ -430,5 +463,6 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest, run_id: str | No
             "setup_results": results,
             "activity_results": activity["results"],
             "activity_problems": problems,
+            "ingestion_error": ingestion_error,
             "note": note,
         }

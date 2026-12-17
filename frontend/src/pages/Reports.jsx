@@ -79,6 +79,9 @@ function ReportViewer({ scenarioId, runId, workflowId }) {
   }
   const s = r.sections || {}
   const ver = s.verification?.result
+  const serviceResults = Array.isArray(ver?.services)
+    ? ver.services
+    : Object.entries(ver?.services || {}).map(([id, service]) => ({ ...service, name: service?.name || humanize(id) }))
   const det = s.detection_evidence || {}
   const threat = det.threat_overview || {}
   const blast = s.blast_radius || {}
@@ -140,7 +143,7 @@ function ReportViewer({ scenarioId, runId, workflowId }) {
         </Sec>
         <Sec id="findings" title="Critical findings">
           <Facts items={[['Exposed before (modelled)', (blast.reachable || []).join(', ') || 'none'], ['Unknown authorization', (blast.unknown || []).join(', ') || 'none'],
-            ['Remaining after (verified)', ver ? (ver.critical_assets_still_reachable.join(', ') || 'none') : 'not verified']]} />
+            ['Remaining after (verified)', ver ? (ver.critical_assets_still_reachable?.join(', ') || 'none') : 'not verified']]} />
           <div className="mt-3"><Table head={['Attack path', 'Status', 'Evidence']} rows={(s.attack_paths || []).map((p) => [p.path.join(' → '), p.status, p.evidence])} /></div>
         </Sec>
         <Sec id="strategies" title="Strategy comparison">
@@ -158,7 +161,7 @@ function ReportViewer({ scenarioId, runId, workflowId }) {
           {!ver ? <p className="text-xs text-muted italic">Not verified.</p> : <>
             <Facts items={[['Security objective', <ResultBadge key="s" status={ver.security_objective} />], ['Availability', <ResultBadge key="a" status={ver.availability_status} />],
               ['Prediction agreement', ver.prediction_matched], ['Disruption', `predicted ${pct(ver.predicted_disruption)} · actual ${pct(ver.actual_disruption)}`], ['Confidence', ver.verification_confidence]]} />
-            <div className="mt-3"><Table head={['Service', 'Status', 'Criticality', 'Detail']} rows={(ver.services || []).map((x) => [x.name, <ResultBadge key="s" status={x.status} />, x.criticality, x.detail])} /></div>
+            <div className="mt-3"><Table head={['Service', 'Status', 'Criticality', 'Detail']} rows={serviceResults.map((x) => [x.name, <ResultBadge key="s" status={x.status} />, x.criticality ?? '—', x.detail])} /></div>
             {ver.note && <p className="t-meta mt-2">{ver.note}</p>}
           </>}
         </Sec>

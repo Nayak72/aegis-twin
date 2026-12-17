@@ -13,7 +13,7 @@ import logging
 import secrets
 import threading
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
@@ -291,6 +291,14 @@ def preview(
         monitoring = mh_fn(detailed=True) if "detailed" in inspect.signature(mh_fn).parameters else mh_fn()
     else:
         monitoring = {"status": "PASS", "checks": []}
+    if not rt.settings.is_fixture:
+        from ..adapters.firebase_evidence import monitoring_health as firebase_monitoring_health
+        collector = rt.log_poller
+        monitoring = {**monitoring, **firebase_monitoring_health(
+            rt.settings,
+            last_poll_at=collector.last_poll_at if collector is not None and collector._running else None,
+            last_error=collector.last_error if collector is not None else "Telemetry collector is not running",
+        )}
     op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "NOT_APPLICABLE", "caller_principal": None}
 
     blockers: list[dict] = []
@@ -535,6 +543,9 @@ def start(
             if prv is None or prv.environment_id != env_id or prv.scenario_id != scenario_id or as_utc(prv.expires_at) <= now:
                 raise conflict("preview_invalid_or_expired", "Workflow preview is missing or expired; preview again.")
             pjson = json.loads(prv.plan_json)
+            wf_details = json.loads(wf_row.details_json or "{}")
+            wf_details["activation_plan"] = pjson
+            wf_row.details_json = json.dumps(wf_details)
             op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "PASS", "principal": ""}
             if op_check.get("status") != "PASS":
                 raise ServiceError(403, "firebase_operator_invalid", op_check.get("detail") or "Firebase operator validation failed.")
@@ -548,7 +559,7 @@ def start(
                     purpose="scenario_activation",
                     project_id=rt.settings.firebase_project_id,
                     account_id=rt.settings.firebase_project_id,
-                    region=rt.settings.region,
+                    region=pjson["region"],
                     operator_session_id=operator_ctx.session_id if operator_ctx else None,
                     operator_name=operator_ctx.operator_name if operator_ctx else approved_by,
                     cloud_principal=principal,
@@ -575,7 +586,7 @@ def start(
                         purpose="containment",
                         project_id=rt.settings.firebase_project_id,
                         account_id=rt.settings.firebase_project_id,
-                        region=rt.settings.region,
+                        region=pjson["region"],
                         operator_session_id=operator_ctx.session_id if operator_ctx else None,
                         operator_name=operator_ctx.operator_name if operator_ctx else approved_by,
                         cloud_principal=principal,
@@ -593,6 +604,10 @@ def start(
                     )
                 )
 
+        if not rt.settings.is_fixture and hasattr(rt.adapter, "record_cloud_ops"):
+            allowed, reason = rt.adapter.record_cloud_ops("run", 1)
+            if not allowed:
+                raise ServiceError(429, "spark_quota_exceeded", reason)
         view = lab_controller.serialize_workflow(wf_row)
         lab_controller.save_idempotent(
             db, env_id, "workflow_start", idempotency_key, digest_payload, wf_id, view, status_code=202,
@@ -797,6 +812,12 @@ def _generate_and_freeze_report(
                     validate_stage_transition(wf.stage, "GENERATING_REPORT")
                     stages = json.loads(wf.stage_states_json or "{}")
                     now_iso = utcnow().isoformat()
+                    previous = stages.get(wf.stage)
+                    if previous and previous.get("status") in ("PENDING", "RUNNING"):
+                        previous["status"] = "COMPLETED"
+                        previous["finished_at"] = now_iso
+                        if previous.get("started_at"):
+                            previous["duration_ms"] = max(0, round((as_utc(inc.parse_time(now_iso)) - as_utc(inc.parse_time(previous["started_at"]))).total_seconds() * 1000))
                     stages.setdefault("GENERATING_REPORT", {})["status"] = "RUNNING"
                     stages["GENERATING_REPORT"]["started_at"] = now_iso
                     wf.stage = "GENERATING_REPORT"
@@ -874,6 +895,21 @@ def _perform_stages(
     def check_alive():
         lab_controller.assert_reservation_active(env_id, workflow_id, fencing_token)
 
+    def restore_frozen_plan(current_env):
+        with session_scope() as db:
+            saved = json.loads(db.get(ScenarioWorkflowRow, workflow_id).details_json or "{}").get("activation_plan")
+        if fixture:
+            return ws.stage_prepare_plan(rt, scenario_id, current_env)
+        if not saved or saved.get("scenario_id") != scenario_id:
+            raise conflict("activation_plan_missing", "The approved activation plan is unavailable; reset and preview again.")
+        restore = [ChangeOp.model_validate(o) for o in saved["restore"]]
+        setup = [ChangeOp.model_validate(o) for o in saved["setup"]]
+        if containment_scope.operation_digest(restore + setup) != saved.get("activation_digest"):
+            raise conflict("activation_plan_invalid", "The stored activation plan does not match its approved digest.")
+        loaded = ws.stage_prepare_plan(rt, scenario_id, current_env, cutoff=datetime.fromisoformat(saved["cutoff"]))
+        loaded.update({"restore": restore, "setup": setup, "previous_run": saved.get("previous_run"), "digest": saved["activation_digest"]})
+        return loaded
+
     with session_scope() as db:
         wf_snapshot = db.get(ScenarioWorkflowRow, workflow_id)
         if wf_snapshot is None:
@@ -902,7 +938,7 @@ def _perform_stages(
                 sessions = [
                     s for s in known_sessions(environment_id=env_id)
                     if s.identity_id == "reports" and (s.target_role == "analytics" or (s.claims_snapshot or {}).get("elevated_role"))
-                    and not (rep and (rep.disabled or rep.block_elevated_claims or rep.session_min_auth_time >= s.auth_time))
+                    and not (rep and (rep.disabled or rep.block_elevated_claims or rep.session_min_auth_time > s.auth_time))
                 ]
                 if not sessions:
                     break
@@ -942,7 +978,8 @@ def _perform_stages(
                 )
                 return False
         _update_workflow_fields(env_id, workflow_id, environment_revision=env_rev)
-        plan = ws.stage_prepare_plan(rt, scenario_id, env)
+        if fixture:
+            plan = ws.stage_prepare_plan(rt, scenario_id, env)
 
     # 2-3. Activation authorization gate
     activation_auth_id = None
@@ -964,10 +1001,24 @@ def _perform_stages(
                     cur = db.get(ScenarioWorkflowRow, workflow_id)
                     stage_now, status_now = cur.stage, cur.status
                 env = rt.environment(fresh=True)
-                plan = ws.stage_prepare_plan(rt, scenario_id, env)
+                with session_scope() as db:
+                    saved_plan = json.loads(db.get(ScenarioWorkflowRow, workflow_id).details_json or "{}").get("activation_plan")
+                cutoff = datetime.fromisoformat(saved_plan["cutoff"]) if saved_plan and saved_plan.get("cutoff") else None
+                plan = ws.stage_prepare_plan(rt, scenario_id, env, cutoff=cutoff)
                 sess_rev = session_revision(plan["sessions"])
                 act_digest = containment_scope.operation_digest(plan["restore"] + plan["setup"])
                 env_rev = environment_revision(env)
+                if saved_plan and (saved_plan.get("environment_revision") != env_rev or saved_plan.get("session_revision") != sess_rev or saved_plan.get("activation_digest") != act_digest):
+                    plan = ws.stage_prepare_plan(rt, scenario_id, env)
+                    sess_rev = session_revision(plan["sessions"])
+                    act_digest = containment_scope.operation_digest(plan["restore"] + plan["setup"])
+                    saved_plan = None
+                if not saved_plan:
+                    saved_plan = {"scenario_id": scenario_id, "environment_revision": env_rev, "session_revision": sess_rev,
+                                  "previous_run": plan["previous_run"], "activation_digest": act_digest,
+                                  "restore": [o.model_dump(mode="json") for o in plan["restore"]],
+                                  "setup": [o.model_dump(mode="json") for o in plan["setup"]], "cutoff": plan["cutoff"].isoformat()}
+                    _update_workflow_fields(env_id, workflow_id, activation_plan=saved_plan)
                 pending = {"purpose": "scenario_activation", "activation_digest": act_digest,
                            "environment_revision": env_rev, "session_revision": sess_rev,
                            "baseline_restoration": [describe_op(o, env) for o in plan["restore"]],
@@ -1022,7 +1073,7 @@ def _perform_stages(
         if env is None:
             env = rt.environment(fresh=True)
         if plan is None:
-            plan = ws.stage_prepare_plan(rt, scenario_id, env)
+            plan = restore_frozen_plan(env)
         with lab_controller.short_mutation_lock(rt, "workflow", workflow_id, "restoring_baseline", fencing_token=fencing_token):
             restored = ws.stage_restore_baseline(
                 rt, env, plan["restore"],
@@ -1043,7 +1094,7 @@ def _perform_stages(
     if not past("VERIFYING_BASELINE"):
         check_alive()
         if plan is None:
-            plan = ws.stage_prepare_plan(rt, scenario_id, env)
+            plan = restore_frozen_plan(env)
         try:
             env, check = ws.stage_verify_baseline(rt, env, plan["sessions"])
         except Exception as exc:  # noqa: BLE001
@@ -1065,7 +1116,7 @@ def _perform_stages(
         if env is None:
             env = rt.environment()
         if plan is None:
-            plan = ws.stage_prepare_plan(rt, scenario_id, env)
+            plan = restore_frozen_plan(env)
         ws.stage_archive_previous_run(rt, plan["previous_run"], env, scenario_id)
         _transition_stage(env_id, workflow_id, "ACTIVATING_SCENARIO", wf_status="RUNNING")
 
@@ -1075,7 +1126,7 @@ def _perform_stages(
         if env is None:
             env = rt.environment(fresh=True)
         if plan is None:
-            plan = ws.stage_prepare_plan(rt, scenario_id, env)
+            plan = restore_frozen_plan(env)
         req_run = ScenarioRunRequest(approved_by=(operator_ctx.operator_name if operator_ctx else "fixture-operator"), acknowledge=True)
         if not fixture:
             # Revalidate the (already consumed) activation authorization before this SECOND external mutation:
@@ -1325,7 +1376,7 @@ def _perform_stages(
             return False
 
         op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "PASS", "caller_principal": ""}
-        op_principal = op_check.get("caller_principal") or ""
+        op_principal = op_check.get("principal") or op_check.get("caller_principal") or ""
         sim_full = ws.strategies(rt, scenario_id, run_id)
 
         auth_ok, need_pause_reason = _assess_live_containment_auth(

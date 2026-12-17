@@ -41,6 +41,13 @@ def revision_payload(env: Environment) -> dict[str, Any]:
     return {
         "provider": env.provider,
         "project_id": env.project_id,
+        "project_number": env.project_number,
+        "firestore_database": env.firestore_database,
+        "region": env.region,
+        "discovery_complete": env.discovery_complete,
+        "guardrail_visibility": env.guardrail_visibility,
+        "resources": [r.model_dump(mode="json", exclude={"warnings"}) for r in sorted(env.resources, key=lambda r: r.id)],
+        "services": [s.model_dump(mode="json") for s in sorted(env.services, key=lambda s: s.id)],
         "identities": [
             {
                 **{
@@ -54,6 +61,7 @@ def revision_payload(env: Environment) -> dict[str, Any]:
             for i in sorted(env.identities, key=lambda item: item.id)
         ],
         "security_rules": {
+            "ruleset_name": env.security_rules.ruleset_name,
             "rules_version": env.security_rules.rules_version,
             "default_deny": env.security_rules.default_deny,
             "rules": [r.model_dump(mode="json") for r in sorted(env.security_rules.rules, key=lambda r: r.id)],

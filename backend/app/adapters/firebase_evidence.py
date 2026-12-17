@@ -99,12 +99,12 @@ def _flush_preinit_buffer() -> None:
     with _QUEUE_LOCK:
         pending = list(_PREINIT_BUFFER)
         _PREINIT_BUFFER.clear()
-    for env_id, event_id, payload in pending:
+    for index, (env_id, event_id, payload) in enumerate(pending):
         try:
             _persist_inbox_entry(env_id, event_id, payload)
         except Exception:  # noqa: BLE001
             with _QUEUE_LOCK:
-                _PREINIT_BUFFER.append((env_id, event_id, payload))
+                _PREINIT_BUFFER[0:0] = pending[index:]
             raise
 
 
@@ -149,15 +149,23 @@ class FirebaseEvidenceCollector:
                     .order_by(TelemetryInboxRow.id)
                     .limit(200)
                 ).all()
-                batch_ids = [r.id for r in rows]
+                batch_ids = []
                 records = []
                 for r in rows:
                     try:
-                        records.append(json.loads(r.payload_json))
-                    except ValueError:
-                        r.status = "FAILED"
+                        payload = json.loads(r.payload_json)
+                        from ..core.threat_intelligence import in_scope, normalize
+                        normalized = normalize(payload, self.lab, utcnow(), "live")
+                        if not in_scope(normalized, self.lab):
+                            r.status = "REJECTED_OUT_OF_SCOPE"
+                            r.last_error = "Telemetry is outside the configured laboratory scope"
+                            continue
+                        records.append(payload)
+                        batch_ids.append(r.id)
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        r.status = "QUARANTINED"
                         r.attempts = int(r.attempts or 0) + 1
-                        r.last_error = "Corrupt telemetry JSON in inbox"
+                        r.last_error = "Malformed telemetry in inbox"
             if not records:
                 self.last_error = None
                 return 0
@@ -206,14 +214,14 @@ def _inbox_counts(env_id: str) -> tuple[int, int]:
                 db.scalar(
                     select(func.count(TelemetryInboxRow.id)).where(
                         TelemetryInboxRow.environment_id == env_id,
-                        TelemetryInboxRow.status == "FAILED",
+                        TelemetryInboxRow.status.in_(("FAILED", "QUARANTINED")),
                     )
                 )
                 or 0
             )
             return pending, failed
     except Exception:  # noqa: BLE001
-        return 0, 0
+        return 0, 1
 
 
 def monitoring_health(
@@ -239,7 +247,9 @@ def monitoring_health(
             "last_error": last_error,
         }
 
-    status = "DEGRADED" if (last_error or failed_cnt > 0) else "HEALTHY"
+    from ..core.lab_model import as_utc
+    stale = last_poll_at is None or (utcnow() - as_utc(last_poll_at)).total_seconds() > 60
+    status = "DEGRADED" if (last_error or failed_cnt > 0 or stale) else "HEALTHY"
     return {
         "status": status,
         "mode": "firebase",

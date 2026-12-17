@@ -28,8 +28,8 @@ from ..core.threat_intelligence import sessions_from_incident
 from ..core.twin import build_graph, session_node_id
 from ..database import session_scope
 from ..errors import ServiceError, bad_request
-from ..models import IncidentRow
-from ..schemas import ChangeOp, ResetRequest
+from ..models import FirebaseSessionRow, IncidentRow, TelemetryInboxRow
+from ..schemas import AuthSession, ChangeOp, ResetRequest
 from . import incident_service as inc
 from .runtime import Runtime
 
@@ -39,6 +39,42 @@ def known_sessions(now=None, environment_id: str | None = None) -> list:
     now = now or utcnow()
     out, seen = [], set()
     with session_scope() as db:
+        from ..adapters.firebase_auth import get_retained_session_token
+        from ..core.lab_model import as_utc
+        q_sessions = select(FirebaseSessionRow)
+        if environment_id:
+            q_sessions = q_sessions.where(FirebaseSessionRow.environment_id == environment_id)
+        for saved in db.scalars(q_sessions).all():
+            claims = json.loads(saved.claims_json or "{}")
+            session = AuthSession(
+                id=saved.id, identity_id=saved.identity_id, uid=saved.uid, claims_snapshot=claims,
+                target_role=str(claims.get("elevated_role") or ("unknown" if saved.verification_status != "VERIFIED" else "")),
+                auth_time=saved.auth_time, issued_at=as_utc(saved.issued_at), expires_at=as_utc(saved.expires_at),
+                token_available_in_memory=get_retained_session_token(saved.id) is not None,
+            )
+            if session.active_at(now):
+                seen.add(session.id)
+                out.append(session)
+        q_inbox = select(TelemetryInboxRow)
+        if environment_id:
+            q_inbox = q_inbox.where(TelemetryInboxRow.environment_id == environment_id)
+        for record in db.scalars(q_inbox).all():
+            try:
+                event = json.loads(record.payload_json or "{}")
+                sid = event.get("issued_credential_ref")
+                if not sid or event.get("operation") != "firebase.auth.signInWithPassword":
+                    continue
+                issued = as_utc(datetime.fromisoformat(event["request_timestamp"]))
+                expires = as_utc(datetime.fromisoformat(event["token_expires_at"])) if event.get("token_expires_at") else None
+                s = AuthSession(id=sid, identity_id=event["actor_identity"], target_role=event.get("target_identity") or "",
+                                uid=event.get("actor_uid") or "", claims_snapshot=event.get("claims_snapshot") or {},
+                                auth_time=int(event.get("auth_time") or 0), issued_at=issued, expires_at=expires,
+                                source_event_id=event.get("event_id"), token_available_in_memory=get_retained_session_token(sid) is not None)
+                if s.id not in seen and s.active_at(now):
+                    seen.add(s.id)
+                    out.append(s)
+            except (KeyError, TypeError, ValueError):
+                continue
         q = select(IncidentRow).where(IncidentRow.run_id.is_not(None))
         if environment_id:
             q = q.where(IncidentRow.environment_id == environment_id)
@@ -126,11 +162,15 @@ def restoration_plan(
         for s in sessions
         if s.active_at(now) and env.identity(s.identity_id) is not None
     }
+    existing_protection = bool(env.document_service_policy.revoked_before_by_uid) or any(
+        ident.block_elevated_claims or int(ident.session_min_auth_time or 0) > 0
+        for ident in env.identities
+    )
     ops = reset_ops(
         env,
         lab,
         reenable_service_accounts,
-        preserve_session_protection=bool(active_targets),
+        preserve_session_protection=bool(active_targets) or existing_protection,
     )
     notes: list[str] = []
     if active_targets:
@@ -138,7 +178,7 @@ def restoration_plan(
 
         after = apply_ops(env.model_copy(deep=True), ops)
         still_exposed = {x["source_identity"] for x in session_exposure(after, sessions, now) if x["reachable_critical"] or x["unknown_critical"]}
-        revoke_ts = int(now.timestamp())
+        revoke_ts = int((cutoff or now).timestamp())
         for lid in sorted(still_exposed):
             ident = after.identity(lid)
             if ident and lid in REMEDIABLE_IDENTITIES:
@@ -261,7 +301,13 @@ def actual_verification(rt: Runtime, env_before, sessions, retries: int | None =
         session_checks = []
         for spec in sess_specs:
             try:
-                session_checks.append(run_probe(rt.adapter, spec, retries, backoff, settle_on="contained"))
+                probe_result = run_probe(rt.adapter, spec, retries, backoff, settle_on="contained")
+                session_checks.append(probe_result)
+                if not fixture and spec.get("session") is not None:
+                    with session_scope() as db:
+                        recorded = db.get(FirebaseSessionRow, spec["session"].id)
+                        if recorded is not None:
+                            recorded.containment_state = {"PASS": "CONTAINED", "FAIL": "EXPOSED"}.get(probe_result.get("status"), "UNKNOWN")
             except Exception as exc:  # noqa: BLE001
                 session_checks.append({"label": spec["label"], "status": "UNKNOWN", "outcome": "UNKNOWN", "detail": str(exc)})
 
@@ -350,6 +396,11 @@ def verify_reset(
             or int(env.identity(s.identity_id).session_min_auth_time or 0) > 0
         )
     }
+    protected_targets |= {
+        ident.id for ident in env.identities
+        if ident.block_elevated_claims or int(ident.session_min_auth_time or 0) > 0
+        or (ident.uid and ident.uid in env.document_service_policy.revoked_before_by_uid)
+    }
     remaining = reset_ops(
         env,
         lab,
@@ -402,6 +453,10 @@ def verify_reset(
         warnings.append("Live check: a retained Firebase ID token can still access protected data.")
     if actual is None or "UNKNOWN" in (actual_avail, actual_status):
         warnings.append("Actual verification unavailable or inconclusive.")
+    if actual is not None:
+        for probe in (actual.get("services") or []) + (actual.get("sessions") or []):
+            if probe.get("status") != "PASS":
+                warnings.append(f"{probe.get('label') or 'Verification probe'}: {probe.get('status', 'UNKNOWN')} - {probe.get('detail') or probe.get('outcome') or 'no details'}")
     if not guardrails_known:
         warnings.append("Firebase Security Rules or guardrail visibility is incomplete; baseline cannot be confirmed verified.")
 
@@ -428,8 +483,20 @@ def verify_reset(
 
 
 def preview(rt: Runtime, reenable_service_accounts: bool = True) -> dict:
+    from contextlib import nullcontext
+    scope = rt.adapter.recovery_quota() if hasattr(rt.adapter, "recovery_quota") else nullcontext()
+    with scope:
+        return _preview_impl(rt, reenable_service_accounts)
+
+
+def _preview_impl(rt: Runtime, reenable_service_accounts: bool = True) -> dict:
     from . import lab_controller
 
+    if not rt.settings.is_fixture and hasattr(rt.adapter, "quota_status"):
+        quota = rt.adapter.quota_status()
+        remaining = quota["max_firestore_ops_per_day"] - quota["ops_today"]
+        if remaining < 54:
+            raise ServiceError(429, "recovery_budget_insufficient", "The daily local Firebase budget has insufficient capacity for reset discovery and independent baseline verification. Retry after the daily counter resets.", {"remaining_estimated_ops": remaining, "minimum_estimated_ops": 54})
     env_id = rt.settings.environment_id
     env = rt.environment(fresh=True)
     sessions = known_sessions(environment_id=env_id)
@@ -624,6 +691,13 @@ def _advance_reset_stage(env_id: str, reset_id: str, next_stage: str, *, status:
 
 
 def execute(rt: Runtime, req: ResetRequest, *, operator_ctx=None) -> dict:
+    from contextlib import nullcontext
+    scope = rt.adapter.recovery_quota() if hasattr(rt.adapter, "recovery_quota") else nullcontext()
+    with scope:
+        return _execute_impl(rt, req, operator_ctx=operator_ctx)
+
+
+def _execute_impl(rt: Runtime, req: ResetRequest, *, operator_ctx=None) -> dict:
     from ..models import LabRecoveryRow, LabResetRow, OperationIntentRow, WorkflowAuthorizationRow, WorkflowPreviewRow
     from . import lab_controller, scenario_workspace
     from .workflow_models import initial_reset_stage_states
@@ -710,6 +784,15 @@ def execute(rt: Runtime, req: ResetRequest, *, operator_ctx=None) -> dict:
             reenable = req.reenable_service_accounts
             ops, _notes = restoration_plan(env, rt.lab, reenable, sessions, cutoff=utcnow())
             op_digest = ops_digest(ops)
+
+        if not rt.settings.is_fixture and hasattr(rt.adapter, "quota_status"):
+            quota = rt.adapter.quota_status()
+            remaining = quota["max_firestore_ops_per_day"] - quota["ops_today"]
+            needed = 30 + 13 * len(ops) + 2 * len(sessions)
+            if remaining < needed:
+                _advance_reset_stage(env_id, reset_id, "FINALIZING", status="FAILED", outcome="RESET_INCOMPLETE", baseline_verified=False,
+                                     warnings=["Reset was stopped before mutation because the local verification budget is insufficient."])
+                raise ServiceError(429, "recovery_budget_insufficient", "Insufficient local Firebase budget to apply and independently verify the approved reset; no reset mutation was started.", {"remaining_estimated_ops": remaining, "minimum_estimated_ops": needed})
 
         _advance_reset_stage(env_id, reset_id, "RESTORING")
         with lab_controller.short_mutation_lock(rt, "reset", reset_id, "restoring", fencing_token=fencing_token):

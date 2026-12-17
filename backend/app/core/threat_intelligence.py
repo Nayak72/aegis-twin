@@ -232,8 +232,17 @@ def _recorded(ev: dict) -> bool:
 def _match_operation(ev: dict, ctx: DetectionContext) -> dict | None:
     if ev.get("correlation_id"):
         for op in ctx.known_operations:
-            if op.get("correlation_id") == ev["correlation_id"]:
-                return op
+            if op.get("correlation_id") != ev["correlation_id"]:
+                continue
+            when = parse_time(ev["event_time"])
+            if not (parse_time(op["window_start"]) <= when <= parse_time(op["window_end"])):
+                continue
+            for match in op.get("match") or []:
+                if (match.get("actor_identity") == ev.get("actor_identity")
+                        and match.get("event_name") == ev.get("event_name")
+                        and (not match.get("target_resources") or set(match["target_resources"]) & set(ev.get("target_resources") or []))
+                        and (not match.get("object_key") or match["object_key"] == ev.get("document_id"))):
+                    return op
     return None
 
 
@@ -402,7 +411,7 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
 
         if not _recorded(ev):
             continue
-        if op and op["kind"] in ("remediation", "rollback", "reset", "scenario_setup", "baseline_verification"):
+        if op and op["kind"] in ("remediation", "rollback", "reset", "scenario_setup", "baseline_verification", "verification"):
             continue
         if ev.get("actor_is_operator") and (not op or op["kind"] in ("remediation", "rollback", "reset", "scenario_setup")):
             continue
@@ -537,6 +546,13 @@ def detect(events: list[dict], ctx: DetectionContext) -> tuple[list[dict], dict[
             unexpected = sum(1 for e in win if not e.get("_expected"))
             denied = sum(1 for e in win if e["outcome"] == "denied")
             own = [e for e in win if e.get("actor_identity") == root]
+            if root == "document-caller":
+                own = list({
+                    e.get("correlation_id") or e["event_id"]: e
+                    for e in own
+                    if e.get("service_name") == "document_service"
+                    and e.get("operation") in ("document_service.process", "document_service.invoke")
+                }.values())
             if unexpected >= ctx.unexpected_threshold:
                 burst_found = (win, f"{unexpected} unexpected operations within {ctx.burst_seconds}s")
             elif denied >= ctx.denied_threshold:

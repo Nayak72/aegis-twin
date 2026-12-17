@@ -27,6 +27,7 @@ if (-not (Test-Path (Join-Path $Root "frontend\node_modules"))) {
 if ($Mode -eq "fixture") {
     & $Py "scripts\configure_firebase.py" --mode fixture
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $env:AEGIS_OPERATOR_SECRET = 'op-DldLjUKKH8eOutJfQ3QbNzwhO0q-Nqw_'
 } elseif ($Mode -eq "firebase") {
     if ($DryRun) {
         & $Py "scripts\configure_firebase.py" --mode firebase --dry-run
@@ -37,6 +38,7 @@ if ($Mode -eq "fixture") {
 } elseif (-not (Test-Path (Join-Path $Root ".env"))) {
     & $Py "scripts\configure_firebase.py" --mode fixture
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $env:AEGIS_OPERATOR_SECRET = 'op-DldLjUKKH8eOutJfQ3QbNzwhO0q-Nqw_'
 }
 
 $env:WEB_CONCURRENCY = "1"

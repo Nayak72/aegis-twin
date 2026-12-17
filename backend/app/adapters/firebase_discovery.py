@@ -86,14 +86,23 @@ def get_firestore_doc_admin(sess, project_id: str, db: str, collection: str, doc
 
 def list_firestore_docs_map_admin(sess, project_id: str, db: str, collection: str, page_size: int = 25) -> dict[str, dict[str, Any]]:
     url = f"{FIRESTORE_BASE}/projects/{project_id}/databases/{db}/documents/{collection}"
-    resp = sess.get(url, params={"pageSize": page_size}, timeout=10)
-    if resp.status_code != 200:
-        return {}
     out: dict[str, dict[str, Any]] = {}
-    for d in resp.json().get("documents") or []:
-        name = str(d.get("name") or "")
-        if name:
-            out[name.rsplit("/", 1)[-1]] = decode_firestore_doc(d)
+    page_token = None
+    while True:
+        params = {"pageSize": page_size}
+        if page_token:
+            params["pageToken"] = page_token
+        resp = sess.get(url, params=params, timeout=10)
+        if resp.status_code != 200:
+            raise RuntimeError(f"Firestore listing {collection} failed: HTTP {resp.status_code}")
+        payload = resp.json()
+        for d in payload.get("documents") or []:
+            name = str(d.get("name") or "")
+            if name:
+                out[name.rsplit("/", 1)[-1]] = decode_firestore_doc(d)
+        page_token = payload.get("nextPageToken")
+        if not page_token:
+            break
     return out
 
 
@@ -191,12 +200,16 @@ def discover_environment(
     op_check = operator_check or validate_operator(settings, lab)
     if op_check.get("status") != "PASS":
         raise RuntimeError(op_check.get("detail") or "Firebase operator verification failed")
+    if not op_check.get("location"):
+        raise RuntimeError("Firestore database location was not verified.")
+    lab.region = str(op_check["location"])
 
     sess = admin_session(settings)
 
     # 1. Lookup designated lab Firebase Auth users and batch-read entitlements/session_controls
     emails = [lab.identity_email(lid) for lid in IDENTITY_IDS]
     auth_users = lookup_users_by_email(settings, emails)
+    users_map = list_firestore_docs_map_admin(sess, pid, db, "lab_users", page_size=25)
     ent_map = list_firestore_docs_map_admin(sess, pid, db, "lab_entitlements", page_size=25)
     ctrl_map = list_firestore_docs_map_admin(sess, pid, db, "session_controls", page_size=25)
 
@@ -228,6 +241,9 @@ def discover_environment(
 
         uid = u["uid"]
         lab.register_uid(lid, uid)
+        for collection, documents in (("lab_users", users_map), ("lab_entitlements", ent_map), ("session_controls", ctrl_map)):
+            if uid not in documents:
+                warnings.append(f"Required {collection} document for laboratory identity '{lid}' is missing; provision the laboratory before proceeding.")
         ent_doc = ent_map.get(uid) or {}
         ctrl_doc = ctrl_map.get(uid) or {}
 
@@ -347,6 +363,7 @@ def discover_environment(
         environment_id=lab.environment_id,
         project_id=pid,
         project_number=str(op_check.get("project_number") or settings.firebase_project_number),
+        firestore_database=db,
         region=str(op_check.get("location") or settings.region),
         plan="spark",
         billing_required=False,

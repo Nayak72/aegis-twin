@@ -536,10 +536,10 @@ def validate_boundary_authorization(
         if _utc(auth.expires_at) <= now:
             auth.status = "EXPIRED"
             failure = ServiceError(409, "authorization_expired", f"The {purpose} authorization expired; re-authorize.", {"auth_id": auth.id})
-        elif (auth.project_id or auth.account_id) != rt.settings.firebase_project_id or auth.region != rt.settings.region:
+        elif (auth.project_id or auth.account_id) != rt.settings.firebase_project_id or auth.region != rt.lab.region:
             auth.status = "INVALIDATED"
             failure = ServiceError(409, "authorization_scope_mismatch", "Authorization project/region mismatch.")
-        elif (auth.cloud_principal or auth.aws_principal_arn) and gcp_principal and (auth.cloud_principal or auth.aws_principal_arn) != gcp_principal:
+        elif not (auth.cloud_principal or auth.aws_principal_arn) or not gcp_principal or (auth.cloud_principal or auth.aws_principal_arn) != gcp_principal:
             auth.status = "INVALIDATED"
             failure = ServiceError(403, "principal_mismatch", "Firebase execution principal changed since authorization.")
         elif auth.environment_revision != expected_env_revision or auth.session_revision != expected_session_revision:
@@ -611,7 +611,10 @@ def _check_operator_still_valid(rt, operator_ctx: auth_service.OperatorContext |
     op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "PASS", "principal": ""}
     if op_check.get("status") != "PASS":
         raise ServiceError(403, "firebase_operator_invalid", op_check.get("detail") or "Firebase principal validation failed.")
-    return op_check.get("principal") or op_check.get("caller_principal") or ""
+    principal = op_check.get("principal") or op_check.get("caller_principal") or ""
+    if not principal:
+        raise ServiceError(403, "firebase_operator_invalid", "The effective Firebase operator principal could not be verified.")
+    return principal
 
 
 def revalidate_consumed_authorization(
@@ -641,9 +644,9 @@ def revalidate_consumed_authorization(
         if _utc(auth.expires_at) <= now:
             auth.status = "EXPIRED"
             raise ServiceError(409, "authorization_expired", f"The {purpose} authorization expired before the next mutation.")
-        if (auth.project_id or auth.account_id) != rt.settings.firebase_project_id or auth.region != rt.settings.region:
+        if (auth.project_id or auth.account_id) != rt.settings.firebase_project_id or auth.region != rt.lab.region:
             raise ServiceError(409, "authorization_scope_mismatch", "Authorization project/region mismatch.")
-        if (auth.cloud_principal or auth.aws_principal_arn) and gcp_principal and (auth.cloud_principal or auth.aws_principal_arn) != gcp_principal:
+        if not (auth.cloud_principal or auth.aws_principal_arn) or not gcp_principal or (auth.cloud_principal or auth.aws_principal_arn) != gcp_principal:
             raise ServiceError(403, "principal_mismatch", "Firebase execution principal changed since authorization.")
         if expected_digest and auth.activation_digest and auth.activation_digest != expected_digest:
             raise ServiceError(409, "authorization_digest_mismatch", "Planned operations changed since authorization.")
@@ -752,22 +755,31 @@ def ensure_startup_baseline_verified(rt) -> None:
         if not ready:
             return  # Non-HTTP TestClient or server not listening yet -> leave BASELINE_UNVERIFIED cleanly
 
-    actual = lab_reset.actual_verification(rt, env, sessions)
-    check = lab_reset.verify_reset(env, rt.lab, True, sessions, actual=actual, fixture=False)
-    ok = bool(check["baseline_verified"])
-    temp_prot = bool(check.get("temporary_protection"))
-    status = ("BASELINE_WITH_SESSION_PROTECTION" if temp_prot else "BASELINE_VERIFIED") if ok else "BASELINE_UNVERIFIED"
-    with session_scope() as db:
-        set_baseline_state(
-            db,
-            env_id,
-            verified=ok,
-            status=status,
-            baseline_revision=cur_rev if ok else None,
-            temporary_protection=temp_prot,
-            details={"startup_live_readonly_check": True, "warnings": check.get("warnings", [])},
-        )
-        bump_context_revision(db, env_id)
+    with rt.exclusive("startup_baseline_verification"):
+        with session_scope() as db:
+            if db.get(LabRecoveryRow, env_id) is not None and db.get(LabRecoveryRow, env_id).required:
+                return
+        env = rt.environment(fresh=True)
+        cur_rev = environment_revision(env)
+        sessions = lab_reset.known_sessions(environment_id=env_id)
+        if restore_baseline_ops(env, rt.lab, preserve_session_protection=True):
+            return
+        actual = lab_reset.actual_verification(rt, env, sessions)
+        check = lab_reset.verify_reset(env, rt.lab, True, sessions, actual=actual, fixture=False)
+        ok = bool(check["baseline_verified"])
+        temp_prot = bool(check.get("temporary_protection"))
+        status = ("BASELINE_WITH_SESSION_PROTECTION" if temp_prot else "BASELINE_VERIFIED") if ok else "BASELINE_UNVERIFIED"
+        with session_scope() as db:
+            set_baseline_state(
+                db,
+                env_id,
+                verified=ok,
+                status=status,
+                baseline_revision=cur_rev if ok else None,
+                temporary_protection=temp_prot,
+                details={"startup_live_readonly_check": True, "warnings": check.get("warnings", [])},
+            )
+            bump_context_revision(db, env_id)
 
 
 def derive_lab_health(db, env_id: str, rt, active_run: ScenarioRunRow | None = None) -> tuple[str, dict]:
@@ -919,6 +931,13 @@ def eligibility(db, env_id: str, rt, operator_authenticated: bool) -> dict:
 
 def serialize_workflow(row: ScenarioWorkflowRow) -> dict:
     stages = json.loads(row.stage_states_json or "{}")
+    # Earlier versions left this display state running after a recorded verification completed.
+    # Correct the returned timeline without rewriting the historical workflow or frozen report.
+    verification = stages.get("VERIFYING_OUTCOME")
+    if (row.status == "COMPLETED" and row.stage == "REPORT_READY" and row.security_status
+            and verification and verification.get("status") == "RUNNING"):
+        verification["status"] = "COMPLETED"
+        verification["finished_at"] = (stages.get("GENERATING_REPORT") or {}).get("started_at") or row.updated_at.isoformat()
     details = json.loads(row.details_json or "{}")
     return {
         "workflow_id": row.id,
@@ -1084,6 +1103,13 @@ def get_context(rt, request: Request | None = None, viewed_run_id: str | None = 
 
 
 def reverify_baseline(rt, operator_ctx: auth_service.OperatorContext, reason: str = "operator_requested") -> dict:
+    from contextlib import nullcontext
+    quota_scope = rt.adapter.recovery_quota() if hasattr(rt.adapter, "recovery_quota") else nullcontext()
+    with quota_scope, rt.exclusive("baseline_reverification"):
+        return _reverify_baseline_impl(rt, operator_ctx, reason)
+
+
+def _reverify_baseline_impl(rt, operator_ctx: auth_service.OperatorContext, reason: str = "operator_requested") -> dict:
     """Read-only baseline reverification.
 
     NEVER clears recovery_required while ANY UNCERTAIN OperationIntentRow remains unresolved or any baseline check fails.

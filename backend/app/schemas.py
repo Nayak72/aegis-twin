@@ -176,6 +176,7 @@ class Environment(BaseModel):
     environment_id: str = "fixture:local"
     project_id: str
     project_number: str = ""
+    firestore_database: str = "(default)"
     region: str = "local-spark"
     plan: str = "spark"
     billing_required: bool = False

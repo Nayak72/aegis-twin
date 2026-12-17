@@ -1,5 +1,5 @@
 import { ArrowRight } from 'lucide-react'
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api } from '../api/client'
 import { scenarioNumber, scenarioServices, shortTitle } from '../components/scenarios/meta'
@@ -51,6 +51,7 @@ export default function Overview() {
   const nav = useNavigate()
   const [scopeReview, setScopeReview] = useState(null)
   const scopeRequest = useRef(0)
+  useEffect(() => () => { scopeRequest.current += 1 }, [])
   const health = useApi((s) => api.monitoringHealth(s), ['health'], 30000)
   const activeSc = activeRun && scenarios.find((s) => s.id === activeRun.scenario_id)
   const mon = status?.monitoring
@@ -68,11 +69,20 @@ export default function Overview() {
   const reviewLiveScope = async (scenario) => {
     const request = ++scopeRequest.current
     setScopeReview({ scenarioId: scenario.id, name: shortTitle(scenario), loading: true })
-    try {
-      const scope = await api.previewLiveScope(scenario.id)
-      if (scopeRequest.current === request) setScopeReview({ scenarioId: scenario.id, name: shortTitle(scenario), scope })
-    } catch (error) {
-      if (scopeRequest.current === request) setScopeReview({ scenarioId: scenario.id, name: shortTitle(scenario), error })
+    for (let attempt = 0; attempt < 30 && scopeRequest.current === request; attempt++) {
+      try {
+        const scope = await api.previewLiveScope(scenario.id)
+        if (scopeRequest.current === request) setScopeReview({ scenarioId: scenario.id, name: shortTitle(scenario), scope })
+        return
+      } catch (error) {
+        if (scopeRequest.current !== request) return
+        if (error.code !== 'operation_in_progress' || attempt === 29) {
+          setScopeReview({ scenarioId: scenario.id, name: shortTitle(scenario), error })
+          return
+        }
+        setScopeReview({ scenarioId: scenario.id, name: shortTitle(scenario), loading: true, waiting: true })
+        await new Promise((resolve) => setTimeout(resolve, 2000))
+      }
     }
   }
   return (
@@ -96,7 +106,7 @@ export default function Overview() {
               liveMode={mode === 'firebase' && status?.dry_run === false} reviewLiveScope={reviewLiveScope} reviewingScope={scopeReview?.loading} />)}</ul>
           )}
         </div>
-        {status?.mode === 'firebase' && status?.dry_run === false && scopeReview && <LiveScopeReview scenarioName={scopeReview.name} scope={scopeReview.scope} loading={scopeReview.loading} error={scopeReview.error} />}
+        {status?.mode === 'firebase' && status?.dry_run === false && scopeReview && <LiveScopeReview scenarioName={scopeReview.name} scope={scopeReview.scope} loading={scopeReview.loading} waiting={scopeReview.waiting} error={scopeReview.error} onRetry={() => { const s = scenarios.find((item) => item.id === scopeReview.scenarioId); if (s) reviewLiveScope(s) }} />}
       </section>
       <div className="grid lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)] gap-8">
         <section aria-labelledby="act-title">

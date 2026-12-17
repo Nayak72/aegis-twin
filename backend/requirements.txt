@@ -7,3 +7,4 @@ python-dotenv==1.2.4
 httpx==0.29.0
 google-auth==2.63.6
 requests==2.34.2
+CacheControl==0.15.0

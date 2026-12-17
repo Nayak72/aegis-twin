@@ -37,6 +37,11 @@ _RUNTIME_TOKEN_CACHE: dict[str, Any] = {}
 _SAFE_DOC_ID_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{1,63}$")
 
 
+def invalidate_runtime_token(project_id: str) -> None:
+    with _RUNTIME_TOKEN_LOCK:
+        _RUNTIME_TOKEN_CACHE.pop(project_id, None)
+
+
 def _validate_synthetic_id(value: str, label: str = "customer_id") -> str:
     clean = (value or "").strip()
     if not _SAFE_DOC_ID_RE.fullmatch(clean) or ".." in clean:
@@ -85,7 +90,10 @@ class FirebaseDocumentBackend:
             if cached and cached["expires_at"] > now + timedelta(minutes=5):
                 self.runtime_uid = str(cached.get("localId") or "")
                 return cached["idToken"]
-            tok = sign_in_user(self.settings, "document", self.settings.document_email)
+            try:
+                tok = sign_in_user(self.settings, "document", self.settings.document_email)
+            except (FirebaseAuthError, requests.RequestException) as exc:
+                raise HTTPException(status_code=503, detail=f"Document Service runtime authentication failed ({type(exc).__name__})") from exc
             _RUNTIME_TOKEN_CACHE[self.settings.firebase_project_id] = tok
             self.runtime_uid = str(tok.get("localId") or "")
             return tok["idToken"]
@@ -96,7 +104,10 @@ class FirebaseDocumentBackend:
         id_token = self._runtime_id_token()
         url = f"{FIRESTORE_BASE}/projects/{pid}/databases/{db}/documents/{collection}/{doc_id}"
         req_ts = datetime.now(timezone.utc).isoformat()
-        resp = requests.get(url, headers={"Authorization": f"Bearer {id_token}"}, timeout=12)
+        try:
+            resp = requests.get(url, headers={"Authorization": f"Bearer {id_token}"}, timeout=12)
+        except requests.RequestException as exc:
+            raise HTTPException(status_code=503, detail=f"Downstream Firestore request failed ({type(exc).__name__})") from exc
         resp_ts = datetime.now(timezone.utc).isoformat()
         err_code = None
         if resp.status_code != 200:
@@ -161,9 +172,12 @@ def _authorize_caller_live(settings: Settings, authorization: str | None, caller
     sess = admin_session(settings)
     pid = settings.firebase_project_id
     db = settings.firestore_database or "(default)"
-    ent = get_firestore_doc_admin(sess, pid, db, "lab_entitlements", uid) or {}
-    ctrl = get_firestore_doc_admin(sess, pid, db, "session_controls", uid) or {}
-    ds_cfg = get_firestore_doc_admin(sess, pid, db, "lab_configuration", "document_service_policy") or {}
+    try:
+        ent = get_firestore_doc_admin(sess, pid, db, "lab_entitlements", uid) or {}
+        ctrl = get_firestore_doc_admin(sess, pid, db, "session_controls", uid) or {}
+        ds_cfg = get_firestore_doc_admin(sess, pid, db, "lab_configuration", "document_service_policy") or {}
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=503, detail=f"Caller entitlement or session-control discovery failed ({type(exc).__name__})") from exc
     caller_out["logical_id"] = str(ent.get("logical_id") or "")
 
     if ent.get("disabled") is True or ctrl.get("disabled") is True:
@@ -235,8 +249,8 @@ def create_document_service_router(settings: Settings | None = None) -> APIRoute
                         "target_resources": ["document-service"],
                         "document_id": customer_id,
                         "http_status": exc.status_code,
-                        "outcome": "denied",
-                        "firebase_error_code": "AUTHENTICATION_FAILED" if exc.status_code == 401 else "DOCUMENT_SERVICE_DENIED",
+                        "outcome": "denied" if exc.status_code in (401, 403) else "failure",
+                        "firebase_error_code": "AUTHENTICATION_FAILED" if exc.status_code == 401 else ("DOCUMENT_SERVICE_DENIED" if exc.status_code == 403 else "AUTHORIZATION_DISCOVERY_FAILED"),
                         "correlation_id": req.correlation_id,
                         "request_timestamp": req_ts,
                         "response_timestamp": resp_ts,
@@ -256,11 +270,12 @@ def create_document_service_router(settings: Settings | None = None) -> APIRoute
 
             doc_key = str(customer.get("document") or "").strip()
             doc_payload = None
-            if doc_key:
-                doc_key = _validate_synthetic_id(doc_key, "document_key")
-                doc_payload = store.get_document(doc_key, correlation_id=req.correlation_id)
-                if doc_payload is None:
-                    raise HTTPException(status_code=503, detail=f"Referenced protected document '{doc_key}' is unavailable")
+            if not doc_key:
+                raise HTTPException(status_code=503, detail="Customer record has no referenced protected document")
+            doc_key = _validate_synthetic_id(doc_key, "document_key")
+            doc_payload = store.get_document(doc_key, correlation_id=req.correlation_id)
+            if doc_payload is None:
+                raise HTTPException(status_code=503, detail=f"Referenced protected document '{doc_key}' is unavailable")
         except HTTPException as exc:
             resp_ts = datetime.now(timezone.utc).isoformat()
             record_telemetry_event(
