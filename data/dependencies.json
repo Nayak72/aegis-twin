@@ -4,22 +4,48 @@
       "id": "document-service",
       "name": "Document Service",
       "criticality": 8,
-      "identity": "lab-document-user",
-      "description": "Document user invokes the Lambda, whose execution role reads the customer document from S3 and the record from DynamoDB.",
+      "identity": "document-caller",
+      "description": "Authorized caller invokes the private Cloud Run document service, whose runtime service account reads customer documents from Cloud Storage and customer records from Firestore.",
       "requirements": [
-        {"id": "document_user_can_invoke_lambda", "principal": "lab-document-user", "action": "lambda:InvokeFunction", "resource": "aegis-document-service", "requires_active_credential": true},
-        {"id": "lambda_can_read_documents", "principal": "lab-lambda-role", "action": "s3:GetObject", "resource": "aegis-sensitive-data", "object_prefix": "documents/", "requires_active_credential": false},
-        {"id": "lambda_can_read_customer_records", "principal": "lab-lambda-role", "action": "dynamodb:GetItem", "resource": "aegis-customers", "requires_active_credential": false}
+        {
+          "id": "document_caller_can_invoke_cloud_run",
+          "principal": "document-caller",
+          "permission": "run.routes.invoke",
+          "resource": "document-service",
+          "requires_active_identity": true
+        },
+        {
+          "id": "runtime_sa_can_read_documents",
+          "principal": "document",
+          "permission": "storage.objects.get",
+          "resource": "sensitive-bucket",
+          "object_prefix": "documents/",
+          "requires_active_identity": true
+        },
+        {
+          "id": "runtime_sa_can_read_customers",
+          "principal": "document",
+          "permission": "datastore.entities.get",
+          "resource": "firestore-db",
+          "requires_active_identity": true
+        }
       ]
     },
     {
       "id": "reporting-service",
       "name": "Reporting Service",
       "criticality": 2,
-      "identity": "lab-reports-user",
-      "description": "Reporting user reads non-sensitive report files from the reporting bucket.",
+      "identity": "reports",
+      "description": "Reporting service account reads non-sensitive report artifacts from the reporting Cloud Storage bucket.",
       "requirements": [
-        {"id": "reports_user_can_read_report_assets", "principal": "lab-reports-user", "action": "s3:GetObject", "resource": "aegis-report-assets", "object_prefix": "reports/", "requires_active_credential": true}
+        {
+          "id": "reports_can_read_report_assets",
+          "principal": "reports",
+          "permission": "storage.objects.get",
+          "resource": "report-bucket",
+          "object_prefix": "reports/",
+          "requires_active_identity": true
+        }
       ]
     }
   ]

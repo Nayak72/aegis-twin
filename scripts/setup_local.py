@@ -1,7 +1,7 @@
 """One-time local setup: Python venv + backend deps, npm deps, .env from .env.example.
 
 Usage: python scripts/setup_local.py
-No AWS credentials are needed or read.
+No GCP credentials are needed or read for Fixture mode.
 """
 import shutil
 import subprocess

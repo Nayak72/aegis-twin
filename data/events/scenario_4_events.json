@@ -1,1536 +1,1342 @@
 {
   "dataset": "scenario_4",
-  "description": "Legitimate Document identity performs an abnormal burst of Document Service calls.",
+  "provider": "gcp",
+  "description": "Authorized document-caller SA generates an abnormal retrieval burst.",
   "labels": {
     "expect_incident": true,
     "scenario_id": "abnormal_data_collection"
   },
-  "note": "Synthetic CloudTrail-format records. ${...} placeholders and OFFSET+n times are rendered at replay.",
+  "note": "Synthetic GCP Cloud Audit Log / Cloud Run records. ${...} placeholders rendered per active LabMap.",
   "records": [
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 10,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREDOCUMENT",
-        "arn": "arn:aws:iam::${account}:user/${document_user}",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREDOCUMENT1",
-        "userName": "${document_user}"
-      },
-      "eventTime": "OFFSET+10",
-      "eventSource": "lambda.amazonaws.com",
-      "eventName": "Invoke",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "10.20.0.15",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "functionName": "arn:aws:lambda:${region}:${account}:function:${function}"
-      },
-      "responseElements": null,
-      "eventID": "c9b68aed-1d8c-5128-a4b2-1adfa564f986",
-      "readOnly": false,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::Lambda::Function",
-          "ARN": "arn:aws:lambda:${region}:${account}:function:${function}"
+      "logName": "projects/${project_id}/logs/run.googleapis.com%2Frequests",
+      "insertId": "fx-scenario_4-0000-27a36c23",
+      "timestamp": "OFFSET+10",
+      "trace": "projects/${project_id}/traces/corr-scenario_4-0",
+      "resource": {
+        "type": "cloud_run_revision",
+        "labels": {
+          "project_id": "${project_id}",
+          "service_name": "${document_service}",
+          "location": "${region}"
         }
-      ]
+      },
+      "httpRequest": {
+        "requestMethod": "POST",
+        "status": 200,
+        "remoteIp": "10.20.0.15"
+      },
+      "jsonPayload": {
+        "service": "document_service",
+        "event": "document_service.process",
+        "customer_id": "CUST001",
+        "correlation_id": "corr-scenario_4-0",
+        "authenticated_principal": "${document_caller_sa_email}",
+        "status_code": 200
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 11,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0001-262fdc65",
+      "timestamp": "OFFSET+11",
+      "resource": {
+        "type": "audited_resource",
+        "labels": {
+          "project_id": "${project_id}",
+          "database_id": "${firestore_db}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "firestore.googleapis.com",
+        "methodName": "google.firestore.v1.Firestore.GetDocument",
+        "resourceName": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST001",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST001",
+            "permission": "datastore.entities.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+11",
-      "eventSource": "dynamodb.amazonaws.com",
-      "eventName": "GetItem",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "tableName": "${table}",
-        "key": {
-          "customer_id": "CUST001"
-        }
-      },
-      "responseElements": null,
-      "eventID": "d28910fa-77e7-521e-82f7-bef1a7e83aaf",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::DynamoDB::Table",
-          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 11,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0002-155988a5",
+      "timestamp": "OFFSET+11",
+      "resource": {
+        "type": "gcs_bucket",
+        "labels": {
+          "project_id": "${project_id}",
+          "bucket_name": "${sensitive_bucket}",
+          "location": "${region}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "storage.googleapis.com",
+        "methodName": "storage.objects.get",
+        "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
+            "permission": "storage.objects.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+11",
-      "eventSource": "s3.amazonaws.com",
-      "eventName": "GetObject",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "bucketName": "${sensitive_bucket}",
-        "key": "documents/customer001.json"
-      },
-      "responseElements": null,
-      "eventID": "f22f0135-a91b-5de1-a695-c8463807fa30",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::S3::Object",
-          "ARN": "arn:aws:s3:::${sensitive_bucket}/documents/customer001.json"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 13,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREDOCUMENT",
-        "arn": "arn:aws:iam::${account}:user/${document_user}",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREDOCUMENT1",
-        "userName": "${document_user}"
-      },
-      "eventTime": "OFFSET+13",
-      "eventSource": "lambda.amazonaws.com",
-      "eventName": "Invoke",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "10.20.0.15",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "functionName": "arn:aws:lambda:${region}:${account}:function:${function}"
-      },
-      "responseElements": null,
-      "eventID": "cc3e1851-7387-5d68-9b80-286600269d0b",
-      "readOnly": false,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::Lambda::Function",
-          "ARN": "arn:aws:lambda:${region}:${account}:function:${function}"
+      "logName": "projects/${project_id}/logs/run.googleapis.com%2Frequests",
+      "insertId": "fx-scenario_4-0003-7da0d150",
+      "timestamp": "OFFSET+13",
+      "trace": "projects/${project_id}/traces/corr-scenario_4-3",
+      "resource": {
+        "type": "cloud_run_revision",
+        "labels": {
+          "project_id": "${project_id}",
+          "service_name": "${document_service}",
+          "location": "${region}"
         }
-      ]
+      },
+      "httpRequest": {
+        "requestMethod": "POST",
+        "status": 200,
+        "remoteIp": "10.20.0.15"
+      },
+      "jsonPayload": {
+        "service": "document_service",
+        "event": "document_service.process",
+        "customer_id": "CUST002",
+        "correlation_id": "corr-scenario_4-3",
+        "authenticated_principal": "${document_caller_sa_email}",
+        "status_code": 200
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 14,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0004-23f64ccc",
+      "timestamp": "OFFSET+14",
+      "resource": {
+        "type": "audited_resource",
+        "labels": {
+          "project_id": "${project_id}",
+          "database_id": "${firestore_db}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "firestore.googleapis.com",
+        "methodName": "google.firestore.v1.Firestore.GetDocument",
+        "resourceName": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST002",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST002",
+            "permission": "datastore.entities.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+14",
-      "eventSource": "dynamodb.amazonaws.com",
-      "eventName": "GetItem",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "tableName": "${table}",
-        "key": {
-          "customer_id": "CUST002"
-        }
-      },
-      "responseElements": null,
-      "eventID": "41a3e469-ce79-563d-b9e4-10d8e2aa415d",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::DynamoDB::Table",
-          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 14,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0005-3cdae1bb",
+      "timestamp": "OFFSET+14",
+      "resource": {
+        "type": "gcs_bucket",
+        "labels": {
+          "project_id": "${project_id}",
+          "bucket_name": "${sensitive_bucket}",
+          "location": "${region}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "storage.googleapis.com",
+        "methodName": "storage.objects.get",
+        "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer002.json",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer002.json",
+            "permission": "storage.objects.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+14",
-      "eventSource": "s3.amazonaws.com",
-      "eventName": "GetObject",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "bucketName": "${sensitive_bucket}",
-        "key": "documents/customer002.json"
-      },
-      "responseElements": null,
-      "eventID": "3a76bbef-d8b3-5b67-b858-9505adb9a992",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::S3::Object",
-          "ARN": "arn:aws:s3:::${sensitive_bucket}/documents/customer002.json"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 16,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREDOCUMENT",
-        "arn": "arn:aws:iam::${account}:user/${document_user}",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREDOCUMENT1",
-        "userName": "${document_user}"
-      },
-      "eventTime": "OFFSET+16",
-      "eventSource": "lambda.amazonaws.com",
-      "eventName": "Invoke",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "10.20.0.15",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "functionName": "arn:aws:lambda:${region}:${account}:function:${function}"
-      },
-      "responseElements": null,
-      "eventID": "86b14f66-4655-5bad-a6fb-bf2955502906",
-      "readOnly": false,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::Lambda::Function",
-          "ARN": "arn:aws:lambda:${region}:${account}:function:${function}"
+      "logName": "projects/${project_id}/logs/run.googleapis.com%2Frequests",
+      "insertId": "fx-scenario_4-0006-4525c508",
+      "timestamp": "OFFSET+16",
+      "trace": "projects/${project_id}/traces/corr-scenario_4-6",
+      "resource": {
+        "type": "cloud_run_revision",
+        "labels": {
+          "project_id": "${project_id}",
+          "service_name": "${document_service}",
+          "location": "${region}"
         }
-      ]
+      },
+      "httpRequest": {
+        "requestMethod": "POST",
+        "status": 200,
+        "remoteIp": "10.20.0.15"
+      },
+      "jsonPayload": {
+        "service": "document_service",
+        "event": "document_service.process",
+        "customer_id": "CUST003",
+        "correlation_id": "corr-scenario_4-6",
+        "authenticated_principal": "${document_caller_sa_email}",
+        "status_code": 200
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 17,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0007-e18fe574",
+      "timestamp": "OFFSET+17",
+      "resource": {
+        "type": "audited_resource",
+        "labels": {
+          "project_id": "${project_id}",
+          "database_id": "${firestore_db}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "firestore.googleapis.com",
+        "methodName": "google.firestore.v1.Firestore.GetDocument",
+        "resourceName": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST003",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST003",
+            "permission": "datastore.entities.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+17",
-      "eventSource": "dynamodb.amazonaws.com",
-      "eventName": "GetItem",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "tableName": "${table}",
-        "key": {
-          "customer_id": "CUST003"
-        }
-      },
-      "responseElements": null,
-      "eventID": "86383e6b-698c-5781-8213-51681ea7fc50",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::DynamoDB::Table",
-          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 17,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0008-136b8041",
+      "timestamp": "OFFSET+17",
+      "resource": {
+        "type": "gcs_bucket",
+        "labels": {
+          "project_id": "${project_id}",
+          "bucket_name": "${sensitive_bucket}",
+          "location": "${region}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "storage.googleapis.com",
+        "methodName": "storage.objects.get",
+        "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer003.json",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer003.json",
+            "permission": "storage.objects.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+17",
-      "eventSource": "s3.amazonaws.com",
-      "eventName": "GetObject",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "bucketName": "${sensitive_bucket}",
-        "key": "documents/customer003.json"
-      },
-      "responseElements": null,
-      "eventID": "885c5c2a-1ac1-52cd-8ef8-be786628cf4d",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::S3::Object",
-          "ARN": "arn:aws:s3:::${sensitive_bucket}/documents/customer003.json"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 19,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREDOCUMENT",
-        "arn": "arn:aws:iam::${account}:user/${document_user}",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREDOCUMENT1",
-        "userName": "${document_user}"
-      },
-      "eventTime": "OFFSET+19",
-      "eventSource": "lambda.amazonaws.com",
-      "eventName": "Invoke",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "10.20.0.15",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "functionName": "arn:aws:lambda:${region}:${account}:function:${function}"
-      },
-      "responseElements": null,
-      "eventID": "11a94602-3dc1-54d6-a757-162d47c858bb",
-      "readOnly": false,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::Lambda::Function",
-          "ARN": "arn:aws:lambda:${region}:${account}:function:${function}"
+      "logName": "projects/${project_id}/logs/run.googleapis.com%2Frequests",
+      "insertId": "fx-scenario_4-0009-d7c6e8eb",
+      "timestamp": "OFFSET+19",
+      "trace": "projects/${project_id}/traces/corr-scenario_4-9",
+      "resource": {
+        "type": "cloud_run_revision",
+        "labels": {
+          "project_id": "${project_id}",
+          "service_name": "${document_service}",
+          "location": "${region}"
         }
-      ]
+      },
+      "httpRequest": {
+        "requestMethod": "POST",
+        "status": 200,
+        "remoteIp": "10.20.0.15"
+      },
+      "jsonPayload": {
+        "service": "document_service",
+        "event": "document_service.process",
+        "customer_id": "CUST004",
+        "correlation_id": "corr-scenario_4-9",
+        "authenticated_principal": "${document_caller_sa_email}",
+        "status_code": 200
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 20,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0010-4fbd5dd6",
+      "timestamp": "OFFSET+20",
+      "resource": {
+        "type": "audited_resource",
+        "labels": {
+          "project_id": "${project_id}",
+          "database_id": "${firestore_db}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "firestore.googleapis.com",
+        "methodName": "google.firestore.v1.Firestore.GetDocument",
+        "resourceName": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST004",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST004",
+            "permission": "datastore.entities.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+20",
-      "eventSource": "dynamodb.amazonaws.com",
-      "eventName": "GetItem",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "tableName": "${table}",
-        "key": {
-          "customer_id": "CUST004"
-        }
-      },
-      "responseElements": null,
-      "eventID": "109a4fd2-4728-5328-8a2c-00d08367ed91",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::DynamoDB::Table",
-          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 20,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0011-ce3e2ffb",
+      "timestamp": "OFFSET+20",
+      "resource": {
+        "type": "gcs_bucket",
+        "labels": {
+          "project_id": "${project_id}",
+          "bucket_name": "${sensitive_bucket}",
+          "location": "${region}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "storage.googleapis.com",
+        "methodName": "storage.objects.get",
+        "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer004.json",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer004.json",
+            "permission": "storage.objects.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+20",
-      "eventSource": "s3.amazonaws.com",
-      "eventName": "GetObject",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "bucketName": "${sensitive_bucket}",
-        "key": "documents/customer004.json"
-      },
-      "responseElements": null,
-      "eventID": "146bcf67-8e89-5497-a9d0-6c5c97d1c8d9",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::S3::Object",
-          "ARN": "arn:aws:s3:::${sensitive_bucket}/documents/customer004.json"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 22,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREDOCUMENT",
-        "arn": "arn:aws:iam::${account}:user/${document_user}",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREDOCUMENT1",
-        "userName": "${document_user}"
-      },
-      "eventTime": "OFFSET+22",
-      "eventSource": "lambda.amazonaws.com",
-      "eventName": "Invoke",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "10.20.0.15",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "functionName": "arn:aws:lambda:${region}:${account}:function:${function}"
-      },
-      "responseElements": null,
-      "eventID": "f5072b31-d7ae-5b84-bda1-6496967b09a7",
-      "readOnly": false,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::Lambda::Function",
-          "ARN": "arn:aws:lambda:${region}:${account}:function:${function}"
+      "logName": "projects/${project_id}/logs/run.googleapis.com%2Frequests",
+      "insertId": "fx-scenario_4-0012-bfd88f69",
+      "timestamp": "OFFSET+22",
+      "trace": "projects/${project_id}/traces/corr-scenario_4-12",
+      "resource": {
+        "type": "cloud_run_revision",
+        "labels": {
+          "project_id": "${project_id}",
+          "service_name": "${document_service}",
+          "location": "${region}"
         }
-      ]
+      },
+      "httpRequest": {
+        "requestMethod": "POST",
+        "status": 200,
+        "remoteIp": "10.20.0.15"
+      },
+      "jsonPayload": {
+        "service": "document_service",
+        "event": "document_service.process",
+        "customer_id": "CUST005",
+        "correlation_id": "corr-scenario_4-12",
+        "authenticated_principal": "${document_caller_sa_email}",
+        "status_code": 200
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 23,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0013-455af166",
+      "timestamp": "OFFSET+23",
+      "resource": {
+        "type": "audited_resource",
+        "labels": {
+          "project_id": "${project_id}",
+          "database_id": "${firestore_db}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "firestore.googleapis.com",
+        "methodName": "google.firestore.v1.Firestore.GetDocument",
+        "resourceName": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST005",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST005",
+            "permission": "datastore.entities.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+23",
-      "eventSource": "dynamodb.amazonaws.com",
-      "eventName": "GetItem",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "tableName": "${table}",
-        "key": {
-          "customer_id": "CUST005"
-        }
-      },
-      "responseElements": null,
-      "eventID": "f264ff94-8d99-5240-a284-829cfa5cf5a8",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::DynamoDB::Table",
-          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 23,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0014-86fe8d02",
+      "timestamp": "OFFSET+23",
+      "resource": {
+        "type": "gcs_bucket",
+        "labels": {
+          "project_id": "${project_id}",
+          "bucket_name": "${sensitive_bucket}",
+          "location": "${region}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "storage.googleapis.com",
+        "methodName": "storage.objects.get",
+        "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer005.json",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer005.json",
+            "permission": "storage.objects.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+23",
-      "eventSource": "s3.amazonaws.com",
-      "eventName": "GetObject",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "bucketName": "${sensitive_bucket}",
-        "key": "documents/customer005.json"
-      },
-      "responseElements": null,
-      "eventID": "3a3848e8-a86d-5ce6-a7f8-3c58dffb5dfb",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::S3::Object",
-          "ARN": "arn:aws:s3:::${sensitive_bucket}/documents/customer005.json"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 25,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREDOCUMENT",
-        "arn": "arn:aws:iam::${account}:user/${document_user}",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREDOCUMENT1",
-        "userName": "${document_user}"
-      },
-      "eventTime": "OFFSET+25",
-      "eventSource": "lambda.amazonaws.com",
-      "eventName": "Invoke",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "10.20.0.15",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "functionName": "arn:aws:lambda:${region}:${account}:function:${function}"
-      },
-      "responseElements": null,
-      "eventID": "92def84f-facc-5d43-a7f1-acf1bfcdf791",
-      "readOnly": false,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::Lambda::Function",
-          "ARN": "arn:aws:lambda:${region}:${account}:function:${function}"
+      "logName": "projects/${project_id}/logs/run.googleapis.com%2Frequests",
+      "insertId": "fx-scenario_4-0015-c588595b",
+      "timestamp": "OFFSET+25",
+      "trace": "projects/${project_id}/traces/corr-scenario_4-15",
+      "resource": {
+        "type": "cloud_run_revision",
+        "labels": {
+          "project_id": "${project_id}",
+          "service_name": "${document_service}",
+          "location": "${region}"
         }
-      ]
+      },
+      "httpRequest": {
+        "requestMethod": "POST",
+        "status": 200,
+        "remoteIp": "10.20.0.15"
+      },
+      "jsonPayload": {
+        "service": "document_service",
+        "event": "document_service.process",
+        "customer_id": "CUST006",
+        "correlation_id": "corr-scenario_4-15",
+        "authenticated_principal": "${document_caller_sa_email}",
+        "status_code": 200
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 26,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0016-efa89acb",
+      "timestamp": "OFFSET+26",
+      "resource": {
+        "type": "audited_resource",
+        "labels": {
+          "project_id": "${project_id}",
+          "database_id": "${firestore_db}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "firestore.googleapis.com",
+        "methodName": "google.firestore.v1.Firestore.GetDocument",
+        "resourceName": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST006",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST006",
+            "permission": "datastore.entities.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+26",
-      "eventSource": "dynamodb.amazonaws.com",
-      "eventName": "GetItem",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "tableName": "${table}",
-        "key": {
-          "customer_id": "CUST006"
-        }
-      },
-      "responseElements": null,
-      "eventID": "415d76b4-4f36-5caf-b059-e2a918a62ada",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::DynamoDB::Table",
-          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 28,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREDOCUMENT",
-        "arn": "arn:aws:iam::${account}:user/${document_user}",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREDOCUMENT1",
-        "userName": "${document_user}"
-      },
-      "eventTime": "OFFSET+28",
-      "eventSource": "lambda.amazonaws.com",
-      "eventName": "Invoke",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "10.20.0.15",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "functionName": "arn:aws:lambda:${region}:${account}:function:${function}"
-      },
-      "responseElements": null,
-      "eventID": "d55a76d7-0c28-512c-86cc-46ed68e2f866",
-      "readOnly": false,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::Lambda::Function",
-          "ARN": "arn:aws:lambda:${region}:${account}:function:${function}"
+      "logName": "projects/${project_id}/logs/run.googleapis.com%2Frequests",
+      "insertId": "fx-scenario_4-0017-e41e2215",
+      "timestamp": "OFFSET+28",
+      "trace": "projects/${project_id}/traces/corr-scenario_4-17",
+      "resource": {
+        "type": "cloud_run_revision",
+        "labels": {
+          "project_id": "${project_id}",
+          "service_name": "${document_service}",
+          "location": "${region}"
         }
-      ]
+      },
+      "httpRequest": {
+        "requestMethod": "POST",
+        "status": 200,
+        "remoteIp": "10.20.0.15"
+      },
+      "jsonPayload": {
+        "service": "document_service",
+        "event": "document_service.process",
+        "customer_id": "CUST007",
+        "correlation_id": "corr-scenario_4-17",
+        "authenticated_principal": "${document_caller_sa_email}",
+        "status_code": 200
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 29,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0018-5eaeb87f",
+      "timestamp": "OFFSET+29",
+      "resource": {
+        "type": "audited_resource",
+        "labels": {
+          "project_id": "${project_id}",
+          "database_id": "${firestore_db}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "firestore.googleapis.com",
+        "methodName": "google.firestore.v1.Firestore.GetDocument",
+        "resourceName": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST007",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST007",
+            "permission": "datastore.entities.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+29",
-      "eventSource": "dynamodb.amazonaws.com",
-      "eventName": "GetItem",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "tableName": "${table}",
-        "key": {
-          "customer_id": "CUST007"
-        }
-      },
-      "responseElements": null,
-      "eventID": "9e1480d1-dc46-557a-af0b-b2cb69a23459",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::DynamoDB::Table",
-          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 31,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREDOCUMENT",
-        "arn": "arn:aws:iam::${account}:user/${document_user}",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREDOCUMENT1",
-        "userName": "${document_user}"
-      },
-      "eventTime": "OFFSET+31",
-      "eventSource": "lambda.amazonaws.com",
-      "eventName": "Invoke",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "10.20.0.15",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "functionName": "arn:aws:lambda:${region}:${account}:function:${function}"
-      },
-      "responseElements": null,
-      "eventID": "e317b53e-4751-5553-9a9c-be9c81889242",
-      "readOnly": false,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::Lambda::Function",
-          "ARN": "arn:aws:lambda:${region}:${account}:function:${function}"
+      "logName": "projects/${project_id}/logs/run.googleapis.com%2Frequests",
+      "insertId": "fx-scenario_4-0019-d83bd949",
+      "timestamp": "OFFSET+31",
+      "trace": "projects/${project_id}/traces/corr-scenario_4-19",
+      "resource": {
+        "type": "cloud_run_revision",
+        "labels": {
+          "project_id": "${project_id}",
+          "service_name": "${document_service}",
+          "location": "${region}"
         }
-      ]
+      },
+      "httpRequest": {
+        "requestMethod": "POST",
+        "status": 200,
+        "remoteIp": "10.20.0.15"
+      },
+      "jsonPayload": {
+        "service": "document_service",
+        "event": "document_service.process",
+        "customer_id": "CUST008",
+        "correlation_id": "corr-scenario_4-19",
+        "authenticated_principal": "${document_caller_sa_email}",
+        "status_code": 200
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 32,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0020-623c966b",
+      "timestamp": "OFFSET+32",
+      "resource": {
+        "type": "audited_resource",
+        "labels": {
+          "project_id": "${project_id}",
+          "database_id": "${firestore_db}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "firestore.googleapis.com",
+        "methodName": "google.firestore.v1.Firestore.GetDocument",
+        "resourceName": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST008",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST008",
+            "permission": "datastore.entities.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+32",
-      "eventSource": "dynamodb.amazonaws.com",
-      "eventName": "GetItem",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "tableName": "${table}",
-        "key": {
-          "customer_id": "CUST008"
-        }
-      },
-      "responseElements": null,
-      "eventID": "454255d3-aba0-56e7-9093-9abb046b3439",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::DynamoDB::Table",
-          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 34,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREDOCUMENT",
-        "arn": "arn:aws:iam::${account}:user/${document_user}",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREDOCUMENT1",
-        "userName": "${document_user}"
-      },
-      "eventTime": "OFFSET+34",
-      "eventSource": "lambda.amazonaws.com",
-      "eventName": "Invoke",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "10.20.0.15",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "functionName": "arn:aws:lambda:${region}:${account}:function:${function}"
-      },
-      "responseElements": null,
-      "eventID": "bf3d4443-90aa-597f-b491-7aa9240444ba",
-      "readOnly": false,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::Lambda::Function",
-          "ARN": "arn:aws:lambda:${region}:${account}:function:${function}"
+      "logName": "projects/${project_id}/logs/run.googleapis.com%2Frequests",
+      "insertId": "fx-scenario_4-0021-b93ab00f",
+      "timestamp": "OFFSET+34",
+      "trace": "projects/${project_id}/traces/corr-scenario_4-21",
+      "resource": {
+        "type": "cloud_run_revision",
+        "labels": {
+          "project_id": "${project_id}",
+          "service_name": "${document_service}",
+          "location": "${region}"
         }
-      ]
+      },
+      "httpRequest": {
+        "requestMethod": "POST",
+        "status": 200,
+        "remoteIp": "10.20.0.15"
+      },
+      "jsonPayload": {
+        "service": "document_service",
+        "event": "document_service.process",
+        "customer_id": "CUST009",
+        "correlation_id": "corr-scenario_4-21",
+        "authenticated_principal": "${document_caller_sa_email}",
+        "status_code": 200
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 35,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0022-42ebc188",
+      "timestamp": "OFFSET+35",
+      "resource": {
+        "type": "audited_resource",
+        "labels": {
+          "project_id": "${project_id}",
+          "database_id": "${firestore_db}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "firestore.googleapis.com",
+        "methodName": "google.firestore.v1.Firestore.GetDocument",
+        "resourceName": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST009",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST009",
+            "permission": "datastore.entities.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+35",
-      "eventSource": "dynamodb.amazonaws.com",
-      "eventName": "GetItem",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "tableName": "${table}",
-        "key": {
-          "customer_id": "CUST009"
-        }
-      },
-      "responseElements": null,
-      "eventID": "49f3da74-1145-5e54-9404-a4b874684c3e",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::DynamoDB::Table",
-          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 37,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREDOCUMENT",
-        "arn": "arn:aws:iam::${account}:user/${document_user}",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREDOCUMENT1",
-        "userName": "${document_user}"
-      },
-      "eventTime": "OFFSET+37",
-      "eventSource": "lambda.amazonaws.com",
-      "eventName": "Invoke",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "10.20.0.15",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "functionName": "arn:aws:lambda:${region}:${account}:function:${function}"
-      },
-      "responseElements": null,
-      "eventID": "d1e9c5db-93a9-52f4-86f3-2fbcf2dc4813",
-      "readOnly": false,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::Lambda::Function",
-          "ARN": "arn:aws:lambda:${region}:${account}:function:${function}"
+      "logName": "projects/${project_id}/logs/run.googleapis.com%2Frequests",
+      "insertId": "fx-scenario_4-0023-219daaa8",
+      "timestamp": "OFFSET+37",
+      "trace": "projects/${project_id}/traces/corr-scenario_4-23",
+      "resource": {
+        "type": "cloud_run_revision",
+        "labels": {
+          "project_id": "${project_id}",
+          "service_name": "${document_service}",
+          "location": "${region}"
         }
-      ]
+      },
+      "httpRequest": {
+        "requestMethod": "POST",
+        "status": 200,
+        "remoteIp": "10.20.0.15"
+      },
+      "jsonPayload": {
+        "service": "document_service",
+        "event": "document_service.process",
+        "customer_id": "CUST010",
+        "correlation_id": "corr-scenario_4-23",
+        "authenticated_principal": "${document_caller_sa_email}",
+        "status_code": 200
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 38,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0024-11e1294e",
+      "timestamp": "OFFSET+38",
+      "resource": {
+        "type": "audited_resource",
+        "labels": {
+          "project_id": "${project_id}",
+          "database_id": "${firestore_db}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "firestore.googleapis.com",
+        "methodName": "google.firestore.v1.Firestore.GetDocument",
+        "resourceName": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST010",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST010",
+            "permission": "datastore.entities.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+38",
-      "eventSource": "dynamodb.amazonaws.com",
-      "eventName": "GetItem",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "tableName": "${table}",
-        "key": {
-          "customer_id": "CUST010"
-        }
-      },
-      "responseElements": null,
-      "eventID": "033d199f-f3e3-5c8e-92cc-a4ab47c940ab",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::DynamoDB::Table",
-          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 40,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREDOCUMENT",
-        "arn": "arn:aws:iam::${account}:user/${document_user}",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREDOCUMENT1",
-        "userName": "${document_user}"
-      },
-      "eventTime": "OFFSET+40",
-      "eventSource": "lambda.amazonaws.com",
-      "eventName": "Invoke",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "10.20.0.15",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "functionName": "arn:aws:lambda:${region}:${account}:function:${function}"
-      },
-      "responseElements": null,
-      "eventID": "9b9a670b-2542-5b37-8f76-19068322541d",
-      "readOnly": false,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::Lambda::Function",
-          "ARN": "arn:aws:lambda:${region}:${account}:function:${function}"
+      "logName": "projects/${project_id}/logs/run.googleapis.com%2Frequests",
+      "insertId": "fx-scenario_4-0025-25472ea7",
+      "timestamp": "OFFSET+40",
+      "trace": "projects/${project_id}/traces/corr-scenario_4-25",
+      "resource": {
+        "type": "cloud_run_revision",
+        "labels": {
+          "project_id": "${project_id}",
+          "service_name": "${document_service}",
+          "location": "${region}"
         }
-      ]
+      },
+      "httpRequest": {
+        "requestMethod": "POST",
+        "status": 200,
+        "remoteIp": "10.20.0.15"
+      },
+      "jsonPayload": {
+        "service": "document_service",
+        "event": "document_service.process",
+        "customer_id": "CUST001",
+        "correlation_id": "corr-scenario_4-25",
+        "authenticated_principal": "${document_caller_sa_email}",
+        "status_code": 200
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 41,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0026-6c167e13",
+      "timestamp": "OFFSET+41",
+      "resource": {
+        "type": "audited_resource",
+        "labels": {
+          "project_id": "${project_id}",
+          "database_id": "${firestore_db}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "firestore.googleapis.com",
+        "methodName": "google.firestore.v1.Firestore.GetDocument",
+        "resourceName": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST001",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST001",
+            "permission": "datastore.entities.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+41",
-      "eventSource": "dynamodb.amazonaws.com",
-      "eventName": "GetItem",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "tableName": "${table}",
-        "key": {
-          "customer_id": "CUST001"
-        }
-      },
-      "responseElements": null,
-      "eventID": "e290e318-caf1-56a5-a5f3-09e51592b1af",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::DynamoDB::Table",
-          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 41,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0027-ac2a4734",
+      "timestamp": "OFFSET+41",
+      "resource": {
+        "type": "gcs_bucket",
+        "labels": {
+          "project_id": "${project_id}",
+          "bucket_name": "${sensitive_bucket}",
+          "location": "${region}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "storage.googleapis.com",
+        "methodName": "storage.objects.get",
+        "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
+            "permission": "storage.objects.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+41",
-      "eventSource": "s3.amazonaws.com",
-      "eventName": "GetObject",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "bucketName": "${sensitive_bucket}",
-        "key": "documents/customer001.json"
-      },
-      "responseElements": null,
-      "eventID": "d7b6d6ca-4e59-5c4d-a1b4-795724814421",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::S3::Object",
-          "ARN": "arn:aws:s3:::${sensitive_bucket}/documents/customer001.json"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 43,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREDOCUMENT",
-        "arn": "arn:aws:iam::${account}:user/${document_user}",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREDOCUMENT1",
-        "userName": "${document_user}"
-      },
-      "eventTime": "OFFSET+43",
-      "eventSource": "lambda.amazonaws.com",
-      "eventName": "Invoke",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "10.20.0.15",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "functionName": "arn:aws:lambda:${region}:${account}:function:${function}"
-      },
-      "responseElements": null,
-      "eventID": "fb9a8fd2-b31b-54c7-aaa4-7baf4b1164e6",
-      "readOnly": false,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::Lambda::Function",
-          "ARN": "arn:aws:lambda:${region}:${account}:function:${function}"
+      "logName": "projects/${project_id}/logs/run.googleapis.com%2Frequests",
+      "insertId": "fx-scenario_4-0028-257a9aea",
+      "timestamp": "OFFSET+43",
+      "trace": "projects/${project_id}/traces/corr-scenario_4-28",
+      "resource": {
+        "type": "cloud_run_revision",
+        "labels": {
+          "project_id": "${project_id}",
+          "service_name": "${document_service}",
+          "location": "${region}"
         }
-      ]
+      },
+      "httpRequest": {
+        "requestMethod": "POST",
+        "status": 200,
+        "remoteIp": "10.20.0.15"
+      },
+      "jsonPayload": {
+        "service": "document_service",
+        "event": "document_service.process",
+        "customer_id": "CUST002",
+        "correlation_id": "corr-scenario_4-28",
+        "authenticated_principal": "${document_caller_sa_email}",
+        "status_code": 200
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 44,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0029-e8187775",
+      "timestamp": "OFFSET+44",
+      "resource": {
+        "type": "audited_resource",
+        "labels": {
+          "project_id": "${project_id}",
+          "database_id": "${firestore_db}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "firestore.googleapis.com",
+        "methodName": "google.firestore.v1.Firestore.GetDocument",
+        "resourceName": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST002",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST002",
+            "permission": "datastore.entities.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+44",
-      "eventSource": "dynamodb.amazonaws.com",
-      "eventName": "GetItem",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "tableName": "${table}",
-        "key": {
-          "customer_id": "CUST002"
-        }
-      },
-      "responseElements": null,
-      "eventID": "3093ff3e-a608-550f-b0f1-078b503d73b4",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::DynamoDB::Table",
-          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 44,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0030-30072df5",
+      "timestamp": "OFFSET+44",
+      "resource": {
+        "type": "gcs_bucket",
+        "labels": {
+          "project_id": "${project_id}",
+          "bucket_name": "${sensitive_bucket}",
+          "location": "${region}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "storage.googleapis.com",
+        "methodName": "storage.objects.get",
+        "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer002.json",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer002.json",
+            "permission": "storage.objects.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+44",
-      "eventSource": "s3.amazonaws.com",
-      "eventName": "GetObject",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "bucketName": "${sensitive_bucket}",
-        "key": "documents/customer002.json"
-      },
-      "responseElements": null,
-      "eventID": "9da0def3-fc1f-5700-bdb0-884831c30b57",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::S3::Object",
-          "ARN": "arn:aws:s3:::${sensitive_bucket}/documents/customer002.json"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 46,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREDOCUMENT",
-        "arn": "arn:aws:iam::${account}:user/${document_user}",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREDOCUMENT1",
-        "userName": "${document_user}"
-      },
-      "eventTime": "OFFSET+46",
-      "eventSource": "lambda.amazonaws.com",
-      "eventName": "Invoke",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "10.20.0.15",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "functionName": "arn:aws:lambda:${region}:${account}:function:${function}"
-      },
-      "responseElements": null,
-      "eventID": "7f8e2134-63b3-5510-9eb8-ae17d0000cdd",
-      "readOnly": false,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::Lambda::Function",
-          "ARN": "arn:aws:lambda:${region}:${account}:function:${function}"
+      "logName": "projects/${project_id}/logs/run.googleapis.com%2Frequests",
+      "insertId": "fx-scenario_4-0031-a15b2368",
+      "timestamp": "OFFSET+46",
+      "trace": "projects/${project_id}/traces/corr-scenario_4-31",
+      "resource": {
+        "type": "cloud_run_revision",
+        "labels": {
+          "project_id": "${project_id}",
+          "service_name": "${document_service}",
+          "location": "${region}"
         }
-      ]
+      },
+      "httpRequest": {
+        "requestMethod": "POST",
+        "status": 200,
+        "remoteIp": "10.20.0.15"
+      },
+      "jsonPayload": {
+        "service": "document_service",
+        "event": "document_service.process",
+        "customer_id": "CUST003",
+        "correlation_id": "corr-scenario_4-31",
+        "authenticated_principal": "${document_caller_sa_email}",
+        "status_code": 200
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 47,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0032-70843197",
+      "timestamp": "OFFSET+47",
+      "resource": {
+        "type": "audited_resource",
+        "labels": {
+          "project_id": "${project_id}",
+          "database_id": "${firestore_db}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "firestore.googleapis.com",
+        "methodName": "google.firestore.v1.Firestore.GetDocument",
+        "resourceName": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST003",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST003",
+            "permission": "datastore.entities.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+47",
-      "eventSource": "dynamodb.amazonaws.com",
-      "eventName": "GetItem",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "tableName": "${table}",
-        "key": {
-          "customer_id": "CUST003"
-        }
-      },
-      "responseElements": null,
-      "eventID": "2d58f918-f99a-5f88-a411-ae1fda0a295d",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::DynamoDB::Table",
-          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 47,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0033-c687061b",
+      "timestamp": "OFFSET+47",
+      "resource": {
+        "type": "gcs_bucket",
+        "labels": {
+          "project_id": "${project_id}",
+          "bucket_name": "${sensitive_bucket}",
+          "location": "${region}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "storage.googleapis.com",
+        "methodName": "storage.objects.get",
+        "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer003.json",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer003.json",
+            "permission": "storage.objects.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+47",
-      "eventSource": "s3.amazonaws.com",
-      "eventName": "GetObject",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "bucketName": "${sensitive_bucket}",
-        "key": "documents/customer003.json"
-      },
-      "responseElements": null,
-      "eventID": "4779c85c-1d30-5f4f-bd15-baffecb68a45",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::S3::Object",
-          "ARN": "arn:aws:s3:::${sensitive_bucket}/documents/customer003.json"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 49,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREDOCUMENT",
-        "arn": "arn:aws:iam::${account}:user/${document_user}",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREDOCUMENT1",
-        "userName": "${document_user}"
-      },
-      "eventTime": "OFFSET+49",
-      "eventSource": "lambda.amazonaws.com",
-      "eventName": "Invoke",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "10.20.0.15",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "functionName": "arn:aws:lambda:${region}:${account}:function:${function}"
-      },
-      "responseElements": null,
-      "eventID": "3f747c92-012a-5ba0-afb6-bdb92f524b87",
-      "readOnly": false,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::Lambda::Function",
-          "ARN": "arn:aws:lambda:${region}:${account}:function:${function}"
+      "logName": "projects/${project_id}/logs/run.googleapis.com%2Frequests",
+      "insertId": "fx-scenario_4-0034-86f135dc",
+      "timestamp": "OFFSET+49",
+      "trace": "projects/${project_id}/traces/corr-scenario_4-34",
+      "resource": {
+        "type": "cloud_run_revision",
+        "labels": {
+          "project_id": "${project_id}",
+          "service_name": "${document_service}",
+          "location": "${region}"
         }
-      ]
+      },
+      "httpRequest": {
+        "requestMethod": "POST",
+        "status": 200,
+        "remoteIp": "10.20.0.15"
+      },
+      "jsonPayload": {
+        "service": "document_service",
+        "event": "document_service.process",
+        "customer_id": "CUST004",
+        "correlation_id": "corr-scenario_4-34",
+        "authenticated_principal": "${document_caller_sa_email}",
+        "status_code": 200
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 50,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0035-997dd3fc",
+      "timestamp": "OFFSET+50",
+      "resource": {
+        "type": "audited_resource",
+        "labels": {
+          "project_id": "${project_id}",
+          "database_id": "${firestore_db}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "firestore.googleapis.com",
+        "methodName": "google.firestore.v1.Firestore.GetDocument",
+        "resourceName": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST004",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST004",
+            "permission": "datastore.entities.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+50",
-      "eventSource": "dynamodb.amazonaws.com",
-      "eventName": "GetItem",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "tableName": "${table}",
-        "key": {
-          "customer_id": "CUST004"
-        }
-      },
-      "responseElements": null,
-      "eventID": "166f793f-5d5c-51e1-bd41-b6ac4b7131d7",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::DynamoDB::Table",
-          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 50,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0036-05b6d66d",
+      "timestamp": "OFFSET+50",
+      "resource": {
+        "type": "gcs_bucket",
+        "labels": {
+          "project_id": "${project_id}",
+          "bucket_name": "${sensitive_bucket}",
+          "location": "${region}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "storage.googleapis.com",
+        "methodName": "storage.objects.get",
+        "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer004.json",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer004.json",
+            "permission": "storage.objects.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+50",
-      "eventSource": "s3.amazonaws.com",
-      "eventName": "GetObject",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "bucketName": "${sensitive_bucket}",
-        "key": "documents/customer004.json"
-      },
-      "responseElements": null,
-      "eventID": "38a0021b-c175-5ce6-8578-8244d621e577",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::S3::Object",
-          "ARN": "arn:aws:s3:::${sensitive_bucket}/documents/customer004.json"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 52,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREDOCUMENT",
-        "arn": "arn:aws:iam::${account}:user/${document_user}",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREDOCUMENT1",
-        "userName": "${document_user}"
-      },
-      "eventTime": "OFFSET+52",
-      "eventSource": "lambda.amazonaws.com",
-      "eventName": "Invoke",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "10.20.0.15",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "functionName": "arn:aws:lambda:${region}:${account}:function:${function}"
-      },
-      "responseElements": null,
-      "eventID": "27bf9984-a1b1-514a-b7c7-78ac55d2d4de",
-      "readOnly": false,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::Lambda::Function",
-          "ARN": "arn:aws:lambda:${region}:${account}:function:${function}"
+      "logName": "projects/${project_id}/logs/run.googleapis.com%2Frequests",
+      "insertId": "fx-scenario_4-0037-58a9c964",
+      "timestamp": "OFFSET+52",
+      "trace": "projects/${project_id}/traces/corr-scenario_4-37",
+      "resource": {
+        "type": "cloud_run_revision",
+        "labels": {
+          "project_id": "${project_id}",
+          "service_name": "${document_service}",
+          "location": "${region}"
         }
-      ]
+      },
+      "httpRequest": {
+        "requestMethod": "POST",
+        "status": 200,
+        "remoteIp": "10.20.0.15"
+      },
+      "jsonPayload": {
+        "service": "document_service",
+        "event": "document_service.process",
+        "customer_id": "CUST005",
+        "correlation_id": "corr-scenario_4-37",
+        "authenticated_principal": "${document_caller_sa_email}",
+        "status_code": 200
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 53,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0038-0f25d646",
+      "timestamp": "OFFSET+53",
+      "resource": {
+        "type": "audited_resource",
+        "labels": {
+          "project_id": "${project_id}",
+          "database_id": "${firestore_db}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "firestore.googleapis.com",
+        "methodName": "google.firestore.v1.Firestore.GetDocument",
+        "resourceName": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST005",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST005",
+            "permission": "datastore.entities.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+53",
-      "eventSource": "dynamodb.amazonaws.com",
-      "eventName": "GetItem",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "tableName": "${table}",
-        "key": {
-          "customer_id": "CUST005"
-        }
-      },
-      "responseElements": null,
-      "eventID": "4a04719b-4a4c-5040-b91d-63727067793b",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::DynamoDB::Table",
-          "ARN": "arn:aws:dynamodb:${region}:${account}:table/${table}"
-        }
-      ]
+      }
     },
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 53,
-      "userIdentity": {
-        "type": "AssumedRole",
-        "principalId": "AROAFIXTURELAMBDA:${function}",
-        "arn": "arn:aws:sts::${account}:assumed-role/${lambda_role}/${function}",
-        "accountId": "${account}",
-        "accessKeyId": "ASIAFIXTURELAMBDA001",
-        "sessionContext": {
-          "sessionIssuer": {
-            "type": "Role",
-            "arn": "arn:aws:iam::${account}:role/${lambda_role}",
-            "userName": "${lambda_role}"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_4-0039-c4d329a2",
+      "timestamp": "OFFSET+53",
+      "resource": {
+        "type": "gcs_bucket",
+        "labels": {
+          "project_id": "${project_id}",
+          "bucket_name": "${sensitive_bucket}",
+          "location": "${region}"
+        }
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "storage.googleapis.com",
+        "methodName": "storage.objects.get",
+        "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer005.json",
+        "authenticationInfo": {
+          "principalEmail": "${document_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer005.json",
+            "permission": "storage.objects.get",
+            "granted": true
           }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
         }
-      },
-      "eventTime": "OFFSET+53",
-      "eventSource": "s3.amazonaws.com",
-      "eventName": "GetObject",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "lambda.amazonaws.com",
-      "userAgent": "Boto3/lambda",
-      "requestParameters": {
-        "bucketName": "${sensitive_bucket}",
-        "key": "documents/customer005.json"
-      },
-      "responseElements": null,
-      "eventID": "1878095d-a410-5138-bf2c-fe963542e849",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::S3::Object",
-          "ARN": "arn:aws:s3:::${sensitive_bucket}/documents/customer005.json"
-        }
-      ]
+      }
     }
   ]
 }

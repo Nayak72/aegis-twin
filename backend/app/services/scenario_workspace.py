@@ -99,7 +99,7 @@ def _split_evidence(evs: list[dict]) -> tuple[set[str], list[dict], set[str], li
 
     Audit evidence = records of AegisTwin's own recorded operations (controlled setup, remediation, rollback, reset,
     verification), flagged authorized_actor by detection. Their late arrival (e.g. global IAM events delivered minutes
-    later through the CloudTrail S3 path) documents a change the environment revision already reflects; it is kept in
+    later through Cloud Logging) documents a change the environment revision already reflects; it is kept in
     the evidence history but does not change the material threat context. Everything else - including policy changes
     by anyone who is not a recorded operation - is material."""
     material_items = [e for ev in evs for e in ev.get("evidence", []) if not e.get("authorized_actor")]
@@ -136,7 +136,7 @@ def session_context(incident: IncidentRow | None, now=None) -> list[dict]:
         return []
     now = now or utcnow()
     ctx = inc._context(incident, now)
-    return sorted(({"session": s.id, "role": s.role_id, "issued_to": s.issued_to,
+    return sorted(({"session": s.id, "target_service_account": s.target_service_account, "issued_to": s.source_identity,
                     "expires_at": s.expires_at.isoformat() if s.expires_at else None, "active": s.active_at(now)}
                    for s in ctx.sessions), key=lambda x: x["session"])
 
@@ -145,7 +145,7 @@ def threat_context_revision(incident: IncidentRow | None) -> str | None:
     if incident is None:
         return None
     return _digest({"evidence": evidence_revision(incident), "identity": incident.affected_identity,
-                    "sessions": [(s["session"], s["role"], s["expires_at"]) for s in session_context(incident)]})
+                    "sessions": [(s["session"], s["target_service_account"], s["expires_at"]) for s in session_context(incident)]})
 
 
 def dependency_revision(env) -> str:
@@ -208,14 +208,14 @@ def _explicit_run(db, scenario_id: str, run_id: str, env_id: str | None = None) 
 
 
 def _resolve_read(db, scenario_id: str, run_id: str | None = None, env_id: str | None = None) -> ScenarioRunRow | None:
-    """Reads: explicit run, else the active run, else the latest (archived) run, else None (never executed)."""
+    """Reads: explicit run (historical browsing), else only the active run (Bug 1: never fall back to archived)."""
     target = env_id or _env_id()
     if run_id:
         row = _explicit_run(db, scenario_id, run_id, target)
         if row is None:
             raise not_found(f"run {run_id} of scenario {scenario_id}")
         return row
-    return _active_for(db, scenario_id, target) or _latest_for(db, scenario_id, target)
+    return _active_for(db, scenario_id, target)
 
 
 def _run_row(db, scenario_id: str, run_id: str | None = None, env_id: str | None = None) -> ScenarioRunRow | None:
@@ -239,7 +239,8 @@ def _analysis_digest(result: dict | None) -> dict | None:
     if not result:
         return None
     return {k: result.get(k) for k in ("start_nodes", "paths", "reachable_critical", "unknown_critical", "critical_evidence",
-                                       "reachable_identities", "reachable_s3", "reachable_dynamodb", "reachable_lambda", "summary")}
+                                       "reachable_identities", "reachable_buckets", "reachable_databases", "reachable_services",
+                                       "reachable_resources", "summary")}
 
 
 def _snapshot(db, row: ScenarioRunRow, stage: str, graph: dict, revision: str | None, **extra) -> int:
@@ -267,7 +268,7 @@ def _snapshot(db, row: ScenarioRunRow, stage: str, graph: dict, revision: str | 
                                run_id=row.run_id, scenario_id=row.scenario_id, stage=stage, environment_revision=revision,
                                simulation_id=extra.pop("simulation_id", None), strategy_id=extra.pop("strategy_id", None),
                                evidence_revision=evidence_revision(incident), threat_context_revision=threat_context_revision(incident),
-                               source_type=extra.pop("source_type", "fixture" if row.mode == "fixture" else "aws"),
+                               source_type=extra.pop("source_type", "fixture" if row.mode == "fixture" else "gcp"),
                                graph_json=json.dumps(graph, default=str),
                                details_json=json.dumps({**extra, "services": services}, default=str))
     db.add(snap)
@@ -318,7 +319,7 @@ def _run_identities(db, row: ScenarioRunRow, sc: dict | None) -> set[str]:
     for incident in db.scalars(select(IncidentRow).where(IncidentRow.run_id == row.run_id)).all():
         ids.add(incident.affected_identity)
         for sess in sessions_from_incident(json.loads(incident.evidence_json or "{}")):
-            ids.add(sess.role_id)
+            ids.add(sess.target_service_account)
     return ids
 
 
@@ -330,12 +331,12 @@ def _scenario_scope(sc: dict | None) -> set[str]:
     for o in sc.get("setup_operations") or []:
         if isinstance(o, dict) and o.get("target"):
             out.add(o["target"])
-    for a in sc.get("aws_activity") if isinstance(sc.get("aws_activity"), list) else []:
-        for k in ("resource", "role"):
+    for a in sc.get("controlled_activity") if isinstance(sc.get("controlled_activity"), list) else []:
+        for k in ("resource", "target_sa", "identity"):
             if a.get(k):
                 out.add(a[k])
-        if a.get("call") == "invoke_lambda":
-            out.add("aegis-document-service")
+        if a.get("call") == "cloud_run_invoke":
+            out.add("document-service")
     return out
 
 
@@ -378,8 +379,8 @@ def _assign_events(rt: Runtime, db) -> dict[str, list[int]]:
         end = _details(row).get("ended_at")
         runs.append((row, sc, _run_identities(db, row, sc), _scenario_scope(sc), as_utc(row.created_at) - timedelta(seconds=5),
                      as_utc(inc.parse_time(end)) if end else None))
-    # A CloudTrail requestID that a run recorded for its OWN controlled activity identifies that run exactly. It takes
-    # precedence over time windows, which are ambiguous at whole-second CloudTrail precision when one run is archived
+    # A request ID recorded for a run's controlled activity identifies that run exactly. It takes
+    # precedence over time windows, which can be ambiguous at audit-log precision when one run is archived
     # and the next starts within the same second (both runs could otherwise "own" the event).
     by_request: dict[str, str] = {}
     for row, *_ in runs:
@@ -542,7 +543,7 @@ def refresh_attack_snapshot(rt: Runtime, db, row: ScenarioRunRow, sc: dict | Non
 
 
 def reconcile_unfinished(rt: Runtime) -> list[str]:
-    """Startup: runs interrupted mid-operation are marked FAILED + recovery required. No AWS call is repeated."""
+    """Startup: runs interrupted mid-operation are marked FAILED + recovery required. No GCP call is repeated."""
     env_id = rt.settings.environment_id
     fixed = []
     with session_scope() as db:
@@ -685,7 +686,7 @@ def archive(rt: Runtime, db, row: ScenarioRunRow, status: str = "RESET", reason:
     incident = db.get(IncidentRow, row.incident_id) if row.incident_id else None
     sessions = sessions_from_incident(json.loads(incident.evidence_json)) if incident else []
     now = utcnow()
-    d["downstream_sessions"] = [{"session": s.id, "role": s.role_id, "issued_to": s.issued_to,
+    d["downstream_sessions"] = [{"session": s.id, "target_service_account": s.target_service_account, "issued_to": s.source_identity,
                                  "active": s.active_at(now), "expires_at": s.expires_at.isoformat() if s.expires_at else None}
                                 for s in sessions]
     d.setdefault("outcome_status", row.status)  # security outcome reached before archival (kept apart from RESET)
@@ -1163,7 +1164,7 @@ def preview(rt: Runtime, scenario_id: str) -> dict:
         token, frozen = freeze_plan(db, "scenario_activation", scenario_id, plan["restore"] + plan["setup"], env, plan["sessions"],
                                     rt.settings.approval_ttl_seconds,
                                     {"previous_run": plan["previous_run"], "scenario": scenario_id, "restore_count": len(plan["restore"]),
-                                     "setup_digest": ops_digest(plan["setup"])}, cutoff=plan["cutoff"], account=rt.lab.account_id)
+                                     "setup_digest": ops_digest(plan["setup"])}, cutoff=plan["cutoff"], project_id=rt.lab.project_id)
     out["operation_token"] = token
     out["expires_at"] = frozen["expires_at"]
     plan["digest"] = frozen["op_digest"]
@@ -1340,8 +1341,10 @@ def stage_activate_scenario(
                     "step": r.get("step"),
                     "outcome": r.get("outcome"),
                     "request_id": r.get("request_id"),
-                    "event_source": r.get("event_source"),
-                    "event_name": r.get("event_name"),
+                    "event_source": r.get("event_source") or r.get("service_name"),
+                    "event_name": r.get("event_name") or r.get("operation"),
+                    "service_name": r.get("service_name") or r.get("event_source"),
+                    "operation": r.get("operation") or r.get("event_name"),
                     "actor_identity": r.get("actor_identity"),
                 }
                 for r in result.get("activity_results", [])
@@ -1442,7 +1445,7 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest) -> dict:
     sc = _scenario(rt, scenario_id)
     fixture = rt.settings.is_fixture
     if not fixture and not (req.operation_token and req.approved_by and req.acknowledge):
-        raise bad_request("approval_required", "AWS mode requires a previewed operation token, approved_by and acknowledge")
+        raise bad_request("approval_required", "Live GCP mode requires a previewed operation token, approved_by and acknowledge")
     with rt.exclusive("scenario_workspace.run"):
         if not fixture and not rt.settings.dry_run:
             pre = scenario_service.live_preconditions(rt, sc)
@@ -1452,7 +1455,7 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest) -> dict:
                                    {"preconditions": pre, "changes_made": False})
         env = rt.environment(fresh=True)
         if (not fixture and not rt.settings.dry_run
-                and (env.guardrail_visibility not in ("complete", "not_in_organization") or env.authorization_uncertainty())):
+                and (env.guardrail_visibility not in ("complete", "standalone_no_org") or env.authorization_uncertainty())):
             raise ServiceError(412, "authorization_guardrails_unknown",
                                "Live scenario activation is blocked because authorization guardrails are not fully known.",
                                {"guardrail_visibility": env.guardrail_visibility,
@@ -1467,7 +1470,7 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest) -> dict:
                 prev_run = prev.run_id if prev else None
             sessions = known_sessions(environment_id=rt.settings.environment_id)
             ops, frozen = load_frozen("scenario_activation", scenario_id, req.operation_token, env, sessions,
-                                      {"previous_run": prev_run, "scenario": scenario_id, "account": rt.lab.account_id}, req.approved_by)
+                                      {"previous_run": prev_run, "scenario": scenario_id, "project_id": rt.lab.project_id}, req.approved_by)
             n = frozen["restore_count"]
             setup_now = [ChangeOp(**rt.lab.render(o)) for o in sc["setup_operations"]]
             if ops_digest(ops[n:]) != frozen["setup_digest"] or ops_digest(setup_now) != frozen["setup_digest"]:
@@ -1475,13 +1478,13 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest) -> dict:
             plan = {"restore": ops[:n], "setup": ops[n:], "sessions": sessions, "previous_run": prev_run, "digest": frozen["op_digest"]}
         prev_id = plan["previous_run"]
         if not fixture and rt.settings.dry_run:
-            return {"scenario_id": scenario_id, "mode": "aws", "status": "DRY_RUN", "dry_run": True, "changes_made": False,
+            return {"scenario_id": scenario_id, "mode": "gcp", "status": "DRY_RUN", "dry_run": True, "changes_made": False,
                     "run_id": None, "run": None,
                     "planned_restoration": [describe_op(o, env) for o in plan["restore"]],
                     "planned_setup": [describe_op(o, env) for o in plan["setup"]],
                     "setup_results": rt.adapter.apply_changes(plan["setup"], dry_run=True), "baseline_restoration": [],
                     "preconditions": scenario_service.live_preconditions(rt, sc),
-                    "note": "Dry run (AEGIS_DRY_RUN=true): the operations were previewed only. No AWS configuration was "
+                    "note": "Dry run (AEGIS_DRY_RUN=true): the operations were previewed only. No GCP configuration was "
                             "changed, no activity ran and the active run was not archived."}
         restored = stage_restore_baseline(rt, env, plan["restore"], req.approved_by,
                                           automatic=f"baseline restoration before activating {scenario_id}")
@@ -1811,7 +1814,7 @@ def rollback(rt: Runtime, scenario_id: str, body: dict, preview_only: bool) -> d
     if preview_only:
         return _rollback_locked(rt, sc, scenario_id, body, True, None)
     if not rt.settings.is_fixture and rt.settings.dry_run:
-        raise conflict("dry_run_blocked", "AEGIS_DRY_RUN=true fails closed in Live AWS mode.")
+        raise conflict("dry_run_blocked", "AEGIS_DRY_RUN=true fails closed in Live GCP mode.")
     import secrets as _secrets
     rb_id = f"rb-{_secrets.token_hex(8)}"
     with session_scope() as db:
@@ -1943,7 +1946,7 @@ def build_report(rt: Runtime, db, row: ScenarioRunRow) -> dict:
         "rollback_reset": {"rollback": d.get("rollback"), "archive_reason": d.get("archive_reason"),
                            "ended_at": d.get("ended_at"), "downstream_sessions": d.get("downstream_sessions", [])},
         "limitations_safety": {"limitations": base.get("limitations"), "mode": row.mode,
-                               "report_type": "SIMULATED (fixture mode)" if row.mode == "fixture" else "LIVE AWS",
+                               "report_type": "SIMULATED (fixture mode)" if row.mode == "fixture" else "LIVE GCP",
                                "conclusion": base.get("conclusion") or f"Run is in status {row.status}."},
     }
     report = {"project": rt.settings.app_name, "scenario_id": row.scenario_id, "run_id": row.run_id,

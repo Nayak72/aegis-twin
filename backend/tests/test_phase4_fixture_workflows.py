@@ -12,9 +12,9 @@ from app.services import report_service, scenario_executor
 from app.services.workflow_models import TERMINAL_WORKFLOW_STATUSES
 
 CANONICAL_SCENARIOS = [
-    "excessive_s3_access",
-    "risky_role_assumption",
-    "unauthorized_lambda_permission",
+    "excessive_storage_access",
+    "risky_service_account_impersonation",
+    "unauthorized_cloud_run_invocation",
     "abnormal_data_collection",
 ]
 
@@ -140,36 +140,72 @@ def test_sequential_cross_scenario_execution_without_contamination(client: TestC
         assert hist[0]["active"] is False
 
 
+def test_impersonation_rerun_waits_for_recorded_expiry(client):
+    import json
+    from datetime import timedelta
+    from app.core.lab_model import utcnow
+    from app.database import session_scope
+    from app.models import IncidentRow
+    from app.services.runtime import get_runtime
+
+    sid = "risky_service_account_impersonation"
+    first = client.post(f"/api/scenarios/{sid}/workflow/start", json={"idempotency_key": "rerun-first-001"}).json()
+    done = _wait_workflow(client, first["workflow_id"])
+    assert done["security_status"] == "PASS"
+    with session_scope() as db:
+        incident = db.query(IncidentRow).filter_by(run_id=done["run_id"]).first()
+        evidence = json.loads(incident.evidence_json)
+        assert evidence["sessions"]
+        for session in evidence["sessions"]:
+            session["expires_at"] = (utcnow() + timedelta(seconds=3)).isoformat()
+        incident.evidence_json = json.dumps(evidence)
+    assert get_runtime().environment(fresh=True).identity("analytics").disabled
+    second = client.post(f"/api/scenarios/{sid}/workflow/start", json={"idempotency_key": "rerun-second-001"}).json()
+    time.sleep(0.5)
+    assert get_runtime().environment(fresh=True).identity("analytics").disabled
+    repeated = _wait_workflow(client, second["workflow_id"], timeout=20)
+    assert repeated["outcome"] == "CONTAINED"
+    assert repeated["security_status"] == "PASS"
+
+
+def test_baseline_verification_preserves_disable_when_session_expires_during_reset(fixture_env):
+    from datetime import timedelta
+    from app.core.lab_model import utcnow
+    from app.schemas import ImpersonationSession
+    from app.services.lab_reset import verify_reset
+
+    env, lab = fixture_env
+    env.identity("analytics").disabled = True
+    now = utcnow()
+    session = ImpersonationSession(id="expired", target_service_account="analytics", source_identity="reports",
+                                   issued_at=now - timedelta(seconds=10), expires_at=now - timedelta(seconds=1))
+    actual = {"service_status": "PASS", "session_status": "NOT_APPLICABLE", "method": "test"}
+    result = verify_reset(env, lab, True, [session], now=now, actual=actual)
+    assert result["configuration_restored"] == "PASS"
+    assert result["temporary_protection"] and result["baseline_verified"]
+
+
 def test_workflow_report_with_null_run_id_preserves_failure_status_and_retry(tmp_path):
     from app.adapters.fixture import FixtureLab
 
-    class _BlockedOperatorAwsAdapter(FixtureLab):
+    from test_phase7_mocked_gcp_e2e import ScriptedGcpWorkflowAdapter, _gcp_settings
+
+    class _BlockedOperatorGcpAdapter(ScriptedGcpWorkflowAdapter):
         def validate_operator(self):
-            return {"status": "FAIL", "detail": "operator denied for test"}
+            if getattr(self, "blocked", False):
+                return {"status": "FAIL", "detail": "operator denied for test"}
+            return super().validate_operator()
 
-        def monitoring_health(self):
-            return {"mode": "aws", "status": "PASS", "checks": [], "identity_status": "PASS", "identity_checks": []}
-
-        def discover(self):
-            env = super().discover()
-            env.mode = "aws"
-            env.account_id = "111122223333"
-            env.region = "ap-southeast-2"
-            return env
-
-    cfg = Settings(
-        mode="aws", aws_region="ap-southeast-2", allowed_account_id="111122223333",
-        operator_user_name="op", operator_secret="s3cr3t", dry_run=False,
-        sqs_queue_url="https://sqs.ap-southeast-2.amazonaws.com/111122223333/q",
-        database_url=f"sqlite:///{(tmp_path / 'nullrun.db').as_posix()}",
-        runtime_dir=tmp_path / "runtime", snapshot_dir=tmp_path / "snapshots",
-        report_dir=tmp_path / "reports", fixture_dir=Settings().fixture_dir, event_poll_enabled=False,
-    )
-    with TestClient(create_app(cfg, adapter=_BlockedOperatorAwsAdapter(cfg)), headers={"X-AegisTwin-Client": "tests"}) as c:
+    cfg = _gcp_settings(tmp_path)
+    cfg.operator_secret = "s3cr3t"
+    adapter = _BlockedOperatorGcpAdapter(cfg)
+    with TestClient(create_app(cfg, adapter=adapter), headers={"X-AegisTwin-Client": "tests"}) as c:
         login = c.post("/api/auth/login", json={"operator_name": "alice", "secret": "s3cr3t"}).json()
         csrf = login["csrf_token"]
+        assert c.post("/api/lab/baseline/reverify", json={}, headers={"X-AegisTwin-CSRF": csrf}).json()["verified"]
+        adapter.blocked = True
         st = c.post(
-            "/api/scenarios/excessive_s3_access/workflow/start",
+            "/api/scenarios/excessive_storage_access/workflow/start",
             json={"idempotency_key": "blocked-pre-run-001"},
             headers={"X-AegisTwin-CSRF": csrf},
         )

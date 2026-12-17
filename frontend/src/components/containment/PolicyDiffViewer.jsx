@@ -96,7 +96,7 @@ export default function PolicyDiffViewer({ changes }) {
           <li key={i} className="border border-line rounded-lg bg-panel">
             <button type="button" onClick={() => toggle(i)} aria-expanded={open.has(i)} className="w-full flex flex-wrap items-center gap-2 px-3 py-2.5 text-left text-xs">
               <ChevronRight size={13} className={cx('text-muted', open.has(i) && 'rotate-90')} aria-hidden />
-              <Tag mono>{c.op}</Tag><span className="mono text-fg">{c.target}</span>{c.policy_name && <span className="mono text-muted">{c.policy_name}</span>}
+              <Tag mono>{c.op}</Tag><span className="mono text-fg">{c.target}</span>{(c.role || c.policy_name) && <span className="mono text-muted">{c.role || c.policy_name}</span>}
               <span className="basis-full pl-5 text-muted">{c.description}</span>
             </button>
             {open.has(i) && <div className="px-3 pb-3"><ChangeDiff change={c} mode={mode} full={full} /></div>}

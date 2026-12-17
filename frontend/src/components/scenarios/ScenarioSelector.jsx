@@ -59,7 +59,7 @@ export default function ScenarioSelector() {
   )
 }
 
-// One universal action: start the scenario's workflow (Fixture: immediately; Live AWS: preview + authorization dialog).
+// One universal action: start the scenario's workflow (Fixture: immediately; Live GCP: preview + authorization dialog).
 // Disabled while any workflow/reset/rollback owns the lab, or when the server-side eligibility matrix refuses a start.
 export function RunScenarioButton({ scenario, variant = 'secondary', size = 'sm', label }) {
   const { startScenario, busyAction, eligibility, workflow, lab, setSignInOpen } = useApp()

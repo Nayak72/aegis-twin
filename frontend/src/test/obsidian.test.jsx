@@ -6,7 +6,7 @@ import GraphChangeSummary from '../components/graph/GraphChangeSummary'
 import { filterGraph } from '../components/graph/graphUpdates'
 import { ConfirmDialog, LifecycleStatus } from '../components/ui'
 
-const n = (id, extra = {}) => ({ data: { id, label: id, type: 'IAM_USER', ...extra } })
+const n = (id, extra = {}) => ({ data: { id, label: id, type: 'SERVICE_ACCOUNT', ...extra } })
 const e = (s, t, type, extra = {}) => ({ data: { id: `${s}|${type}|${t}`, source: s, target: t, type, ...extra } })
 
 describe('policy diff', () => {

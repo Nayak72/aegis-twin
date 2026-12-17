@@ -1,10 +1,10 @@
-// Browser integration suite. Runs once per project (fixture, aws-mock). See playwright.config.js.
-// aws-mock is a mocked Live AWS backend: passing here is NOT genuine Live AWS validation.
+// Browser integration suite. Runs once per project (fixture, gcp-mock). See playwright.config.js.
+// gcp-mock is a mocked Live GCP backend: passing here is NOT genuine Live GCP validation.
 import fs from 'node:fs'
 import path from 'node:path'
 import { expect, test } from '@playwright/test'
 import {
-  IDS, PAGES, isAws, labContext, resetFromSidebar, runScenario, selectScenario, signIn, startFromHeader, statusBarRun, waitIdle, waitSettled,
+  IDS, PAGES, isGcp, labContext, resetFromSidebar, runScenario, selectScenario, signIn, startFromHeader, statusBarRun, waitIdle, waitSettled,
 } from './helpers'
 
 test.describe.configure({ mode: 'serial' })
@@ -31,7 +31,13 @@ test('4 scenarios x 7 pages: every page shows the active run without re-running 
       await expect(page.getByRole('heading', { name: title, exact: true }).first()).toBeVisible()
       if (route === '/') await expect(page.getByText(new RegExp(`Lab running 0${IDS.indexOf(sid) + 1}`))).toBeVisible()
       else if (route === '/reports') await expect(page.getByText(wf.workflow_id).first()).toBeVisible()
-      else await expect.poll(() => statusBarRun(page)).toContain(wf.run_id)
+      else await expect(statusBarRun(page)).toContainText(wf.run_id)
+      if (route === '/cloud-twin') await expect(page.getByLabel('Snapshot summary')).toBeVisible()
+      else if (route === '/threat-intelligence') await expect(page.getByText(/Supporting events/i).first()).toBeVisible()
+      else if (route === '/analysis') await expect(page.getByText(/Attack paths/i).first()).toBeVisible()
+      else if (route === '/simulator') await expect(page.getByText(/Risk reduction/i).first()).toBeVisible()
+      else if (route === '/remediation') await expect(page.getByTestId('containment-stages')).toBeVisible()
+      else if (route === '/reports') await expect(page.getByTestId('report-workflow-status')).toContainText('COMPLETED')
       await expect(page.getByTestId('workflow-timeline')).toContainText('Report ready')
       await expect(page.locator('body')).not.toContainText(/rehearsal/i)
       // Navigation never starts another workflow: the latest workflow is still the one that produced the run.
@@ -75,13 +81,14 @@ test('4 post-scenario Lab Resets restore a verified baseline', async ({ page }) 
   for (const sid of IDS) {
     await runScenario(page, sid)
     const reset = await resetFromSidebar(page)
-    expect(reset.outcome).toBe('RESET_VERIFIED')
+    expect(['RESET_VERIFIED', 'RESET_VERIFIED_WITH_TEMPORARY_PROTECTION']).toContain(reset.outcome)
     const ctx = await labContext(page)
     expect(ctx.active_run_id).toBeNull()
-    expect(['BASELINE_VERIFIED', 'BASELINE_WITH_SESSION_PROTECTION']).toContain(ctx.lab_health)
+    expect(['BASELINE_VERIFIED', 'BASELINE_WITH_TEMPORARY_PROTECTION']).toContain(ctx.lab_health)
     await page.goto('/cloud-twin')
     await selectScenario(page, sid)
-    await expect(page.getByRole('radio', { name: 'Reset' }).or(page.getByRole('button', { name: 'Reset', exact: true })).first()).toBeVisible()
+    await expect(page.getByRole('radio', { name: 'Baseline' })).toBeChecked()
+    await expect(statusBarRun(page)).toContainText('never executed')
     await expect(page.getByTestId('lab-health')).toContainText(/Baseline/)
     record('post_scenario_resets')
   }
@@ -89,7 +96,7 @@ test('4 post-scenario Lab Resets restore a verified baseline', async ({ page }) 
 
 test('workflow persists across navigation and page refresh mid-run', async ({ page }, testInfo) => {
   const hold = path.join(testInfo.project.metadata.work, 'hold_evidence')
-  if (isAws(testInfo)) fs.writeFileSync(hold, '1')
+  if (isGcp(testInfo)) fs.writeFileSync(hold, '1')
   try {
     const id = await startFromHeader(page, IDS[0])
     await page.goto('/analysis')
@@ -116,8 +123,8 @@ test('two tabs: simultaneous starts create exactly one workflow (server-side res
   const btn2 = page2.locator(`header [data-testid="run-${IDS[2]}"]`)
   await expect(btn1).toBeEnabled()
   await expect(btn2).toBeEnabled()
-  if (isAws(testInfo)) {
-    // Live AWS opens a preview dialog in each tab; confirm both, then submit both at once.
+  if (isGcp(testInfo)) {
+    // Live GCP opens a preview dialog in each tab; confirm both, then submit both at once.
     for (const p of [page, page2]) {
       await p.locator(`header [data-testid="run-${IDS[2]}"]`).click()
       const dlg = p.getByRole('dialog')
@@ -166,7 +173,7 @@ test('historical browsing while a run is active, then Return to Active Run', asy
   await page.getByRole('button', { name: 'Return to Active Run' }).click()
   await expect(page.getByTestId('historical-banner')).toHaveCount(0)
   const ctx = await labContext(page)
-  await expect.poll(() => statusBarRun(page)).toContain(ctx.active_run_id)
+  await expect(statusBarRun(page)).toContainText(ctx.active_run_id)
 })
 
 test('legacy manual step endpoints and rehearsal routes cannot bypass the workflow', async ({ page }) => {
@@ -193,9 +200,9 @@ test('responsive viewport, keyboard skip link and reduced motion', async ({ page
   await expect(page.getByRole('dialog', { name: 'Navigation' })).toBeVisible()
 })
 
-// ------------------------------------------------------------------ Live AWS (mocked) authorization & waits
-test('mocked AWS: CSRF, signed-out operator and revoked sessions fail closed', async ({ page }, testInfo) => {
-  test.skip(!isAws(testInfo), 'operator authentication applies to Live AWS mode')
+// ------------------------------------------------------------------ Live GCP (mocked) authorization & waits
+test('mocked GCP: CSRF, signed-out operator and revoked sessions fail closed', async ({ page }, testInfo) => {
+  test.skip(!isGcp(testInfo), 'operator authentication applies to Live GCP mode')
   const noCsrf = await page.request.post(`/api/scenarios/${IDS[0]}/workflow/start`, { data: { idempotency_key: 'csrf-missing-1' }, headers: { 'X-AegisTwin-Client': 'e2e' } })
   expect(noCsrf.status()).toBe(403)
   expect((await noCsrf.json()).error.code).toBe('csrf_validation_failed')
@@ -207,8 +214,8 @@ test('mocked AWS: CSRF, signed-out operator and revoked sessions fail closed', a
   expect(anon.status()).toBe(401)
 })
 
-test('mocked AWS: containment outside the envelope pauses, operator authorizes, outcome keeps disruption', async ({ page }, testInfo) => {
-  test.skip(!isAws(testInfo), 'containment authorization envelope applies to Live AWS mode')
+test('mocked GCP: containment outside the envelope pauses, operator authorizes, outcome keeps disruption', async ({ page }, testInfo) => {
+  test.skip(!isGcp(testInfo), 'containment authorization envelope applies to Live GCP mode')
   const id = await startFromHeader(page, IDS[3], { maxDisruption: 0.25 })
   const paused = await waitSettled(page, id, { allowPause: true })
   expect(paused.stage).toBe('WAITING_FOR_CONTAINMENT_AUTHORIZATION')
@@ -226,8 +233,8 @@ test('mocked AWS: containment outside the envelope pauses, operator authorizes, 
   expect(done.availability_status).toBe('FAIL')
 })
 
-test('mocked AWS: Lab Reset during WAITING_FOR_EVIDENCE cancels and preserves the run', async ({ page }, testInfo) => {
-  test.skip(!isAws(testInfo), 'live evidence waits apply to Live AWS mode')
+test('mocked GCP: Lab Reset during WAITING_FOR_EVIDENCE cancels and preserves the run', async ({ page }, testInfo) => {
+  test.skip(!isGcp(testInfo), 'live evidence waits apply to Live GCP mode')
   const hold = path.join(testInfo.project.metadata.work, 'hold_evidence')
   fs.writeFileSync(hold, '1')
   try {
@@ -244,8 +251,8 @@ test('mocked AWS: Lab Reset during WAITING_FOR_EVIDENCE cancels and preserves th
   } finally { fs.unlinkSync(hold) }
 })
 
-test('mocked AWS: Lab Reset during WAITING_FOR_AUTHORIZATION cancels cleanly', async ({ page }, testInfo) => {
-  test.skip(!isAws(testInfo), 'authorization waits apply to Live AWS mode')
+test('mocked GCP: Lab Reset during WAITING_FOR_AUTHORIZATION cancels cleanly', async ({ page }, testInfo) => {
+  test.skip(!isGcp(testInfo), 'authorization waits apply to Live GCP mode')
   const id = await startFromHeader(page, IDS[2], { activationOnly: true })
   const paused = await waitSettled(page, id, { allowPause: true })
   expect(paused.stage).toBe('WAITING_FOR_CONTAINMENT_AUTHORIZATION')
@@ -256,8 +263,8 @@ test('mocked AWS: Lab Reset during WAITING_FOR_AUTHORIZATION cancels cleanly', a
   expect(wf.status).toBe('CANCELLED')
 })
 
-test('mocked AWS: workflow cancelled before activation is reportable with run_id = null', async ({ page }, testInfo) => {
-  test.skip(!isAws(testInfo), 'pre-activation authorization applies to Live AWS mode')
+test('mocked GCP: workflow cancelled before activation is reportable with run_id = null', async ({ page }, testInfo) => {
+  test.skip(!isGcp(testInfo), 'pre-activation authorization applies to Live GCP mode')
   await waitIdle(page)
   const csrf = (await labContext(page)).operator_session.csrf_token
   const r = await page.request.post(`/api/scenarios/${IDS[0]}/workflow/start`, {

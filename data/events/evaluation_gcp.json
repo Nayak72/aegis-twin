@@ -1,0 +1,385 @@
+{
+  "provider": "gcp",
+  "cases": [
+    {
+      "case_id": "benign_normal_ops",
+      "label": "benign",
+      "expected_incident": false,
+      "records": [
+        {
+          "_offset_seconds": 10,
+          "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+          "insertId": "fx-eval_benign-0000-a5f50498",
+          "timestamp": "OFFSET+10",
+          "resource": {
+            "type": "gcs_bucket",
+            "labels": {
+              "project_id": "${project_id}",
+              "bucket_name": "${report_bucket}",
+              "location": "${region}"
+            }
+          },
+          "protoPayload": {
+            "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+            "serviceName": "storage.googleapis.com",
+            "methodName": "storage.objects.get",
+            "resourceName": "projects/_/buckets/${report_bucket}/objects/reports/report-2026-01.csv",
+            "authenticationInfo": {
+              "principalEmail": "${reports_sa_email}"
+            },
+            "authorizationInfo": [
+              {
+                "resource": "projects/_/buckets/${report_bucket}/objects/reports/report-2026-01.csv",
+                "permission": "storage.objects.get",
+                "granted": true
+              }
+            ],
+            "requestMetadata": {
+              "callerIp": "10.20.0.15",
+              "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+            },
+            "status": {
+              "code": 0
+            }
+          }
+        },
+        {
+          "_offset_seconds": 20,
+          "logName": "projects/${project_id}/logs/run.googleapis.com%2Frequests",
+          "insertId": "fx-eval_benign-0001-0396e1bc",
+          "timestamp": "OFFSET+20",
+          "trace": "projects/${project_id}/traces/corr-eval_benign-1",
+          "resource": {
+            "type": "cloud_run_revision",
+            "labels": {
+              "project_id": "${project_id}",
+              "service_name": "${document_service}",
+              "location": "${region}"
+            }
+          },
+          "httpRequest": {
+            "requestMethod": "POST",
+            "status": 200,
+            "remoteIp": "10.20.0.15"
+          },
+          "jsonPayload": {
+            "service": "document_service",
+            "event": "document_service.process",
+            "customer_id": "CUST001",
+            "correlation_id": "corr-eval_benign-1",
+            "authenticated_principal": "${document_caller_sa_email}",
+            "status_code": 200
+          }
+        },
+        {
+          "_offset_seconds": 21,
+          "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+          "insertId": "fx-eval_benign-0002-09dd1e4f",
+          "timestamp": "OFFSET+21",
+          "resource": {
+            "type": "audited_resource",
+            "labels": {
+              "project_id": "${project_id}",
+              "database_id": "${firestore_db}"
+            }
+          },
+          "protoPayload": {
+            "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+            "serviceName": "firestore.googleapis.com",
+            "methodName": "google.firestore.v1.Firestore.GetDocument",
+            "resourceName": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST001",
+            "authenticationInfo": {
+              "principalEmail": "${document_sa_email}"
+            },
+            "authorizationInfo": [
+              {
+                "resource": "projects/${project_id}/databases/${firestore_db}/documents/customers/CUST001",
+                "permission": "datastore.entities.get",
+                "granted": true
+              }
+            ],
+            "requestMetadata": {
+              "callerIp": "10.20.0.15",
+              "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+            },
+            "status": {
+              "code": 0
+            }
+          }
+        },
+        {
+          "_offset_seconds": 21,
+          "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+          "insertId": "fx-eval_benign-0003-183492fc",
+          "timestamp": "OFFSET+21",
+          "resource": {
+            "type": "gcs_bucket",
+            "labels": {
+              "project_id": "${project_id}",
+              "bucket_name": "${sensitive_bucket}",
+              "location": "${region}"
+            }
+          },
+          "protoPayload": {
+            "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+            "serviceName": "storage.googleapis.com",
+            "methodName": "storage.objects.get",
+            "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
+            "authenticationInfo": {
+              "principalEmail": "${document_sa_email}"
+            },
+            "authorizationInfo": [
+              {
+                "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
+                "permission": "storage.objects.get",
+                "granted": true
+              }
+            ],
+            "requestMetadata": {
+              "callerIp": "10.20.0.15",
+              "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+            },
+            "status": {
+              "code": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "case_id": "ambiguous_denied_recon",
+      "label": "suspicious",
+      "expected_incident": true,
+      "records": [
+        {
+          "_offset_seconds": 10,
+          "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+          "insertId": "fx-eval_ambiguous-0000-3a714ac9",
+          "timestamp": "OFFSET+10",
+          "resource": {
+            "type": "gcs_bucket",
+            "labels": {
+              "project_id": "${project_id}",
+              "bucket_name": "${sensitive_bucket}",
+              "location": "${region}"
+            }
+          },
+          "protoPayload": {
+            "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+            "serviceName": "storage.googleapis.com",
+            "methodName": "storage.objects.get",
+            "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
+            "authenticationInfo": {
+              "principalEmail": "${reports_sa_email}"
+            },
+            "authorizationInfo": [
+              {
+                "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
+                "permission": "storage.objects.get",
+                "granted": false
+              }
+            ],
+            "requestMetadata": {
+              "callerIp": "198.51.100.22",
+              "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+            },
+            "status": {
+              "code": 7,
+              "message": "PERMISSION_DENIED"
+            }
+          }
+        },
+        {
+          "_offset_seconds": 12,
+          "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+          "insertId": "fx-eval_ambiguous-0001-4cdcf141",
+          "timestamp": "OFFSET+12",
+          "resource": {
+            "type": "gcs_bucket",
+            "labels": {
+              "project_id": "${project_id}",
+              "bucket_name": "${sensitive_bucket}",
+              "location": "${region}"
+            }
+          },
+          "protoPayload": {
+            "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+            "serviceName": "storage.googleapis.com",
+            "methodName": "storage.objects.get",
+            "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
+            "authenticationInfo": {
+              "principalEmail": "${reports_sa_email}"
+            },
+            "authorizationInfo": [
+              {
+                "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
+                "permission": "storage.objects.get",
+                "granted": false
+              }
+            ],
+            "requestMetadata": {
+              "callerIp": "198.51.100.22",
+              "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+            },
+            "status": {
+              "code": 7,
+              "message": "PERMISSION_DENIED"
+            }
+          }
+        },
+        {
+          "_offset_seconds": 14,
+          "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+          "insertId": "fx-eval_ambiguous-0002-6425dc3e",
+          "timestamp": "OFFSET+14",
+          "resource": {
+            "type": "gcs_bucket",
+            "labels": {
+              "project_id": "${project_id}",
+              "bucket_name": "${sensitive_bucket}",
+              "location": "${region}"
+            }
+          },
+          "protoPayload": {
+            "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+            "serviceName": "storage.googleapis.com",
+            "methodName": "storage.objects.get",
+            "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
+            "authenticationInfo": {
+              "principalEmail": "${reports_sa_email}"
+            },
+            "authorizationInfo": [
+              {
+                "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
+                "permission": "storage.objects.get",
+                "granted": false
+              }
+            ],
+            "requestMetadata": {
+              "callerIp": "198.51.100.22",
+              "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+            },
+            "status": {
+              "code": 7,
+              "message": "PERMISSION_DENIED"
+            }
+          }
+        },
+        {
+          "_offset_seconds": 16,
+          "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+          "insertId": "fx-eval_ambiguous-0003-688311bd",
+          "timestamp": "OFFSET+16",
+          "resource": {
+            "type": "gcs_bucket",
+            "labels": {
+              "project_id": "${project_id}",
+              "bucket_name": "${sensitive_bucket}",
+              "location": "${region}"
+            }
+          },
+          "protoPayload": {
+            "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+            "serviceName": "storage.googleapis.com",
+            "methodName": "storage.objects.get",
+            "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
+            "authenticationInfo": {
+              "principalEmail": "${reports_sa_email}"
+            },
+            "authorizationInfo": [
+              {
+                "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
+                "permission": "storage.objects.get",
+                "granted": false
+              }
+            ],
+            "requestMetadata": {
+              "callerIp": "198.51.100.22",
+              "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+            },
+            "status": {
+              "code": 7,
+              "message": "PERMISSION_DENIED"
+            }
+          }
+        },
+        {
+          "_offset_seconds": 18,
+          "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+          "insertId": "fx-eval_ambiguous-0004-dec80b59",
+          "timestamp": "OFFSET+18",
+          "resource": {
+            "type": "gcs_bucket",
+            "labels": {
+              "project_id": "${project_id}",
+              "bucket_name": "${sensitive_bucket}",
+              "location": "${region}"
+            }
+          },
+          "protoPayload": {
+            "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+            "serviceName": "storage.googleapis.com",
+            "methodName": "storage.objects.get",
+            "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
+            "authenticationInfo": {
+              "principalEmail": "${reports_sa_email}"
+            },
+            "authorizationInfo": [
+              {
+                "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
+                "permission": "storage.objects.get",
+                "granted": false
+              }
+            ],
+            "requestMetadata": {
+              "callerIp": "198.51.100.22",
+              "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+            },
+            "status": {
+              "code": 7,
+              "message": "PERMISSION_DENIED"
+            }
+          }
+        },
+        {
+          "_offset_seconds": 20,
+          "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+          "insertId": "fx-eval_ambiguous-0005-65f07b5a",
+          "timestamp": "OFFSET+20",
+          "resource": {
+            "type": "gcs_bucket",
+            "labels": {
+              "project_id": "${project_id}",
+              "bucket_name": "${sensitive_bucket}",
+              "location": "${region}"
+            }
+          },
+          "protoPayload": {
+            "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+            "serviceName": "storage.googleapis.com",
+            "methodName": "storage.objects.get",
+            "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
+            "authenticationInfo": {
+              "principalEmail": "${reports_sa_email}"
+            },
+            "authorizationInfo": [
+              {
+                "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
+                "permission": "storage.objects.get",
+                "granted": false
+              }
+            ],
+            "requestMetadata": {
+              "callerIp": "198.51.100.22",
+              "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+            },
+            "status": {
+              "code": 7,
+              "message": "PERMISSION_DENIED"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

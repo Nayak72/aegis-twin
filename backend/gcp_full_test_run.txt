@@ -1,0 +1,27 @@
+........................................................................ [ 17%]
+........................................................................ [ 35%]
+........................................................................ [ 53%]
+.........................................F.............................. [ 70%]
+........................................................................ [ 88%]
+...............................................                          [100%]
+================================== FAILURES ===================================
+____ test_mocked_gcp_all_four_scenarios_e2e_with_authorization_and_resets _____
+backend\tests\test_phase7_mocked_gcp_e2e.py:423: in test_mocked_gcp_all_four_scenarios_e2e_with_authorization_and_resets
+    assert rst.json()["outcome"] == expected_outcome
+E   AssertionError: assert 'RESET_VERIFIED' == 'RESET_VERIFI...RY_PROTECTION'
+E     
+E     - RESET_VERIFIED_WITH_TEMPORARY_PROTECTION
+E     + RESET_VERIFIED
+============================== warnings summary ===============================
+backend\.venv\Lib\site-packages\fastapi\telemetry\_api.py:10
+  D:\cloud\backend\.venv\Lib\site-packages\fastapi\telemetry\_api.py:10: DeprecationWarning: The opentelemetry._logs module is deprecated since version 1.46.0 and will be removed in a future release. Use opentelemetry.logs instead.
+    from opentelemetry._logs import Logger, LoggerProvider, SeverityNumber
+
+backend\.venv\Lib\site-packages\fastapi\testclient.py:1
+  D:\cloud\backend\.venv\Lib\site-packages\fastapi\testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED backend/tests/test_phase7_mocked_gcp_e2e.py::test_mocked_gcp_all_four_scenarios_e2e_with_authorization_and_resets
+1 failed, 406 passed, 2 warnings in 516.17s (0:08:36)

@@ -1,16 +1,16 @@
-"""Universal workflow orchestration in Fixture mode; these tests never execute live AWS operations.
+"""Universal workflow orchestration in Fixture mode; these tests never execute live GCP operations.
 
 The contract follows the canonical 18-stage workflow (`services/workflow_models.py`): uppercase stage IDs, terminal
-statuses preserved through GENERATING_REPORT -> REPORT_READY, and Live AWS requests refused without an operator session.
+statuses preserved through GENERATING_REPORT -> REPORT_READY, and Live GCP requests refused without an operator session.
 """
 import json
 import threading
 import time
 
-from test_v3_safety import aws  # noqa: F401
+from test_v3_safety import gcp_recording  # noqa: F401
 
 
-IDS = ["excessive_s3_access", "risky_role_assumption", "unauthorized_lambda_permission", "abnormal_data_collection"]
+IDS = ["excessive_storage_access", "risky_service_account_impersonation", "unauthorized_cloud_run_invocation", "abnormal_data_collection"]
 
 
 def _wait(client, wf_id, timeout=30.0):
@@ -49,13 +49,13 @@ def test_fixture_workflows_complete_and_preserve_history(client):
     assert mismatch.json()["error"]["code"] == "idempotency_conflict"
 
 
-def test_aws_mode_requires_operator_session_before_any_workflow(aws):
-    client, adapter = aws
+def test_gcp_mode_requires_operator_session_before_any_workflow(gcp_recording):
+    client, adapter = gcp_recording
     assert client.post("/api/auth/logout").status_code == 200
-    response = client.post(f"/api/scenarios/{IDS[0]}/execute-async", json={"idempotency_key": "test-aws-blocked"})
+    response = client.post(f"/api/scenarios/{IDS[0]}/execute-async", json={"idempotency_key": "test-gcp-blocked"})
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "operator_session_required"
-    sync = client.post(f"/api/scenarios/{IDS[0]}/execute", json={"idempotency_key": "test-aws-blocked-sync"})
+    sync = client.post(f"/api/scenarios/{IDS[0]}/execute", json={"idempotency_key": "test-gcp-blocked-sync"})
     assert sync.status_code in (401, 409)
     assert not adapter.mutations
 

@@ -1,235 +1,158 @@
 {
-  "description": "Fixture discovery snapshot of the approved AegisTwin lab baseline (synthetic account 111122223333).",
+  "description": "Fixture discovery snapshot of the approved AegisTwin GCP laboratory baseline.",
+  "provider": "gcp",
   "lab": {
-    "account_id": "111122223333",
-    "region": "us-east-1",
+    "project_id": "aegistwin-fixture-lab",
+    "project_number": "100000000001",
+    "region": "us-central1",
     "names": {
-      "lab-reports-user": "aegistwin-lab-reports-user",
-      "lab-document-user": "aegistwin-lab-document-user",
-      "lab-analytics-role": "aegistwin-lab-analytics-role",
-      "lab-lambda-role": "aegistwin-lab-lambda-role",
-      "aegis-sensitive-data": "aegistwin-lab-sensitive-data-fx01",
-      "aegis-report-assets": "aegistwin-lab-report-assets-fx01",
-      "aegis-cloudtrail-logs": "aegistwin-lab-cloudtrail-logs-fx01",
-      "aegis-customers": "aegistwin-lab-customers",
-      "aegis-document-service": "aegistwin-lab-document-service"
+      "controller": "aegistwin-controller",
+      "reports": "aegistwin-reports",
+      "document": "aegistwin-document",
+      "analytics": "aegistwin-analytics",
+      "document-caller": "aegistwin-document-caller",
+      "sensitive-bucket": "aegistwin-sensitive-fx01",
+      "report-bucket": "aegistwin-reports-fx01",
+      "firestore-db": "(default)",
+      "document-service": "aegistwin-document-service",
+      "document-service-url": "https://aegistwin-document-service-fx01.a.run.app"
     },
     "operator_names": [
       "aegistwin-lab-operator",
       "aegistwin-provisioner"
     ],
-    "designated_keys": {
-      "lab-reports-user": "AKIAFIXTUREREPORTS01",
-      "lab-document-user": "AKIAFIXTUREDOCUMENT1"
-    }
+    "operator_principals": [
+      "aegistwin-controller@aegistwin-fixture-lab.iam.gserviceaccount.com"
+    ]
   },
   "environment": {
+    "provider": "gcp",
     "mode": "fixture",
-    "account_id": "111122223333",
-    "region": "us-east-1",
+    "environment_id": "fixture:local",
+    "project_id": "aegistwin-fixture-lab",
+    "project_number": "100000000001",
+    "region": "us-central1",
+    "organization_id": null,
+    "ancestry_status": "standalone_no_org",
     "discovered_at": null,
+    "discovery_status": "complete",
+    "discovery_complete": true,
     "identities": [
       {
-        "id": "lab-reports-user",
-        "name": "aegistwin-lab-reports-user",
-        "type": "IAM_USER",
-        "arn": "arn:aws:iam::111122223333:user/aegistwin-lab-reports-user",
-        "policies": [
-          {
-            "name": "aegistwin-reports-read",
-            "document": {
-              "Version": "2012-10-17",
-              "Statement": [
-                {
-                  "Sid": "ReadReportAssets",
-                  "Effect": "Allow",
-                  "Action": [
-                    "s3:GetObject"
-                  ],
-                  "Resource": "arn:aws:s3:::aegistwin-lab-report-assets-fx01/reports/*"
-                },
-                {
-                  "Sid": "ListReportAssets",
-                  "Effect": "Allow",
-                  "Action": [
-                    "s3:ListBucket"
-                  ],
-                  "Resource": "arn:aws:s3:::aegistwin-lab-report-assets-fx01"
-                }
-              ]
-            },
-            "kind": "inline",
-            "arn": null
-          }
-        ],
-        "trust_policy": null,
-        "permissions_boundary": null,
-        "access_keys": [
-          {
-            "access_key_id": "AKIAFIXTUREREPORTS01",
-            "status": "Active",
-            "designated": true
-          }
-        ],
-        "protected": false,
-        "tags": {
-          "aegistwin": "lab"
-        }
-      },
-      {
-        "id": "lab-document-user",
-        "name": "aegistwin-lab-document-user",
-        "type": "IAM_USER",
-        "arn": "arn:aws:iam::111122223333:user/aegistwin-lab-document-user",
-        "policies": [
-          {
-            "name": "aegistwin-document-invoke",
-            "document": {
-              "Version": "2012-10-17",
-              "Statement": [
-                {
-                  "Sid": "InvokeDocumentService",
-                  "Effect": "Allow",
-                  "Action": [
-                    "lambda:InvokeFunction"
-                  ],
-                  "Resource": "arn:aws:lambda:us-east-1:111122223333:function:aegistwin-lab-document-service"
-                }
-              ]
-            },
-            "kind": "inline",
-            "arn": null
-          }
-        ],
-        "trust_policy": null,
-        "permissions_boundary": null,
-        "access_keys": [
-          {
-            "access_key_id": "AKIAFIXTUREDOCUMENT1",
-            "status": "Active",
-            "designated": true
-          }
-        ],
-        "protected": false,
-        "tags": {
-          "aegistwin": "lab"
-        }
-      },
-      {
-        "id": "lab-analytics-role",
-        "name": "aegistwin-lab-analytics-role",
-        "type": "IAM_ROLE",
-        "arn": "arn:aws:iam::111122223333:role/aegistwin-lab-analytics-role",
-        "policies": [
-          {
-            "name": "aegistwin-analytics-read",
-            "document": {
-              "Version": "2012-10-17",
-              "Statement": [
-                {
-                  "Sid": "ReadCustomerRecords",
-                  "Effect": "Allow",
-                  "Action": [
-                    "dynamodb:GetItem",
-                    "dynamodb:Query"
-                  ],
-                  "Resource": "arn:aws:dynamodb:us-east-1:111122223333:table/aegistwin-lab-customers"
-                }
-              ]
-            },
-            "kind": "inline",
-            "arn": null
-          }
-        ],
-        "trust_policy": {
-          "Version": "2012-10-17",
-          "Statement": [
-            {
-              "Sid": "SameAccountDelegation",
-              "Effect": "Allow",
-              "Principal": {
-                "AWS": "arn:aws:iam::111122223333:root"
-              },
-              "Action": "sts:AssumeRole"
-            }
-          ]
+        "id": "controller",
+        "name": "aegistwin-controller",
+        "email": "aegistwin-controller@aegistwin-fixture-lab.iam.gserviceaccount.com",
+        "unique_id": "1003352655479452613",
+        "type": "SERVICE_ACCOUNT",
+        "resource_name": "projects/aegistwin-fixture-lab/serviceAccounts/aegistwin-controller@aegistwin-fixture-lab.iam.gserviceaccount.com",
+        "disabled": false,
+        "iam_policy": {
+          "version": 3,
+          "etag": "baseline-sa-controller",
+          "bindings": []
         },
-        "permissions_boundary": null,
-        "access_keys": [],
-        "protected": false,
-        "tags": {
-          "aegistwin": "lab"
-        }
-      },
-      {
-        "id": "lab-lambda-role",
-        "name": "aegistwin-lab-lambda-role",
-        "type": "IAM_ROLE",
-        "arn": "arn:aws:iam::111122223333:role/aegistwin-lab-lambda-role",
-        "policies": [
-          {
-            "name": "aegistwin-lambda-data",
-            "document": {
-              "Version": "2012-10-17",
-              "Statement": [
-                {
-                  "Sid": "ReadDocuments",
-                  "Effect": "Allow",
-                  "Action": [
-                    "s3:GetObject"
-                  ],
-                  "Resource": "arn:aws:s3:::aegistwin-lab-sensitive-data-fx01/documents/*"
-                },
-                {
-                  "Sid": "ReadCustomerRecords",
-                  "Effect": "Allow",
-                  "Action": [
-                    "dynamodb:GetItem"
-                  ],
-                  "Resource": "arn:aws:dynamodb:us-east-1:111122223333:table/aegistwin-lab-customers"
-                },
-                {
-                  "Sid": "WriteOwnLogs",
-                  "Effect": "Allow",
-                  "Action": [
-                    "logs:CreateLogStream",
-                    "logs:PutLogEvents"
-                  ],
-                  "Resource": "arn:aws:logs:us-east-1:111122223333:log-group:/aws/lambda/aegistwin-lab-document-service:*"
-                }
-              ]
-            },
-            "kind": "inline",
-            "arn": null
-          }
-        ],
-        "trust_policy": {
-          "Version": "2012-10-17",
-          "Statement": [
-            {
-              "Sid": "LambdaServiceOnly",
-              "Effect": "Allow",
-              "Principal": {
-                "Service": "lambda.amazonaws.com"
-              },
-              "Action": "sts:AssumeRole"
-            }
-          ]
-        },
-        "permissions_boundary": null,
-        "access_keys": [],
+        "last_used": null,
         "protected": true,
-        "tags": {
-          "aegistwin": "lab"
-        }
+        "labels": {
+          "aegistwin": "lab",
+          "managed-by": "aegistwin"
+        },
+        "description": "Authorized runtime controller and reset orchestrator (protected from scenario containment)."
+      },
+      {
+        "id": "reports",
+        "name": "aegistwin-reports",
+        "email": "aegistwin-reports@aegistwin-fixture-lab.iam.gserviceaccount.com",
+        "unique_id": "1092845618128288722",
+        "type": "SERVICE_ACCOUNT",
+        "resource_name": "projects/aegistwin-fixture-lab/serviceAccounts/aegistwin-reports@aegistwin-fixture-lab.iam.gserviceaccount.com",
+        "disabled": false,
+        "iam_policy": {
+          "version": 3,
+          "etag": "baseline-sa-reports",
+          "bindings": []
+        },
+        "last_used": null,
+        "protected": false,
+        "labels": {
+          "aegistwin": "lab",
+          "managed-by": "aegistwin"
+        },
+        "description": "Reporting identity authorized only to read non-sensitive reporting bucket assets at baseline."
+      },
+      {
+        "id": "document",
+        "name": "aegistwin-document",
+        "email": "aegistwin-document@aegistwin-fixture-lab.iam.gserviceaccount.com",
+        "unique_id": "1072154060091074089",
+        "type": "SERVICE_ACCOUNT",
+        "resource_name": "projects/aegistwin-fixture-lab/serviceAccounts/aegistwin-document@aegistwin-fixture-lab.iam.gserviceaccount.com",
+        "disabled": false,
+        "iam_policy": {
+          "version": 3,
+          "etag": "baseline-sa-document",
+          "bindings": []
+        },
+        "last_used": null,
+        "protected": true,
+        "labels": {
+          "aegistwin": "lab",
+          "managed-by": "aegistwin"
+        },
+        "description": "Cloud Run document-processing service runtime identity (protected from direct scenario tampering)."
+      },
+      {
+        "id": "analytics",
+        "name": "aegistwin-analytics",
+        "email": "aegistwin-analytics@aegistwin-fixture-lab.iam.gserviceaccount.com",
+        "unique_id": "1096743599417288638",
+        "type": "SERVICE_ACCOUNT",
+        "resource_name": "projects/aegistwin-fixture-lab/serviceAccounts/aegistwin-analytics@aegistwin-fixture-lab.iam.gserviceaccount.com",
+        "disabled": false,
+        "iam_policy": {
+          "version": 3,
+          "etag": "baseline-sa-analytics",
+          "bindings": []
+        },
+        "last_used": null,
+        "protected": false,
+        "labels": {
+          "aegistwin": "lab",
+          "managed-by": "aegistwin"
+        },
+        "description": "Limited analytics identity with Firestore viewer access and zero baseline impersonators."
+      },
+      {
+        "id": "document-caller",
+        "name": "aegistwin-document-caller",
+        "email": "aegistwin-document-caller@aegistwin-fixture-lab.iam.gserviceaccount.com",
+        "unique_id": "1096578709177666651",
+        "type": "SERVICE_ACCOUNT",
+        "resource_name": "projects/aegistwin-fixture-lab/serviceAccounts/aegistwin-document-caller@aegistwin-fixture-lab.iam.gserviceaccount.com",
+        "disabled": false,
+        "iam_policy": {
+          "version": 3,
+          "etag": "baseline-sa-document-caller",
+          "bindings": []
+        },
+        "last_used": null,
+        "protected": false,
+        "labels": {
+          "aegistwin": "lab",
+          "managed-by": "aegistwin"
+        },
+        "description": "Legitimate Cloud Run invoker for the Document Service."
       }
     ],
     "resources": [
       {
-        "id": "aegis-sensitive-data",
-        "name": "aegistwin-lab-sensitive-data-fx01",
-        "type": "S3_BUCKET",
-        "arn": "arn:aws:s3:::aegistwin-lab-sensitive-data-fx01",
+        "id": "sensitive-bucket",
+        "name": "aegistwin-sensitive-fx01",
+        "type": "GCS_BUCKET",
+        "resource_name": "//storage.googleapis.com/projects/_/buckets/aegistwin-sensitive-fx01",
+        "project_id": "aegistwin-fixture-lab",
+        "location": "us-central1",
+        "parent": "projects/aegistwin-fixture-lab",
         "criticality": 10,
         "critical": true,
         "protected": false,
@@ -241,37 +164,46 @@
           "documents/customer004.json",
           "documents/customer005.json"
         ],
-        "execution_role": null,
+        "collections": [],
+        "runtime_service_account": null,
+        "service_url": null,
+        "ingress": null,
+        "invoker_iam_checked": true,
+        "uniform_bucket_level_access": true,
+        "public_access_prevention": "enforced",
         "returns_data_from": [],
-        "resource_policy": {
-          "Version": "2012-10-17",
-          "Statement": [
+        "iam_policy": {
+          "version": 3,
+          "etag": "baseline-res-sensitive-bucket",
+          "bindings": [
             {
-              "Sid": "DenyInsecureTransport",
-              "Effect": "Deny",
-              "Principal": "*",
-              "Action": "s3:*",
-              "Resource": [
-                "arn:aws:s3:::aegistwin-lab-sensitive-data-fx01",
-                "arn:aws:s3:::aegistwin-lab-sensitive-data-fx01/*"
+              "role": "roles/storage.objectViewer",
+              "members": [
+                "serviceAccount:aegistwin-document@aegistwin-fixture-lab.iam.gserviceaccount.com"
               ],
-              "Condition": {
-                "Bool": {
-                  "aws:SecureTransport": "false"
-                }
-              }
+              "condition": null,
+              "resource_scope": ""
             }
           ]
         },
+        "deny_policies": [],
+        "labels": {
+          "aegistwin": "lab",
+          "managed-by": "aegistwin"
+        },
         "tags": {
-          "aegistwin": "lab"
+          "aegistwin_lab": "true",
+          "resource_role": "sensitive-bucket"
         }
       },
       {
-        "id": "aegis-report-assets",
-        "name": "aegistwin-lab-report-assets-fx01",
-        "type": "S3_BUCKET",
-        "arn": "arn:aws:s3:::aegistwin-lab-report-assets-fx01",
+        "id": "report-bucket",
+        "name": "aegistwin-reports-fx01",
+        "type": "GCS_BUCKET",
+        "resource_name": "//storage.googleapis.com/projects/_/buckets/aegistwin-reports-fx01",
+        "project_id": "aegistwin-fixture-lab",
+        "location": "us-central1",
+        "parent": "projects/aegistwin-fixture-lab",
         "criticality": 3,
         "critical": false,
         "protected": false,
@@ -283,91 +215,126 @@
           "reports/report-2026-04.csv",
           "reports/report-2026-05.csv"
         ],
-        "execution_role": null,
+        "collections": [],
+        "runtime_service_account": null,
+        "service_url": null,
+        "ingress": null,
+        "invoker_iam_checked": true,
+        "uniform_bucket_level_access": true,
+        "public_access_prevention": "enforced",
         "returns_data_from": [],
-        "resource_policy": {
-          "Version": "2012-10-17",
-          "Statement": [
+        "iam_policy": {
+          "version": 3,
+          "etag": "baseline-res-report-bucket",
+          "bindings": [
             {
-              "Sid": "DenyInsecureTransport",
-              "Effect": "Deny",
-              "Principal": "*",
-              "Action": "s3:*",
-              "Resource": [
-                "arn:aws:s3:::aegistwin-lab-report-assets-fx01",
-                "arn:aws:s3:::aegistwin-lab-report-assets-fx01/*"
+              "role": "roles/storage.objectViewer",
+              "members": [
+                "serviceAccount:aegistwin-reports@aegistwin-fixture-lab.iam.gserviceaccount.com"
               ],
-              "Condition": {
-                "Bool": {
-                  "aws:SecureTransport": "false"
-                }
-              }
+              "condition": null,
+              "resource_scope": ""
             }
           ]
         },
+        "deny_policies": [],
+        "labels": {
+          "aegistwin": "lab",
+          "managed-by": "aegistwin"
+        },
         "tags": {
-          "aegistwin": "lab"
+          "aegistwin_lab": "true",
+          "resource_role": "report-bucket"
         }
       },
       {
-        "id": "aegis-cloudtrail-logs",
-        "name": "aegistwin-lab-cloudtrail-logs-fx01",
-        "type": "S3_BUCKET",
-        "arn": "arn:aws:s3:::aegistwin-lab-cloudtrail-logs-fx01",
-        "criticality": 9,
-        "critical": false,
-        "protected": true,
-        "monitoring": true,
-        "objects": [],
-        "execution_role": null,
-        "returns_data_from": [],
-        "resource_policy": null,
-        "tags": {
-          "aegistwin": "lab"
-        }
-      },
-      {
-        "id": "aegis-customers",
-        "name": "aegistwin-lab-customers",
-        "type": "DYNAMODB_TABLE",
-        "arn": "arn:aws:dynamodb:us-east-1:111122223333:table/aegistwin-lab-customers",
+        "id": "firestore-db",
+        "name": "(default)",
+        "type": "FIRESTORE_DATABASE",
+        "resource_name": "//firestore.googleapis.com/projects/aegistwin-fixture-lab/databases/(default)",
+        "project_id": "aegistwin-fixture-lab",
+        "location": "us-central1",
+        "parent": "projects/aegistwin-fixture-lab",
         "criticality": 10,
         "critical": true,
         "protected": false,
         "monitoring": false,
         "objects": [],
-        "execution_role": null,
+        "collections": [
+          "customers"
+        ],
+        "runtime_service_account": null,
+        "service_url": null,
+        "ingress": null,
+        "invoker_iam_checked": true,
+        "uniform_bucket_level_access": true,
+        "public_access_prevention": "enforced",
         "returns_data_from": [],
-        "resource_policy": null,
+        "iam_policy": null,
+        "deny_policies": [],
+        "labels": {
+          "aegistwin": "lab",
+          "managed-by": "aegistwin"
+        },
         "tags": {
-          "aegistwin": "lab"
+          "aegistwin_lab": "true",
+          "resource_role": "firestore-db"
         }
       },
       {
-        "id": "aegis-document-service",
-        "name": "aegistwin-lab-document-service",
-        "type": "LAMBDA_FUNCTION",
-        "arn": "arn:aws:lambda:us-east-1:111122223333:function:aegistwin-lab-document-service",
+        "id": "document-service",
+        "name": "aegistwin-document-service",
+        "type": "CLOUD_RUN_SERVICE",
+        "resource_name": "//run.googleapis.com/projects/aegistwin-fixture-lab/locations/us-central1/services/aegistwin-document-service",
+        "project_id": "aegistwin-fixture-lab",
+        "location": "us-central1",
+        "parent": "projects/aegistwin-fixture-lab",
         "criticality": 6,
         "critical": false,
         "protected": false,
         "monitoring": false,
         "objects": [],
-        "execution_role": "lab-lambda-role",
+        "collections": [],
+        "runtime_service_account": "document",
+        "service_url": "https://aegistwin-document-service-fx01.a.run.app",
+        "ingress": "INGRESS_TRAFFIC_ALL",
+        "invoker_iam_checked": true,
+        "uniform_bucket_level_access": true,
+        "public_access_prevention": "enforced",
         "returns_data_from": [
           {
-            "resource": "aegis-sensitive-data",
-            "action": "s3:GetObject",
+            "resource": "sensitive-bucket",
+            "permission": "storage.objects.get",
             "object_prefix": "documents/"
           },
           {
-            "resource": "aegis-customers",
-            "action": "dynamodb:GetItem"
+            "resource": "firestore-db",
+            "permission": "datastore.entities.get",
+            "collection": "customers"
           }
         ],
-        "resource_policy": null,
+        "iam_policy": {
+          "version": 3,
+          "etag": "baseline-res-document-service",
+          "bindings": [
+            {
+              "role": "roles/run.invoker",
+              "members": [
+                "serviceAccount:aegistwin-document-caller@aegistwin-fixture-lab.iam.gserviceaccount.com"
+              ],
+              "condition": null,
+              "resource_scope": ""
+            }
+          ]
+        },
+        "deny_policies": [],
+        "labels": {
+          "aegistwin": "lab",
+          "managed-by": "aegistwin"
+        },
         "tags": {
-          "aegistwin": "lab"
+          "aegistwin_lab": "true",
+          "resource_role": "document-service"
         }
       }
     ],
@@ -376,32 +343,32 @@
         "id": "document-service",
         "name": "Document Service",
         "criticality": 8,
-        "identity": "lab-document-user",
-        "description": "Document user invokes the Lambda, whose execution role reads the customer document from S3 and the record from DynamoDB.",
+        "identity": "document-caller",
+        "description": "Authorized caller invokes the private Cloud Run document service, whose runtime service account reads customer documents from Cloud Storage and customer records from Firestore.",
         "requirements": [
           {
-            "id": "document_user_can_invoke_lambda",
-            "principal": "lab-document-user",
-            "action": "lambda:InvokeFunction",
-            "resource": "aegis-document-service",
+            "id": "document_caller_can_invoke_cloud_run",
+            "principal": "document-caller",
+            "permission": "run.routes.invoke",
+            "resource": "document-service",
             "object_prefix": null,
-            "requires_active_credential": true
+            "requires_active_identity": true
           },
           {
-            "id": "lambda_can_read_documents",
-            "principal": "lab-lambda-role",
-            "action": "s3:GetObject",
-            "resource": "aegis-sensitive-data",
+            "id": "runtime_sa_can_read_documents",
+            "principal": "document",
+            "permission": "storage.objects.get",
+            "resource": "sensitive-bucket",
             "object_prefix": "documents/",
-            "requires_active_credential": false
+            "requires_active_identity": true
           },
           {
-            "id": "lambda_can_read_customer_records",
-            "principal": "lab-lambda-role",
-            "action": "dynamodb:GetItem",
-            "resource": "aegis-customers",
+            "id": "runtime_sa_can_read_customers",
+            "principal": "document",
+            "permission": "datastore.entities.get",
+            "resource": "firestore-db",
             "object_prefix": null,
-            "requires_active_credential": false
+            "requires_active_identity": true
           }
         ]
       },
@@ -409,21 +376,186 @@
         "id": "reporting-service",
         "name": "Reporting Service",
         "criticality": 2,
-        "identity": "lab-reports-user",
-        "description": "Reporting user reads non-sensitive report files from the reporting bucket.",
+        "identity": "reports",
+        "description": "Reporting service account reads non-sensitive report artifacts from the reporting Cloud Storage bucket.",
         "requirements": [
           {
-            "id": "reports_user_can_read_report_assets",
-            "principal": "lab-reports-user",
-            "action": "s3:GetObject",
-            "resource": "aegis-report-assets",
+            "id": "reports_can_read_report_assets",
+            "principal": "reports",
+            "permission": "storage.objects.get",
+            "resource": "report-bucket",
             "object_prefix": "reports/",
-            "requires_active_credential": true
+            "requires_active_identity": true
           }
         ]
       }
     ],
     "services_running": true,
-    "warnings": []
+    "project_iam_policy": {
+      "version": 3,
+      "etag": "baseline-project",
+      "bindings": [
+        {
+          "role": "roles/datastore.viewer",
+          "members": [
+            "serviceAccount:aegistwin-analytics@aegistwin-fixture-lab.iam.gserviceaccount.com",
+            "serviceAccount:aegistwin-document@aegistwin-fixture-lab.iam.gserviceaccount.com"
+          ],
+          "condition": null,
+          "resource_scope": ""
+        }
+      ]
+    },
+    "role_definitions": {
+      "roles/storage.objectViewer": {
+        "name": "roles/storage.objectViewer",
+        "title": "Storage Object Viewer",
+        "included_permissions": [
+          "storage.objects.get",
+          "storage.objects.list"
+        ],
+        "stage": "GA",
+        "custom": false,
+        "etag": ""
+      },
+      "roles/storage.objectAdmin": {
+        "name": "roles/storage.objectAdmin",
+        "title": "Storage Object Admin",
+        "included_permissions": [
+          "storage.objects.get",
+          "storage.objects.list",
+          "storage.objects.create",
+          "storage.objects.delete",
+          "storage.objects.update"
+        ],
+        "stage": "GA",
+        "custom": false,
+        "etag": ""
+      },
+      "roles/datastore.viewer": {
+        "name": "roles/datastore.viewer",
+        "title": "Cloud Datastore Viewer (Firestore read)",
+        "included_permissions": [
+          "datastore.entities.get",
+          "datastore.entities.list"
+        ],
+        "stage": "GA",
+        "custom": false,
+        "etag": ""
+      },
+      "roles/run.invoker": {
+        "name": "roles/run.invoker",
+        "title": "Cloud Run Invoker",
+        "included_permissions": [
+          "run.routes.invoke"
+        ],
+        "stage": "GA",
+        "custom": false,
+        "etag": ""
+      },
+      "roles/iam.serviceAccountTokenCreator": {
+        "name": "roles/iam.serviceAccountTokenCreator",
+        "title": "Service Account Token Creator",
+        "included_permissions": [
+          "iam.serviceAccounts.get",
+          "iam.serviceAccounts.getAccessToken",
+          "iam.serviceAccounts.getOpenIdToken",
+          "iam.serviceAccounts.signBlob",
+          "iam.serviceAccounts.signJwt",
+          "iam.serviceAccounts.implicitDelegation"
+        ],
+        "stage": "GA",
+        "custom": false,
+        "etag": ""
+      },
+      "roles/iam.serviceAccountOpenIdTokenCreator": {
+        "name": "roles/iam.serviceAccountOpenIdTokenCreator",
+        "title": "Service Account OpenID Connect Identity Token Creator",
+        "included_permissions": [
+          "iam.serviceAccounts.get",
+          "iam.serviceAccounts.getOpenIdToken"
+        ],
+        "stage": "GA",
+        "custom": false,
+        "etag": ""
+      },
+      "roles/iam.serviceAccountUser": {
+        "name": "roles/iam.serviceAccountUser",
+        "title": "Service Account User (actAs)",
+        "included_permissions": [
+          "iam.serviceAccounts.get",
+          "iam.serviceAccounts.actAs"
+        ],
+        "stage": "GA",
+        "custom": false,
+        "etag": ""
+      },
+      "roles/logging.viewer": {
+        "name": "roles/logging.viewer",
+        "title": "Logs Viewer",
+        "included_permissions": [
+          "logging.logEntries.list",
+          "logging.logs.list"
+        ],
+        "stage": "GA",
+        "custom": false,
+        "etag": ""
+      },
+      "roles/pubsub.subscriber": {
+        "name": "roles/pubsub.subscriber",
+        "title": "Pub/Sub Subscriber",
+        "included_permissions": [
+          "pubsub.subscriptions.consume",
+          "pubsub.subscriptions.get"
+        ],
+        "stage": "GA",
+        "custom": false,
+        "etag": ""
+      }
+    },
+    "hierarchy": [
+      {
+        "level_type": "project",
+        "resource_name": "projects/aegistwin-fixture-lab",
+        "display_name": "aegistwin-fixture-lab",
+        "iam_policy": {
+          "version": 3,
+          "etag": "baseline-project",
+          "bindings": [
+            {
+              "role": "roles/datastore.viewer",
+              "members": [
+                "serviceAccount:aegistwin-analytics@aegistwin-fixture-lab.iam.gserviceaccount.com",
+                "serviceAccount:aegistwin-document@aegistwin-fixture-lab.iam.gserviceaccount.com"
+              ],
+              "condition": null,
+              "resource_scope": ""
+            }
+          ]
+        },
+        "deny_policies": [],
+        "iam_readable": true,
+        "deny_readable": true,
+        "ancestry_complete": true
+      }
+    ],
+    "deny_policies": [],
+    "pab_policies": [],
+    "org_policies": [],
+    "audit_config": {
+      "data_access_enabled": true,
+      "services": [
+        "storage.googleapis.com",
+        "iamcredentials.googleapis.com",
+        "run.googleapis.com",
+        "firestore.googleapis.com"
+      ]
+    },
+    "monitoring_health": {
+      "status": "healthy"
+    },
+    "warnings": [],
+    "advisories": [],
+    "guardrail_visibility": "standalone_no_org"
   }
 }

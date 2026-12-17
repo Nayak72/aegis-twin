@@ -1,5 +1,7 @@
 # AegisTwin — Live AWS Runbook
 
+> Historical AWS-era material: This document describes the retired AWS implementation and may not apply to GCP. See [GCP architecture](ARCHITECTURE.md), [GCP setup](GCP_SETUP.md), and [migration status](GCP_MIGRATION_STATUS.md).
+
 A step-by-step guide to running the whole project against the real AWS lab: prerequisites, one-time setup, the checks
 to run before you change anything, running all four scenarios, resetting between them, recovering from problems and
 returning the lab to a safe state.

@@ -29,9 +29,9 @@ def build_adapter(settings: Settings):
         from .adapters.fixture import FixtureLab
 
         return FixtureLab(settings)
-    from .adapters.aws_remediation import AwsLab
+    from .adapters.gcp_remediation import GcpLab
 
-    return AwsLab(settings)
+    return GcpLab(settings)
 
 
 def create_app(settings: Settings | None = None, adapter=None) -> FastAPI:
@@ -46,34 +46,35 @@ def create_app(settings: Settings | None = None, adapter=None) -> FastAPI:
             settings.database_url,
             environment_id=settings.environment_id,
             mode=settings.mode,
-            region=settings.aws_region,
+            region=settings.gcp_region,
             legacy_database_path=settings.legacy_database_path,
         )
         rt = Runtime(settings, adapter or build_adapter(settings))
         set_runtime(rt)
         from .core.scenario_registry import get_registry
+        from .services.scenario_executor import reset_worker_shutdown, shutdown_workers
         from .services.scenario_workspace import migrate_legacy, reconcile_unfinished
         from .services.live_evidence_observation import reconcile_interrupted as reconcile_evidence_observations
 
+        # Reset worker shutdown BEFORE startup reconciliation or background resumption (Bug 3).
+        reset_worker_shutdown()
         get_registry(settings.fixture_dir)  # validates the 4 canonical scenarios at startup (fails fast)
         migrate_legacy(rt)
         reconcile_unfinished(rt)  # interrupted operations -> FAILED + recovery required (never retried automatically)
         lab_controller.reconcile_on_startup(rt)
+        lab_controller.ensure_fixture_baseline_verified(rt)
         reconcile_evidence_observations()
         try:
             rt.environment(fresh=True)
         except ServiceError:
             pass  # surfaced honestly through /api/status
         if hasattr(rt.adapter, "validate_operator"):
-            try:  # read-only STS check; the result (never credentials) is shown in /api/status and gates live mutations
+            try:  # read-only GCP identity check; the result (never credentials) is shown in /api/status and gates live mutations
                 result = rt.adapter.validate_operator()
                 if result["status"] != "PASS":
                     log.warning("operator identity validation %s: %s", result["status"], result["detail"])
             except Exception as exc:  # noqa: BLE001
                 log.warning("operator identity validation failed: %s", type(exc).__name__)
-        from .services.scenario_executor import reset_worker_shutdown, shutdown_workers
-
-        reset_worker_shutdown()
         start_listener(rt)
         yield
         shutdown_workers(timeout=3.0)
@@ -81,7 +82,7 @@ def create_app(settings: Settings | None = None, adapter=None) -> FastAPI:
         set_runtime(None)
 
     app = FastAPI(title="AegisTwin API", version="1.0.0", lifespan=lifespan,
-                  description="Threat intelligence-driven counterfactual containment planning for an isolated AWS lab.")
+                  description="Threat intelligence-driven counterfactual containment planning for an isolated GCP lab.")
     cors_origins = sorted(auth_service.allowed_origins(settings))
     app.add_middleware(
         CORSMiddleware,

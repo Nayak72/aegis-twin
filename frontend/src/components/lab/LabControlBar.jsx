@@ -26,7 +26,7 @@ export function AuthorizationDialog({ open, onClose }) {
     <ConfirmDialog open={open} onCancel={onClose} onConfirm={confirm} busy={busyAction === 'authorize'} danger={!fixture} width={760} icon={ShieldAlert}
       title={containment ? `Authorize containment · ${p.strategy_title || p.strategy_id || ''}` : 'Authorize scenario activation'}
       confirmLabel={containment ? 'Authorize containment' : 'Authorize activation'}>
-      <Notice tone="bad" title="Live AWS change.">The workflow revalidates this authorization (operator session, AWS principal, revisions, exact operation digest, expiry) at {containment ? 'VALIDATING_CONTAINMENT_AUTHORIZATION' : 'VALIDATING_ACTIVATION_AUTHORIZATION'} before any change. Drift or new evidence invalidates it and the workflow pauses again.</Notice>
+      <Notice tone="bad" title="Live GCP change.">The workflow revalidates this authorization (operator session, GCP execution principal, revisions, exact operation digest, expiry) at {containment ? 'VALIDATING_CONTAINMENT_AUTHORIZATION' : 'VALIDATING_ACTIVATION_AUTHORIZATION'} before any change. Drift or new evidence invalidates it and the workflow pauses again.</Notice>
       {p.reason && <p className="text-xs text-warn">Why it paused: {p.reason}</p>}
       {containment ? <>
         <p>Run <span className="mono">{p.run_id}</span> · simulation <span className="mono">{p.simulation_id}</span> · predicted disruption <span className="num">{pct(disruption)}</span></p>
@@ -58,7 +58,7 @@ export function OperatorSignIn() {
   return (
     <Dialog open={signInOpen} onClose={() => setSignInOpen(false)} title="Operator sign-in" icon={LogIn} width={440}>
       <form onSubmit={submit} className="space-y-3">
-        <p className="text-xs text-muted">Live AWS changes require an authenticated operator session ({operatorSession?.auth_method || 'shared operator secret'}). The session is an HttpOnly cookie; nothing is stored in the browser.</p>
+        <p className="text-xs text-muted">Live GCP changes require an authenticated operator session ({operatorSession?.auth_method || 'shared operator secret'}). The session is an HttpOnly cookie; nothing is stored in the browser.</p>
         <label className="block text-xs">Operator name<input data-autofocus value={name} onChange={(e) => setName(e.target.value)} autoComplete="username"
           className="mt-1 w-full h-8 rounded-md bg-panel2 border border-line px-2.5 text-[13px]" /></label>
         <label className="block text-xs">Operator secret<input type="password" value={secret} onChange={(e) => setSecret(e.target.value)} autoComplete="current-password"
@@ -156,7 +156,7 @@ export default function LabControlBar() {
   return (
     <>
       {lab && !fixture && lab.dry_run_blocked && <div role="status" data-testid="dry-run-banner" className="shrink-0 border-b border-warn/35 bg-warn-muted px-3 md:px-5 py-1.5 text-xs">
-        <span className="font-medium text-warn mr-1">AEGIS_DRY_RUN=true.</span><span className="text-fg2">Live AWS mode fails closed: scenario starts, containment, rollback and Lab Reset are blocked (409 dry_run_blocked). Read-only discovery and reports stay available.</span></div>}
+        <span className="font-medium text-warn mr-1">AEGIS_DRY_RUN=true.</span><span className="text-fg2">Live GCP mode fails closed: scenario starts, containment, rollback and Lab Reset are blocked (409 dry_run_blocked). Read-only discovery and reports stay available.</span></div>}
       <RecoveryBanner />
       <WorkflowTimeline />
       <HistoricalBanner />

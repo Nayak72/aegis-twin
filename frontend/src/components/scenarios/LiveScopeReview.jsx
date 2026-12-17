@@ -5,8 +5,8 @@ function OperationList({ title, operations }) {
     <h4 className="text-xs font-semibold text-fg">{title}</h4>
     {!operations.length ? <p className="text-xs text-muted mt-1">No operations in this plan.</p> :
       <ol className="mt-2 space-y-2">{operations.map((op, index) => <li key={index} className="border border-line-subtle rounded p-2 text-xs">
-        <div className="font-medium break-all">{op.op} · {op.target}{op.policy_name ? ` · ${op.policy_name}` : ''}</div>
-        <div className="text-muted break-all">{op.target_arn}{op.access_key_id ? ` · ${op.access_key_id}` : ''}</div>
+        <div className="font-medium break-all">{op.op} · {op.target}{op.role ? ` · ${op.role}` : ''}</div>
+        <div className="text-muted break-all">{op.resource_name || op.target_arn || op.member || ''}</div>
         {op.description && <p className="mt-1">{op.description}</p>}
         <details className="mt-1"><summary className="cursor-pointer">View exact before and after</summary>
           <pre className="whitespace-pre-wrap break-all mt-2">{JSON.stringify({ before: op.before, after: op.after }, null, 2)}</pre>
@@ -18,13 +18,13 @@ function OperationList({ title, operations }) {
 export default function LiveScopeReview({ scope, error, loading, scenarioName }) {
   return <section aria-labelledby="live-scope-title" className="mt-4 border border-line rounded-lg bg-panel p-4">
     <h3 id="live-scope-title" className="font-medium">Live activation scope review · {scenarioName}</h3>
-    <p className="text-xs text-muted mt-1">Review only. No AWS changes are made and this does not authorize a run. Full live workflow execution is not yet available.</p>
-    {loading && <p role="status" className="text-xs mt-3">Discovering the lab and preparing the review…</p>}
+    <p className="text-xs text-muted mt-1">Review only. No GCP changes are made and this does not authorize a run.</p>
+    {loading && <p role="status" className="text-xs mt-3">Discovering the GCP lab and preparing the review…</p>}
     {error && <p role="alert" className="text-xs text-bad mt-3">Scope review failed: {error.message}</p>}
     {scope && <>
       <dl className="mt-3 grid sm:grid-cols-[160px_1fr] gap-1 text-xs break-all">
-        <dt className="text-muted">Account · region</dt><dd>{scope.account} · {scope.region}</dd>
-        <dt className="text-muted">Operator</dt><dd>{scope.operator_arn}</dd>
+        <dt className="text-muted">Project · region</dt><dd>{scope.project_id || scope.account} · {scope.region}</dd>
+        <dt className="text-muted">Operator principal</dt><dd>{scope.operator_principal || scope.operator_arn}</dd>
         <dt className="text-muted">Affected identity</dt><dd>{scope.affected_identity}</dd>
         <dt className="text-muted">Critical targets</dt><dd>{scope.critical_targets.join(', ') || 'None specified'}</dd>
         <dt className="text-muted">Previous run</dt><dd>{scope.previous_run || 'None'}</dd>

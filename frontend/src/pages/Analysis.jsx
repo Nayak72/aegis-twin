@@ -49,7 +49,7 @@ export default function Analysis() {
   const oracle = workspace?.analysis?.oracle
   const exposure = useMemo(() => {
     if (!a) return []
-    const rows = [...a.reachable_critical.map((r) => ({ id: r, state: a.critical_evidence[r] })), ...a.unknown_critical.map((r) => ({ id: r, state: 'unknown' }))]
+    const rows = [...a.reachable_critical.map((r) => ({ id: r, state: a.critical_evidence?.[r] })), ...a.unknown_critical.map((r) => ({ id: r, state: 'unknown' }))]
     return rows.map((r) => {
       const node = graph?.nodes.find((n) => n.data.id === r.id)?.data
       const ps = paths.filter((p) => p.target === r.id)
@@ -76,9 +76,9 @@ export default function Analysis() {
             {legacyAnalysis && <p className="t-meta mb-2">This snapshot predates stored snapshot analysis; figures come from the run's recorded analysis.</p>}
             <MetricStrip className="mb-6" items={[
               { label: 'Reachable identities', value: a.reachable_identities.length },
-              { label: 'Reachable resources', value: a.summary.resources_reachable },
+              { label: 'Reachable resources', value: a.summary?.resources_reachable ?? ((a.reachable_buckets?.length || 0) + (a.reachable_databases?.length || 0) + (a.reachable_services?.length || 0)) },
               { label: 'Critical assets exposed', value: a.reachable_critical.length, tone: a.reachable_critical.length ? 'bad' : undefined },
-              { label: 'Attack paths', value: a.summary.paths },
+              { label: 'Attack paths', value: a.summary?.paths ?? paths.length },
               { label: 'Unknown authorization', value: a.unknown_critical.length, tone: a.unknown_critical.length ? 'warn' : undefined },
             ]} />
             <div className="grid xl:grid-cols-[minmax(0,320px)_minmax(0,1fr)] gap-4 mb-8">
@@ -126,14 +126,14 @@ export default function Analysis() {
               </table></div>
             </section>
             <section aria-labelledby="iam-title">
-              <SectionTitle meta={oracle?.scope}><span id="iam-title">IAM policy simulator checks</span></SectionTitle>
+              <SectionTitle meta={oracle?.scope}><span id="iam-title">Policy Troubleshooter checks</span></SectionTitle>
               {!oracle ? <p className="text-xs text-muted">No checks recorded.</p> : !oracle.available ? <p className="text-xs text-muted">Not available — {oracle.reason}</p> : (
                 <div className="overflow-x-auto"><table className="w-full text-xs">
-                  <thead className="text-muted border-b border-line text-left"><tr>{['Principal', 'Action', 'Resource', 'AegisTwin', 'AWS', 'Agreement'].map((h) => <th key={h} scope="col" className="py-2 pr-4 font-medium">{h}</th>)}</tr></thead>
+                  <thead className="text-muted border-b border-line text-left"><tr>{['Principal', 'Permission', 'Resource', 'AegisTwin', 'GCP Oracle', 'Agreement'].map((h) => <th key={h} scope="col" className="py-2 pr-4 font-medium">{h}</th>)}</tr></thead>
                   <tbody>{(oracle.results || []).map((r, i) => (
-                    <tr key={i} className="border-b border-line-subtle"><td className="py-1.5 pr-4 mono">{r.principal}</td><td className="pr-4 mono">{r.action}</td><td className="pr-4 mono text-muted max-w-[280px] truncate">{r.resource_arn}</td>
-                      <td className="pr-4">{r.aegis}</td><td className="pr-4">{r.aws}{r.allowed_by_org === false ? ' · SCP deny' : ''}</td>
-                      <td className="pr-4">{r.agree === false ? <StatusDot tone="bad">Disagrees</StatusDot> : r.agree ? <StatusDot tone="ok">Agrees</StatusDot> : '—'}</td></tr>))}</tbody>
+                    <tr key={i} className="border-b border-line-subtle"><td className="py-1.5 pr-4 mono">{r.principal}</td><td className="pr-4 mono">{r.permission || r.action}</td><td className="pr-4 mono text-muted max-w-[280px] truncate">{r.resource_name || r.resource_arn}</td>
+                      <td className="pr-4">{r.aegis}</td><td className="pr-4">{r.oracle_decision || 'UNKNOWN'}</td>
+                      <td className="pr-4">{(r.agrees ?? r.agree) === false ? <StatusDot tone="bad">Disagrees</StatusDot> : (r.agrees ?? r.agree) ? <StatusDot tone="ok">Agrees</StatusDot> : '—'}</td></tr>))}</tbody>
                 </table></div>
               )}
               <p className="t-meta mt-2">{workspace.analysis ? `Analyzed ${fmtTime(workspace.analysis.analyzed_at)}` : 'Detection-time snapshot (analysis not run yet)'} · attack snapshot #{g.data?.snapshot_id} · revision <span className="mono">{g.data?.environment_revision}</span></p>

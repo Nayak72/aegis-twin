@@ -30,7 +30,7 @@ def simulate(incident_id: int):
 def strategies(incident_id: int):
     out = inc.get_strategies(incident_id)
     try:
-        current = get_runtime().revision(fresh=get_runtime().settings.is_fixture)  # AWS: cached discovery, no extra calls
+        current = get_runtime().revision(fresh=get_runtime().settings.is_fixture)  # Live GCP: cached discovery, no extra calls
     except Exception:  # noqa: BLE001
         current = None
     out["current_revision"] = current

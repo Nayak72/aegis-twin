@@ -14,21 +14,32 @@ export function tokens() {
 }
 
 export const TYPE_LABEL = {
-  IAM_USER: 'IAM user', IAM_ROLE: 'IAM role', ROLE_SESSION: 'Role session', S3_BUCKET: 'S3 bucket', DYNAMODB_TABLE: 'DynamoDB table',
-  LAMBDA_FUNCTION: 'Lambda function', APPLICATION_SERVICE: 'Application service', EXTERNAL_PRINCIPAL: 'External principal',
+  SERVICE_ACCOUNT: 'Service account',
+  IMPERSONATION_SESSION: 'Impersonation session',
+  GCS_BUCKET: 'GCS bucket',
+  FIRESTORE_DATABASE: 'Firestore DB',
+  CLOUD_RUN_SERVICE: 'Cloud Run service',
+  APPLICATION_SERVICE: 'Application service',
+  EXTERNAL_PRINCIPAL: 'External principal',
 }
-export const EDGE_LABEL = { CAN_READ: 'Can read', CAN_INVOKE: 'Can invoke', CAN_ASSUME: 'Can assume', EXPOSES_DATA: 'Exposes data', RUNS_AS: 'Runs as', REQUIRES: 'Requires' }
+export const EDGE_LABEL = {
+  CAN_READ: 'Can read',
+  CAN_INVOKE: 'Can invoke',
+  CAN_IMPERSONATE: 'Can impersonate',
+  EXPOSES_DATA: 'Exposes data',
+  RUNS_AS: 'Runs as',
+  REQUIRES: 'Requires',
+}
 export const DEPENDENCY_TYPES = new Set(['RUNS_AS', 'REQUIRES'])
 export const SERVICE_MARK = { operational: '✓', degraded: '◐', unavailable: '✕', stopped: '■', unknown: '?' }
 
 // Single-colour line icons (stroke = secondary text token) rendered as data-URI backgrounds.
 const ICON_PATHS = {
-  IAM_USER: '<circle cx="12" cy="8" r="3.5"/><path d="M5 20c.8-3.6 3.6-5.5 7-5.5s6.2 1.9 7 5.5"/>',
-  IAM_ROLE: '<path d="M12 3 4.5 7v5c0 4.2 3.1 7.6 7.5 9 4.4-1.4 7.5-4.8 7.5-9V7z"/><circle cx="12" cy="11" r="2.2"/><path d="M12 13.2V16"/>',
-  ROLE_SESSION: '<circle cx="12" cy="12" r="8"/><path d="M12 7.5V12l3 2"/>',
-  S3_BUCKET: '<ellipse cx="12" cy="6" rx="7.5" ry="2.6"/><path d="M4.5 6l1.6 12.2c.2 1.5 2.9 2.6 5.9 2.6s5.7-1.1 5.9-2.6L19.5 6"/>',
-  DYNAMODB_TABLE: '<rect x="4" y="4.5" width="16" height="15" rx="1.5"/><path d="M4 9.5h16M4 14.5h16M10 4.5v15"/>',
-  LAMBDA_FUNCTION: '<path d="M6 20 11.2 9.5 9 4.5H6.5M11.2 9.5 15.5 20H19"/>',
+  SERVICE_ACCOUNT: '<path d="M12 3 4.5 7v5c0 4.2 3.1 7.6 7.5 9 4.4-1.4 7.5-4.8 7.5-9V7z"/><circle cx="12" cy="11" r="2.2"/><path d="M12 13.2V16"/>',
+  IMPERSONATION_SESSION: '<circle cx="12" cy="12" r="8"/><path d="M12 7.5V12l3 2"/>',
+  GCS_BUCKET: '<ellipse cx="12" cy="6" rx="7.5" ry="2.6"/><path d="M4.5 6l1.6 12.2c.2 1.5 2.9 2.6 5.9 2.6s5.7-1.1 5.9-2.6L19.5 6"/>',
+  FIRESTORE_DATABASE: '<rect x="4" y="4.5" width="16" height="15" rx="1.5"/><path d="M4 9.5h16M4 14.5h16M10 4.5v15"/>',
+  CLOUD_RUN_SERVICE: '<path d="M6 20 11.2 9.5 9 4.5H6.5M11.2 9.5 15.5 20H19"/>',
   APPLICATION_SERVICE: '<rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M9 20h6M12 16v4"/>',
   EXTERNAL_PRINCIPAL: '<circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c2.4 2.3 3.5 5 3.5 8s-1.1 5.7-3.5 8c-2.4-2.3-3.5-5-3.5-8S9.6 6.3 12 4z"/>',
 }
@@ -55,7 +66,7 @@ export function nodeLabel(d) {
   if (d.diff === 'added') marks.push('+')
   if (d.diff === 'removed') marks.push('−')
   const name = `${marks.length ? `${marks.join(' ')} ` : ''}${displayName(d.label)}`
-  const sub = d.type === 'APPLICATION_SERVICE' && d.status ? `Service · ${d.status}` : (d.status === 'credential_inactive' ? 'IAM user · key disabled'
+  const sub = d.type === 'APPLICATION_SERVICE' && d.status ? `Service · ${d.status}` : (d.status === 'disabled' ? 'Service account · disabled'
     : d.status === 'expired' ? 'Session · expired' : TYPE_LABEL[d.type] || d.type)
   return `${name}\n${sub}`
 }
@@ -72,10 +83,10 @@ export function buildStyles() {
       'text-valign': 'center', 'text-halign': 'center', 'text-justification': 'left', 'text-wrap': 'wrap', 'text-max-width': 140,
       'text-margin-x': 12, 'line-height': 1.35, 'min-zoomed-font-size': 6,
     } },
-    { selector: 'node[type = "ROLE_SESSION"]', style: { 'border-style': 'dashed' } },
+    { selector: 'node[type = "IMPERSONATION_SESSION"]', style: { 'border-style': 'dashed' } },
     { selector: 'node[type = "EXTERNAL_PRINCIPAL"]', style: { 'border-color': t['--danger'], 'border-style': 'dashed' } },
     { selector: 'node[?protected]', style: { 'border-style': 'double', 'border-width': 3 } },
-    { selector: 'node[status = "credential_inactive"], node[status = "expired"], node[status = "stopped"]', style: { opacity: 0.55, 'border-style': 'dotted' } },
+    { selector: 'node[status = "disabled"], node[status = "expired"], node[status = "stopped"]', style: { opacity: 0.55, 'border-style': 'dotted' } },
     { selector: 'node[status = "unavailable"]', style: { 'border-color': t['--danger'], 'border-width': 1.5, 'border-style': 'dashed', color: t['--text-secondary'] } },
     { selector: 'node[status = "degraded"], node[status = "unknown"][type = "APPLICATION_SERVICE"]', style: { 'border-color': t['--warning'], 'border-style': 'dashed', 'border-width': 1.5 } },
     { selector: 'node[?compromised]', style: { 'border-color': t['--danger'], 'border-width': 2 } },
@@ -86,7 +97,7 @@ export function buildStyles() {
       width: 1.2, 'line-color': t['--graph-edge'], 'target-arrow-color': t['--graph-edge'], 'target-arrow-shape': 'triangle', 'arrow-scale': 0.75,
       'curve-style': 'bezier', 'control-point-step-size': 28, opacity: 0.9,
     } },
-    { selector: 'edge[type = "CAN_ASSUME"]', style: { 'line-style': 'dashed', 'line-dash-pattern': [6, 3] } },
+    { selector: 'edge[type = "CAN_IMPERSONATE"]', style: { 'line-style': 'dashed', 'line-dash-pattern': [6, 3] } },
     { selector: 'edge[type = "EXPOSES_DATA"]', style: { 'line-style': 'dashed', 'line-dash-pattern': [2, 3] } },
     { selector: 'edge[type = "RUNS_AS"], edge[type = "REQUIRES"]', style: { width: 0.8, opacity: 0.45, 'target-arrow-shape': 'vee', 'line-style': 'dotted' } },
     { selector: 'edge[status = "unknown"]', style: { 'line-color': t['--graph-unknown'], 'target-arrow-color': t['--graph-unknown'], 'line-style': 'dashed', 'target-arrow-shape': 'diamond',

@@ -1,11 +1,11 @@
-"""Hardened application operator session authentication (distinct from AWS IAM execution principal).
+"""Hardened application operator session authentication (distinct from the GCP execution principal).
 
 Provides:
 - Cryptographically random session identifiers & CSRF tokens (SHA-256 hashed at rest).
 - Server-side session expiry, logout/revocation, and single-cookie delivery (HttpOnly, SameSite=Strict, Secure on HTTPS).
 - Origin / Referer validation and login failure rate limiting.
 - Honest audit identity when a shared operator secret is configured.
-- Fail-closed enforcement for all Live AWS mutation endpoints when authentication is missing or expired.
+- Fail-closed enforcement for all Live GCP mutation endpoints when authentication is missing or expired.
 """
 from __future__ import annotations
 
@@ -171,7 +171,7 @@ def login_operator(
         raise ServiceError(
             503,
             "operator_auth_unavailable",
-            "Live AWS operator authentication secret is not configured (set AEGIS_OPERATOR_SECRET or AEGIS_API_TOKEN).",
+            "Live GCP operator authentication secret is not configured (set AEGIS_OPERATOR_SECRET or AEGIS_API_TOKEN).",
         )
 
     if not hmac.compare_digest(secret.encode("utf-8"), configured_secret.encode("utf-8")):
@@ -220,7 +220,7 @@ def login_operator(
         "csrf_token": raw_csrf,
         "expires_at": expires.isoformat(),
         "auth_configured": True,
-        "audit_note": "Authenticated locally via shared operator secret; distinct from AWS IAM execution principal.",
+        "audit_note": "Authenticated locally via shared operator secret; distinct from GCP IAM execution principal.",
     }
 
 
@@ -286,7 +286,7 @@ def require_operator_session(
 ) -> OperatorContext:
     """Validate application operator authentication for mutations.
 
-    - In AWS mode: strictly fails closed if auth is unconfigured, session cookie missing/expired/revoked,
+    - In Live GCP mode: strictly fails closed if auth is unconfigured, session cookie missing/expired/revoked,
       Origin invalid, or CSRF header does not match server session hash.
     - In Fixture mode: allows offline simulated context unless an explicit invalid session cookie is supplied.
     """
@@ -324,12 +324,12 @@ def require_operator_session(
         raise ServiceError(
             401,
             "operator_auth_unavailable",
-            "Live AWS mutations fail closed until AEGIS_OPERATOR_SECRET (or AEGIS_API_TOKEN) is configured and signed in.",
+            "Live GCP mutations fail closed until AEGIS_OPERATOR_SECRET (or AEGIS_API_TOKEN) is configured and signed in.",
         )
     raise ServiceError(
         401,
         "operator_session_required",
-        "Sign in as an authenticated operator (/api/auth/login) before mutating Live AWS resources.",
+        "Sign in as an authenticated operator (/api/auth/login) before mutating Live GCP resources.",
     )
 
 
@@ -343,10 +343,10 @@ def create_cli_operator_context(settings: Settings, *, operator_name: str, secre
         raise ServiceError(
             401,
             "operator_auth_unavailable",
-            "Live AWS CLI reset fails closed until AEGIS_OPERATOR_SECRET (or AEGIS_API_TOKEN) is configured.",
+            "Live GCP CLI reset fails closed until AEGIS_OPERATOR_SECRET (or AEGIS_API_TOKEN) is configured.",
         )
     if not secret or not hmac.compare_digest(secret.encode("utf-8"), configured.encode("utf-8")):
-        raise ServiceError(401, "invalid_credentials", "Valid operator secret is required for Live AWS CLI reset.")
+        raise ServiceError(401, "invalid_credentials", "Valid operator secret is required for Live GCP CLI reset.")
     session_id = f"opsess-cli-{secrets.token_hex(10)}"
     now = utcnow()
     expires = now + timedelta(seconds=max(60, settings.session_ttl_seconds))

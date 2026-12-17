@@ -1,15 +1,26 @@
-// Deterministic layered layout: services / identities -> roles / sessions -> Lambda -> data stores.
+// Deterministic layered layout: services / service accounts -> impersonation sessions -> Cloud Run -> data stores.
 // Positions are computed from the full (unfiltered) snapshot so before/after canvases place shared nodes identically.
 export const LAYER = {
-  APPLICATION_SERVICE: 0, EXTERNAL_PRINCIPAL: 0, IAM_USER: 0,
-  IAM_ROLE: 1, ROLE_SESSION: 1,
-  LAMBDA_FUNCTION: 2,
-  S3_BUCKET: 3, DYNAMODB_TABLE: 3,
+  APPLICATION_SERVICE: 0,
+  EXTERNAL_PRINCIPAL: 0,
+  SERVICE_ACCOUNT: 0,
+  IMPERSONATION_SESSION: 1,
+  CLOUD_RUN_SERVICE: 2,
+  GCS_BUCKET: 3,
+  FIRESTORE_DATABASE: 3,
 }
-export const LAYER_NAMES = ['Services & identities', 'Roles & sessions', 'Lambda', 'Data']
+export const LAYER_NAMES = ['Services & identities', 'Impersonation', 'Cloud Run', 'Data']
 export const COL_W = 250
 export const ROW_H = 74
-const TYPE_ORDER = ['APPLICATION_SERVICE', 'EXTERNAL_PRINCIPAL', 'IAM_USER', 'IAM_ROLE', 'ROLE_SESSION', 'LAMBDA_FUNCTION', 'S3_BUCKET', 'DYNAMODB_TABLE']
+const TYPE_ORDER = [
+  'APPLICATION_SERVICE',
+  'EXTERNAL_PRINCIPAL',
+  'SERVICE_ACCOUNT',
+  'IMPERSONATION_SESSION',
+  'CLOUD_RUN_SERVICE',
+  'GCS_BUCKET',
+  'FIRESTORE_DATABASE',
+]
 
 export function layerOf(type) {
   return LAYER[type] ?? 4
@@ -31,8 +42,7 @@ export function layeredPositions(nodes) {
   return pos
 }
 
-// One canonical position map for every compared canvas: computed from the union of all compared snapshots, so a shared
-// node sits in the same place in Before, Predicted and Actual even when membership differs between them.
+// One canonical position map for every compared canvas: computed from the union of all compared snapshots.
 export function canonicalPositions(graphs) {
   const seen = new Map()
   for (const g of graphs) for (const n of g?.nodes || []) if (!seen.has(n.data.id)) seen.set(n.data.id, n)

@@ -1,157 +1,61 @@
-# ---- Lab application identities (least-privilege baseline). No access keys are created here:
-# controlled test keys are created manually by the operator so no secret lands in Terraform state.
+# Narrowly scoped runtime permissions for aegistwin-controller (no Owner or Editor).
+# Also separates controller identity from controlled scenario test identities.
 
-resource "aws_iam_user" "reports" {
-  name = local.names.reports_user
-  tags = local.tags
+resource "google_project_iam_custom_role" "aegistwin_controller_role" {
+  project     = var.project_id
+  role_id     = "aegistwinController"
+  title       = "AegisTwin Controller Minimal Role"
+  description = "Narrow permissions for AegisTwin discovery, Policy Troubleshooter checks, Cloud Run metadata, and Audit Log reading."
+  stage       = "GA"
+
+  permissions = [
+    "resourcemanager.projects.get",
+    "resourcemanager.projects.getIamPolicy",
+    "iam.roles.get",
+    "iam.denypolicies.list",
+    "iam.serviceAccounts.get",
+    "iam.serviceAccounts.list",
+    "iam.serviceAccounts.getIamPolicy",
+    "iam.serviceAccounts.setIamPolicy",
+    "iam.serviceAccounts.enable",
+    "iam.serviceAccounts.disable",
+    "cloudasset.assets.listResource",
+    "policytroubleshooter.iam.troubleshoot",
+    "logging.logEntries.list",
+    "logging.sinks.get",
+    "pubsub.subscriptions.get",
+    "pubsub.subscriptions.consume",
+    "run.services.get",
+    "run.services.getIamPolicy",
+    "run.services.setIamPolicy",
+    "datastore.databases.get",
+  ]
 }
 
-resource "aws_iam_user" "document" {
-  name = local.names.document_user
-  tags = local.tags
+resource "google_project_iam_member" "controller_minimal" {
+  project = var.project_id
+  role    = google_project_iam_custom_role.aegistwin_controller_role.name
+  member  = "serviceAccount:${google_service_account.controller.email}"
 }
 
-resource "aws_iam_user_policy" "reports_read" {
-  name   = "aegistwin-reports-read"
-  user   = aws_iam_user.reports.name
-  policy = local.render["lab-reports-user"]["aegistwin-reports-read"]
+# Controlled impersonation grants: controller may mint short-lived credentials ONLY for controlled test SAs
+# (reports and document-caller). Controlled SAs NEVER impersonate controller, document, or external admins.
+resource "google_service_account_iam_member" "controller_impersonate_reports" {
+  service_account_id = google_service_account.reports.name
+  role               = "roles/iam.serviceAccountTokenCreator"
+  member             = "serviceAccount:${google_service_account.controller.email}"
 }
 
-resource "aws_iam_user_policy" "document_invoke" {
-  name   = "aegistwin-document-invoke"
-  user   = aws_iam_user.document.name
-  policy = local.render["lab-document-user"]["aegistwin-document-invoke"]
+resource "google_service_account_iam_member" "controller_impersonate_doc_caller" {
+  service_account_id = google_service_account.document_caller.name
+  role               = "roles/iam.serviceAccountTokenCreator"
+  member             = "serviceAccount:${google_service_account.controller.email}"
 }
 
-resource "aws_iam_role" "analytics" {
-  name               = local.names.analytics_role
-  assume_role_policy = local.trust_analytics
-  tags               = local.tags
-}
-
-resource "aws_iam_role_policy" "analytics_read" {
-  name   = "aegistwin-analytics-read"
-  role   = aws_iam_role.analytics.id
-  policy = local.render["lab-analytics-role"]["aegistwin-analytics-read"]
-}
-
-resource "aws_iam_role" "lambda" {
-  name               = local.names.lambda_role
-  assume_role_policy = local.trust_lambda
-  tags               = local.tags
-}
-
-resource "aws_iam_role_policy" "lambda_data" {
-  name   = "aegistwin-lambda-data"
-  role   = aws_iam_role.lambda.id
-  policy = local.render["lab-lambda-role"]["aegistwin-lambda-data"]
-}
-
-# ---- Restricted AegisTwin operator (used by the backend). Can only read the lab and change inline
-# policies / designated key status on the three remediable lab identities.
-resource "aws_iam_user" "operator" {
-  name = var.operator_user_name
-  tags = local.tags
-}
-
-data "aws_iam_policy_document" "operator" {
-  statement {
-    sid       = "Identity"
-    actions   = ["sts:GetCallerIdentity"]
-    resources = ["*"]
-  }
-  statement {
-    sid = "DiscoverLabIdentities"
-    actions = ["iam:GetUser", "iam:ListUserTags", "iam:ListUserPolicies", "iam:GetUserPolicy", "iam:ListAttachedUserPolicies",
-      "iam:ListAccessKeys", "iam:GetRole", "iam:ListRolePolicies", "iam:GetRolePolicy", "iam:ListAttachedRolePolicies",
-    "iam:GetPolicy", "iam:GetPolicyVersion"]
-    resources = [aws_iam_user.reports.arn, aws_iam_user.document.arn, aws_iam_role.analytics.arn, aws_iam_role.lambda.arn,
-    "arn:aws:iam::${var.account_id}:policy/*"]
-  }
-  statement {
-    sid       = "RemediateLabIdentitiesOnly"
-    actions   = ["iam:PutUserPolicy", "iam:DeleteUserPolicy", "iam:UpdateAccessKey"]
-    resources = [aws_iam_user.reports.arn, aws_iam_user.document.arn]
-  }
-  statement {
-    sid       = "RemediateAnalyticsRoleOnly"
-    actions   = ["iam:PutRolePolicy", "iam:DeleteRolePolicy", "iam:UpdateAssumeRolePolicy"]
-    resources = [aws_iam_role.analytics.arn]
-  }
-  statement {
-    sid       = "DiscoverLabResources"
-    actions   = ["s3:GetBucketTagging", "s3:GetBucketPolicy", "s3:ListBucket"]
-    resources = [aws_s3_bucket.sensitive.arn, aws_s3_bucket.reports.arn, aws_s3_bucket.trail.arn]
-  }
-  statement {
-    sid       = "ReadTrailLogFiles" # global (IAM) events are read from the trail's log files
-    actions   = ["s3:GetObject"]
-    resources = ["${aws_s3_bucket.trail.arn}/AWSLogs/${var.account_id}/CloudTrail/*"]
-  }
-  statement {
-    sid       = "RestoreAppBucketPoliciesOnly" # never the CloudTrail bucket
-    actions   = ["s3:PutBucketPolicy"]
-    resources = [aws_s3_bucket.sensitive.arn, aws_s3_bucket.reports.arn]
-  }
-  statement {
-    sid = "OracleAndMonitoringHealth"
-    actions = [
-      "iam:SimulatePrincipalPolicy",
-      "cloudtrail:GetTrailStatus",
-      "cloudtrail:DescribeTrails",
-      "cloudtrail:GetEventSelectors",
-      "events:DescribeRule",
-      "events:ListTargetsByRule",
-    ]
-    resources = ["*"]
-  }
-  statement {
-    sid = "ReadAccountGuardrails"
-    actions = [
-      "organizations:DescribeOrganization",
-      "organizations:ListRoots",
-      "organizations:ListParents",
-      "organizations:ListPoliciesForTarget",
-      "organizations:DescribePolicy",
-    ]
-    resources = ["*"]
-  }
-  statement {
-    sid = "DiscoverTableAndFunction"
-    actions = [
-      "dynamodb:DescribeTable",
-      "dynamodb:ListTagsOfResource",
-      "lambda:GetFunction",
-      "lambda:GetFunctionConfiguration",
-      "lambda:GetPolicy",
-    ]
-    resources = [aws_dynamodb_table.customers.arn, aws_lambda_function.document.arn]
-  }
-
-  # NOTE: Reading organization-wide SCP/RCP hierarchy (`ListRoots`, `ListParents`,
-  # `ListPoliciesForTarget` on OUs/Root) from a member lab account may still be denied
-  # unless the organization management account delegates read permissions (or configures a
-  # dedicated cross-account read-only role referenced via AEGIS_ORG_READ_PROFILE).
-  # Never modify organization policies or apply Terraform automatically without review.
-  dynamic "statement" {
-    for_each = var.enable_monitoring ? [1] : []
-    content {
-      sid       = "ConsumeSecurityEvents"
-      actions   = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"]
-      resources = [aws_sqs_queue.events[0].arn]
-    }
-  }
-}
-
-# Customer-managed policy: the operator statements exceed the 2,048-character limit for inline user policies.
-resource "aws_iam_policy" "operator" {
-  name        = "aegistwin-operator"
-  description = "AegisTwin backend: read the lab, remediate allowlisted lab identities/bucket policies, consume events"
-  policy      = data.aws_iam_policy_document.operator.json
-  tags        = local.tags
-}
-
-resource "aws_iam_user_policy_attachment" "operator" {
-  user       = aws_iam_user.operator.name
-  policy_arn = aws_iam_policy.operator.arn
+# Optional: allow the human lab operator ADC to impersonate aegistwin-controller cleanly without SA JSON keys.
+resource "google_service_account_iam_member" "operator_impersonate_controller" {
+  count              = var.operator_member != "" ? 1 : 0
+  service_account_id = google_service_account.controller.name
+  role               = "roles/iam.serviceAccountTokenCreator"
+  member             = var.operator_member
 }

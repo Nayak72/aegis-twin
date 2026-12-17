@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
 from app.core.changes import apply_ops
-from app.schemas import ChangeOp, RoleSession
+from app.schemas import ChangeOp, ImpersonationSession
 
 
 def scenario_ops(lab, n):
@@ -16,8 +16,15 @@ def scenario_env(env, lab, n):
     return apply_ops(env, scenario_ops(lab, n))
 
 
-def session(role="lab-analytics-role", user="lab-reports-user", issued=None):
-    return RoleSession(id="sess1", role_id=role, issued_to=user, issued_at=issued or datetime(2026, 1, 1, tzinfo=timezone.utc))
+def session(target_sa="analytics", source="reports", issued=None, expires_at=None, id="sess1"):
+    return ImpersonationSession(
+        id=id,
+        target_service_account=target_sa,
+        target_email=f"aegistwin-{target_sa}@aegistwin-fx.iam.gserviceaccount.com",
+        source_identity=source,
+        issued_at=issued or datetime(2026, 1, 1, tzinfo=timezone.utc),
+        expires_at=expires_at,
+    )
 
 
 class _RT:

@@ -1,6 +1,6 @@
 """Bounded, read-only evidence polling for a future live workflow worker.
 
-This helper does not own the runtime mutation lock, start AWS work or grant
+This helper does not own the runtime mutation lock, start cloud work or grant
 authorization. Its caller must separately own the workflow and recheck state
 and authorization at the eventual mutation boundary.
 """

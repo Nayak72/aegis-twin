@@ -13,9 +13,9 @@ vi.mock('../context/AppContext', async (importOriginal) => {
   return {
     ...actual,
     useApp: () => ({
-      scenarios: [{ id: 'excessive_s3_access', number: 1, title: 'Example', affected_identity: 'reports', critical_targets: [] }],
-      scenarioId: 'excessive_s3_access', selectScenario: vi.fn(), status: { mode: state.fixture ? 'fixture' : 'aws', dry_run: false },
-      mode: state.fixture ? 'fixture' : 'aws', fixture: state.fixture, lab: { context_revision: 1 }, workflow: null,
+      scenarios: [{ id: 'excessive_storage_access', number: 1, title: 'Example', affected_identity: 'reports', critical_targets: [] }],
+      scenarioId: 'excessive_storage_access', selectScenario: vi.fn(), status: { mode: state.fixture ? 'fixture' : 'gcp', dry_run: false },
+      mode: state.fixture ? 'fixture' : 'gcp', fixture: state.fixture, lab: { context_revision: 1 }, workflow: null,
       startScenario: state.start, busyAction: null, eligibility: state.eligibility, setSignInOpen: vi.fn(),
     }),
   }
@@ -26,22 +26,22 @@ describe('universal workflow on Overview', () => {
 
   it('one action starts the whole workflow and explains the fixture scope', () => {
     render(<MemoryRouter><Overview /></MemoryRouter>)
-    expect(screen.getByText(/No AWS resources are changed/)).toBeInTheDocument()
-    fireEvent.click(screen.getByTestId('run-excessive_s3_access'))
-    expect(state.start).toHaveBeenCalledWith('excessive_s3_access')
+    expect(screen.getByText(/No GCP resources are changed/)).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('run-excessive_storage_access'))
+    expect(state.start).toHaveBeenCalledWith('excessive_storage_access')
     expect(screen.queryByRole('button', { name: /rehearsal/i })).toBeNull()
   })
 
   it('is disabled when the server-side eligibility matrix refuses a start', () => {
     state.eligibility = { can_start_workflow: false, blockers: { workflow_start: 'recovery_required' } }
     render(<MemoryRouter><Overview /></MemoryRouter>)
-    expect(screen.getByTestId('run-excessive_s3_access')).toBeDisabled()
+    expect(screen.getByTestId('run-excessive_storage_access')).toBeDisabled()
   })
 
   it('associates a run with its workflow by scenario and run id', () => {
     const workflow = { scenario_id: 's1', run_id: 'r1', status: 'RUNNING' }
     expect(isAutomatedWorkspace({ mode: 'fixture' }, workflow, 's1', 'r1')).toBe(true)
-    expect(isAutomatedWorkspace({ mode: 'aws' }, workflow, 's1', 'r1')).toBe(true)
+    expect(isAutomatedWorkspace({ mode: 'gcp' }, workflow, 's1', 'r1')).toBe(true)
     expect(isAutomatedWorkspace({ mode: 'fixture' }, workflow, 's1', 'r2')).toBe(false)
     expect(isAutomatedWorkspace({ mode: 'fixture' }, { ...workflow, run_id: null }, 's1', 'r2')).toBe(true) // pending run
   })
@@ -75,16 +75,16 @@ describe('authoritative lab context', () => {
     expect(acceptContext(a, old)).toBe(a)
     expect(acceptContext(a, { ...a, context_revision: 11 }).context_revision).toBe(11)
     // a different environment (mode switch) always replaces the snapshot
-    expect(acceptContext(a, { environment_id: 'aws:1:r', context_revision: 1 }).environment_id).toBe('aws:1:r')
+    expect(acceptContext(a, { environment_id: 'gcp:p:1:us-central1', context_revision: 1 }).environment_id).toBe('gcp:p:1:us-central1')
   })
 
   it('reuses the idempotency key for a retry of the same intent only', () => {
     clearIntent()
-    const k1 = intentKey('start', 'excessive_s3_access')
-    expect(intentKey('start', 'excessive_s3_access')).toBe(k1)
-    expect(intentKey('start', 'risky_role_assumption')).not.toBe(k1)
+    const k1 = intentKey('start', 'excessive_storage_access')
+    expect(intentKey('start', 'excessive_storage_access')).toBe(k1)
+    expect(intentKey('start', 'risky_service_account_impersonation')).not.toBe(k1)
     clearIntent()
-    expect(intentKey('start', 'excessive_s3_access')).not.toBe(k1)
+    expect(intentKey('start', 'excessive_storage_access')).not.toBe(k1)
     expect(sessionStorage.getItem('aegis.pendingIntent')).not.toMatch(/secret|token/i)
   })
 })

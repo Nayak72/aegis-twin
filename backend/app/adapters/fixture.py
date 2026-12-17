@@ -1,25 +1,31 @@
-"""Fixture-mode adapter: discovery, change execution and verification probes against a local lab state file.
+"""Offline Fixture-mode GCP laboratory adapter.
 
-No AWS API calls are made. Probes evaluate the shared permission engine against
-the *current* fixture state (and run the real Lambda handler with in-memory
-data clients), so verification reflects actual fixture-state changes.
+Zero GCP SDK clients or network calls are initialized here. Probes evaluate the local
+GCP IAM evaluator against fixture_state.json and invoke lab/document_service/main.py
+in-process via dependency injection bound to the runtime service account permissions.
 """
 from __future__ import annotations
 
 import hashlib
-import importlib.util
-import logging
-import io
 import json
+import logging
+import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from fastapi.testclient import TestClient
+
 from ..config import REPO_ROOT, Settings
+
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from lab.document_service.main import create_app as create_doc_service_app
 from ..core.changes import apply_ops
-from ..core.lab_model import LabMap, fixture_lab_map, sample_data, utcnow
-from ..core.permissions import ALLOW, UNKNOWN, authorize, principal_for, trust_allows
-from ..schemas import ChangeOp, Environment, RoleSession
+from ..core.lab_model import LabMap, build_baseline_environment, fixture_lab_map, sample_data, utcnow
+from ..core.permissions import ALLOW, UNKNOWN, authorize
+from ..schemas import ChangeOp, Environment, ImpersonationSession
 
 _lock = threading.Lock()
 log = logging.getLogger("aegistwin.fixture")
@@ -27,8 +33,7 @@ log = logging.getLogger("aegistwin.fixture")
 
 @dataclass
 class ProbeResult:
-    outcome: str  # ALLOWED, ACCESS_DENIED, INVALID_CREDENTIAL, SESSION_EXPIRED, NETWORK_ERROR, THROTTLED,
-    #               MISSING_RESOURCE, NO_TEST_CREDENTIALS, INDETERMINATE, FUNCTION_ERROR, UNEXPECTED_ERROR
+    outcome: str  # ALLOWED | ACCESS_DENIED | SA_DISABLED | CREDENTIAL_EXPIRED | MISSING_RESOURCE | APPLICATION_ERROR | NO_TEST_CREDENTIALS | UNKNOWN
     detail: str
     response: dict | None = None
     source: str = "fixture-simulated"
@@ -36,41 +41,30 @@ class ProbeResult:
     extra: dict = field(default_factory=dict)
 
 
-def load_lambda_module():
-    spec = importlib.util.spec_from_file_location("aegis_lab_lambda", REPO_ROOT / "lab" / "lambda_function.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-class _FixtureAccessDenied(Exception):
-    pass
-
-
 class FixtureLab:
     mode = "fixture"
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, lab: LabMap | None = None):
         self.settings = settings
-        self.lab: LabMap = fixture_lab_map(settings.fixture_dir)
+        self._custom_lab = lab is not None
+        self.lab: LabMap = lab or fixture_lab_map(settings.fixture_dir)
         self.state_path: Path = settings.runtime_dir / "fixture_state.json"
         self.baseline_path: Path = settings.fixture_dir / "baseline.json"
-        self.designated_keys = json.loads(self.baseline_path.read_text(encoding="utf-8"))["lab"]["designated_keys"]
         self.digest_path = self.state_path.with_suffix(".baseline-sha256")
         digest = hashlib.sha256(self.baseline_path.read_bytes()).hexdigest()
         if not self.state_path.exists():
             self.reset_state()
-        elif not self.digest_path.exists() or self.digest_path.read_text().strip() != digest:
-            # The fixture baseline changed (e.g. regenerated fixtures). Rebuild the simulated lab state so it matches,
-            # keeping the previous state for inspection. Resource configuration is not otherwise reset-able.
+        elif not self.digest_path.exists() or self.digest_path.read_text(encoding="utf-8").strip() != digest:
             backup = self.state_path.with_suffix(".previous.json")
             backup.write_bytes(self.state_path.read_bytes())
-            log.warning("fixture baseline changed; simulated lab state rebuilt (previous state saved to %s)", backup.name)
+            log.warning("fixture baseline changed; simulated GCP lab state rebuilt (previous state saved to %s)", backup.name)
             self.reset_state()
-        self.digest_path.write_text(digest)
+        self.digest_path.write_text(digest, encoding="utf-8")
 
-    # ---- state --------------------------------------------------------------------------
+    # ---- state
     def baseline_environment(self) -> Environment:
+        if self._custom_lab:
+            return build_baseline_environment(self.lab, mode=self.mode)
         return Environment(**json.loads(self.baseline_path.read_text(encoding="utf-8"))["environment"])
 
     def reset_state(self) -> None:
@@ -87,16 +81,23 @@ class FixtureLab:
         with _lock:
             return Environment(**json.loads(self.state_path.read_text(encoding="utf-8")))
 
-    # ---- adapter interface ---------------------------------------------------------------
+    # ---- adapter interface
+    def caller_project(self) -> str:
+        return self.lab.project_id
+
+    def allowed_project(self) -> str:
+        return self.lab.project_id
+
     def caller_account(self) -> str:
-        return self.lab.account_id
+        return self.lab.project_id
 
     def allowed_account(self) -> str:
-        return self.lab.account_id
+        return self.lab.project_id
 
     def discover(self) -> Environment:
         env = self._load()
         env.mode = "fixture"
+        env.environment_id = "fixture:local"
         env.discovered_at = utcnow()
         return env
 
@@ -106,116 +107,147 @@ class FixtureLab:
         for op in ops:
             try:
                 env = apply_ops(env, [op])
-                results.append({"op": op.op, "target": op.target, "policy_name": op.policy_name, "status": "applied"})
+                results.append(
+                    {
+                        "op": op.op,
+                        "target": op.target,
+                        "target_type": op.target_type,
+                        "role": op.role,
+                        "member": op.member,
+                        "status": "applied",
+                    }
+                )
             except Exception as exc:  # pragma: no cover - defensive
-                results.append({"op": op.op, "target": op.target, "policy_name": op.policy_name, "status": "failed", "error": str(exc)})
+                results.append(
+                    {
+                        "op": op.op,
+                        "target": op.target,
+                        "role": op.role,
+                        "member": op.member,
+                        "status": "failed",
+                        "error": str(exc),
+                    }
+                )
                 break
         self._save(env)
         return results
 
-    # ---- monitoring / oracle ---------------------------------------------------------------
     def monitoring_health(self) -> dict:
-        return {"mode": "fixture", "status": "NOT_APPLICABLE", "checks": [], "identity_checks": [], "identity_status": "NOT_APPLICABLE",
-                "note": "Fixture mode replays recorded events; there is no live trail, rule or queue to check."}
+        return {
+            "mode": "fixture",
+            "status": "NOT_APPLICABLE",
+            "checks": [],
+            "identity_checks": [],
+            "identity_status": "NOT_APPLICABLE",
+            "note": "Fixture mode replays recorded Cloud Logging events offline; no live Cloud Logging sink or Pub/Sub subscriber.",
+        }
 
     def oracle_check(self, items: list[dict]) -> dict:
-        return {"available": False, "reason": "The AWS IAM policy simulator is only available in AWS mode.", "results": []}
+        return {
+            "available": False,
+            "reason": "GCP Policy Troubleshooter is supplementary in Live GCP mode only.",
+            "results": [],
+        }
 
-    # ---- verification probes -------------------------------------------------------------
+    # ---- independent verification probes
     def probe(self, spec: dict) -> ProbeResult:
         env = self._load()
-        session: RoleSession | None = spec.get("session")
-        if session is not None:
+        session: ImpersonationSession | None = spec.get("session")
+        kind = spec["kind"]
+
+        if kind == "impersonation_token_use" or session is not None:
+            if session is None:
+                return ProbeResult("NO_TEST_CREDENTIALS", "original impersonation token metadata missing")
+            target_sa = env.identity(session.target_service_account)
+            if target_sa is None:
+                return ProbeResult("MISSING_RESOURCE", f"target SA {session.target_service_account} missing")
+            if target_sa.disabled:
+                return ProbeResult("SA_DISABLED", f"Target service account {target_sa.email} is disabled; token rejected")
             if not session.active_at(utcnow()):
-                return ProbeResult("SESSION_EXPIRED", "known role session has expired")
-            role = env.identity(session.role_id)
-            principal = principal_for(role, {"token_issue_time": session.issued_at}, env=env, session=session)
+                return ProbeResult("CREDENTIAL_EXPIRED", "short-lived impersonated token expired naturally")
+            principal_id = target_sa.id
         else:
             ident = env.identity(spec["principal"])
             if ident is None:
-                return ProbeResult("NO_TEST_CREDENTIALS", f"no controlled test identity {spec['principal']}")
-            if ident.type == "IAM_USER" and not ident.credential_active:
-                return ProbeResult("INVALID_CREDENTIAL", "designated access key is inactive (credential rejected)")
-            principal = principal_for(ident, env=env)
-        principal_arn = principal.arn
+                return ProbeResult("NO_TEST_CREDENTIALS", f"controlled service account {spec['principal']} missing")
+            if ident.disabled:
+                return ProbeResult("SA_DISABLED", f"Service account {ident.email} is disabled")
+            principal_id = ident.id
 
-        def decide(action: str, arn: str, resource=None) -> str:
-            return authorize(principal, action, arn, resource.resource_policy if resource else None,
-                             account_id=env.account_id, resource_tags=resource.tags if resource else None).result
-
-        kind = spec["kind"]
-        if kind == "s3_get":
+        if kind == "gcs_get":
             res = env.resource(spec["resource"])
-            if res is None or spec["key"] not in res.objects:
-                return ProbeResult("MISSING_RESOURCE", "object not found")
-            result = decide("s3:GetObject", f"{res.arn}/{spec['key']}", res)
-            if result == ALLOW:
+            obj = spec.get("object_name") or spec.get("key")
+            if res is None or (obj and obj not in res.objects):
+                return ProbeResult("MISSING_RESOURCE", "GCS object not found")
+            dec = authorize(env, principal_id, "storage.objects.get", res.id, object_name=obj)
+            if dec.decision == ALLOW:
                 data = sample_data()
-                body = data["sensitive_documents"].get(spec["key"]) or data["report_files"].get(spec["key"])
-                return ProbeResult("ALLOWED", f"GetObject {spec['key']} succeeded", {"bytes": len(json.dumps(body))})
-        elif kind == "ddb_get":
-            res = env.resource(spec["resource"])
-            result = decide("dynamodb:GetItem", res.arn, res)
-            if result == ALLOW:
-                return ProbeResult("ALLOWED", "GetItem succeeded", {"customer_id": spec.get("customer_id", "CUST001")})
-        elif kind == "assume_role":
-            role = env.identity(spec["role"])
-            result = decide("sts:AssumeRole", role.arn)
-            if result == ALLOW:
-                trust = trust_allows(role, principal_arn, env.account_id, principal.context)
-                result = trust if trust in (ALLOW, UNKNOWN) else "DENY"
-            if result == ALLOW:
-                return ProbeResult("ALLOWED", f"AssumeRole {role.name} succeeded (no session retained)")
-        elif kind == "invoke":
-            fn = env.resource("aegis-document-service")
-            result = decide("lambda:InvokeFunction", fn.arn, fn)
-            if result == ALLOW:
-                return self._run_lambda(env, spec.get("customer_id", "CUST001"))
-        else:
-            return ProbeResult("UNEXPECTED_ERROR", f"unsupported probe kind {kind}")
-        if result == UNKNOWN:
-            return ProbeResult("INDETERMINATE", "authorization outcome outside supported model")
-        return ProbeResult("ACCESS_DENIED", "AccessDenied (explicit or implicit deny)")
+                body = data["sensitive_documents"].get(obj) or data["report_files"].get(obj)
+                return ProbeResult("ALLOWED", f"storage.objects.get {obj} succeeded", {"bytes": len(json.dumps(body))})
+            return ProbeResult("UNKNOWN" if dec.decision == UNKNOWN else "ACCESS_DENIED", f"IAM decision {dec.reason_code}")
 
-    def _run_lambda(self, env: Environment, customer_id: str) -> ProbeResult:
-        """Run the real lab Lambda handler with in-memory clients bound to the execution role's permissions."""
-        role = principal_for(env.identity("lab-lambda-role"), env=env)
-        table = env.resource("aegis-customers")
-        bucket = env.resource("aegis-sensitive-data")
+        if kind in ("firestore_get", "impersonation_token_use"):
+            res = env.resource(spec["resource"])
+            if res is None:
+                return ProbeResult("MISSING_RESOURCE", "Firestore database not found")
+            dec = authorize(env, principal_id, "datastore.entities.get", res.id)
+            if dec.decision == ALLOW:
+                return ProbeResult("ALLOWED", f"datastore.entities.get succeeded as {principal_id}", {"customer_id": spec.get("customer_id", "CUST001")})
+            return ProbeResult("UNKNOWN" if dec.decision == UNKNOWN else "ACCESS_DENIED", f"IAM decision {dec.reason_code}")
+
+        if kind == "impersonate_sa":
+            target_sa = env.identity(spec["target_sa"])
+            if target_sa is None:
+                return ProbeResult("MISSING_RESOURCE", f"target SA {spec['target_sa']} not found")
+            dec = authorize(env, principal_id, "iam.serviceAccounts.getAccessToken", target_identity_id=target_sa.id)
+            if dec.decision == ALLOW:
+                return ProbeResult("ALLOWED", f"GenerateAccessToken on {target_sa.email} allowed (no token retained)")
+            if target_sa.disabled:
+                return ProbeResult("SA_DISABLED", f"Target SA {target_sa.email} disabled")
+            return ProbeResult("UNKNOWN" if dec.decision == UNKNOWN else "ACCESS_DENIED", f"IAM decision {dec.reason_code}")
+
+        if kind == "cloud_run_invoke":
+            svc = env.resource(spec.get("resource") or "document-service")
+            if svc is None:
+                return ProbeResult("MISSING_RESOURCE", "Cloud Run document-service missing")
+            dec = authorize(env, principal_id, "run.routes.invoke", svc.id)
+            if dec.decision == ALLOW:
+                return self._invoke_doc_service_in_process(env, svc.runtime_service_account or "document", spec.get("customer_id", "CUST001"))
+            return ProbeResult("UNKNOWN" if dec.decision == UNKNOWN else "ACCESS_DENIED", f"Cloud Run IAM invoker denied ({dec.reason_code})")
+
+        return ProbeResult("UNKNOWN", f"unsupported probe kind {kind}")
+
+    def _invoke_doc_service_in_process(self, env: Environment, runtime_sa_id: str, customer_id: str) -> ProbeResult:
+        """Invoke the real Document Service FastAPI handler in-process with injected permission-checked store."""
         data = sample_data()
 
-        class _Dynamo:
-            def get_item(self, TableName, Key):
-                if authorize(role, "dynamodb:GetItem", table.arn, table.resource_policy, account_id=env.account_id).result != ALLOW:
-                    raise _FixtureAccessDenied("lambda role denied dynamodb:GetItem")
-                cid = Key["customer_id"]["S"]
-                rec = next((c for c in data["customers"] if c["customer_id"] == cid), None)
-                if rec is None:
-                    return {}
-                return {"Item": {k: ({"NULL": True} if v is None else {"S": str(v)}) for k, v in rec.items()}}
+        class _FixtureDocBackend:
+            def get_customer(self, cid: str):
+                dec = authorize(env, runtime_sa_id, "datastore.entities.get", "firestore-db")
+                if dec.decision != ALLOW:
+                    raise PermissionError(f"runtime SA denied Firestore read ({dec.reason_code})")
+                return next((c for c in data["customers"] if c["customer_id"] == cid), None)
 
-        class _S3:
-            def get_object(self, Bucket, Key):
-                if authorize(role, "s3:GetObject", f"{bucket.arn}/{Key}", bucket.resource_policy, account_id=env.account_id).result != ALLOW:
-                    raise _FixtureAccessDenied("lambda role denied s3:GetObject")
-                return {"Body": io.BytesIO(json.dumps(data["sensitive_documents"][Key]).encode())}
+            def get_document(self, key: str):
+                dec = authorize(env, runtime_sa_id, "storage.objects.get", "sensitive-bucket", object_name=key)
+                if dec.decision != ALLOW:
+                    raise PermissionError(f"runtime SA denied GCS object read ({dec.reason_code})")
+                return data["sensitive_documents"].get(key)
 
-        import os
-        mod = load_lambda_module()
-        old = {k: os.environ.get(k) for k in ("TABLE_NAME", "DOCUMENT_BUCKET")}
-        os.environ["TABLE_NAME"], os.environ["DOCUMENT_BUCKET"] = table.name, bucket.name
-        try:
-            payload = mod.lambda_handler({"customer_id": customer_id}, None, dynamodb=_Dynamo(), s3=_S3())
-        except _FixtureAccessDenied as exc:
-            return ProbeResult("FUNCTION_ERROR", f"Lambda invoked but failed: {exc}", {"FunctionError": "Unhandled"})
-        finally:
-            for k, v in old.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
-        if not payload.get("success"):
-            return ProbeResult("FUNCTION_ERROR", f"Lambda returned error: {payload.get('error')}", payload)
-        return ProbeResult("ALLOWED", "Invoke succeeded and returned customer data", {
-            "success": True, "customer_id": payload["customer_id"], "has_record": bool(payload.get("customer_record")),
-            "has_document": payload.get("document") is not None})
+        client = TestClient(create_doc_service_app(backend=_FixtureDocBackend()))
+        resp = client.post("/process", json={"customer_id": customer_id, "correlation_id": "fixture-probe"})
+        if resp.status_code == 403:
+            return ProbeResult("APPLICATION_ERROR", f"Cloud Run invoked but downstream runtime access failed: {resp.text}")
+        if resp.status_code != 200:
+            return ProbeResult("APPLICATION_ERROR", f"Document Service returned HTTP {resp.status_code}: {resp.text}")
+        payload = resp.json()
+        return ProbeResult(
+            "ALLOWED",
+            "Authenticated Cloud Run invoke returned validated synthetic customer payload",
+            {
+                "status": "ok",
+                "customer_id": payload.get("customer_id"),
+                "has_record": bool(payload.get("record")),
+                "has_document": payload.get("document") is not None,
+            },
+        )

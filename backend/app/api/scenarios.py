@@ -67,7 +67,7 @@ def lab_controller_serialize(row):
 
 
 @workflows_router.get("/latest")
-def latest_workflow_v2(mode: str | None = Query(None, pattern="^(fixture|aws)$"), scenario_id: str | None = None):
+def latest_workflow_v2(mode: str | None = Query(None, pattern="^(fixture|gcp)$"), scenario_id: str | None = None):
     from ..services import scenario_executor
     rt = get_runtime()
     return {"workflow": scenario_executor.latest(mode, scenario_id, environment_id=rt.settings.environment_id)}
@@ -131,7 +131,7 @@ def workflow_preview(scenario_id: str, request: Request, req: WorkflowPreviewReq
         session_id=op.get("session_id"),
         is_simulated=rt.settings.is_fixture,
     )
-    return scenario_executor.preview(rt, scenario_id, operator_ctx=ctx, reactivate_keys=(req or WorkflowPreviewRequest()).reactivate_keys)
+    return scenario_executor.preview(rt, scenario_id, operator_ctx=ctx, reenable_service_accounts=(req or WorkflowPreviewRequest()).reenable_service_accounts)
 
 
 @router.post("/{scenario_id}/workflow/start", status_code=202)
@@ -144,12 +144,12 @@ def workflow_start(scenario_id: str, req: WorkflowStartRequest, request: Request
         operator_ctx=op, preview_id=req.preview_id, approved_by=req.approved_by,
         acknowledge=req.acknowledge, scope_mode=req.scope_mode,
         allowed_targets=req.allowed_targets, allowed_operation_types=req.allowed_operation_types,
-        max_disruption=req.max_disruption, reactivate_keys=req.reactivate_keys,
+        max_disruption=req.max_disruption, reenable_service_accounts=req.reenable_service_accounts,
     )
 
 
 @router.get("/workflows/latest")
-def latest_workflow(mode: str | None = Query(None, pattern="^(fixture|aws)$"), scenario_id: str | None = None):
+def latest_workflow(mode: str | None = Query(None, pattern="^(fixture|gcp)$"), scenario_id: str | None = None):
     from ..services import scenario_executor
     rt = get_runtime()
     return {"workflow": scenario_executor.latest(mode, scenario_id, environment_id=rt.settings.environment_id)}
@@ -170,7 +170,7 @@ def evidence_observation(observation_id: str):
 def _rehearsal_gone():
     from ..errors import ServiceError
     raise ServiceError(410, "rehearsal_retired",
-                       "Rehearsal mode was retired: exactly two modes exist (Fixture and Live AWS) and both run the "
+                       "Rehearsal mode was retired: exactly two modes exist (Fixture and Live GCP) and both run the "
                        "universal workflow. Historical rehearsal rows remain in the database read-only.")
 
 
@@ -201,7 +201,7 @@ def execute(scenario_id: str, req: ScenarioWorkflowRequest, request: Request):
     op = auth_service.require_operator_session(request, rt.settings)
     if not rt.settings.is_fixture:
         from ..errors import conflict
-        raise conflict("use_universal_workflow", "Live AWS workflows run via POST /workflow/preview -> POST /workflow/start.")
+        raise conflict("use_universal_workflow", "Live GCP workflows run via POST /workflow/preview -> POST /workflow/start.")
     return scenario_executor.execute(rt, scenario_id, req.idempotency_key)
 
 

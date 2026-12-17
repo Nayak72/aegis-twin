@@ -1,4 +1,4 @@
-"""The live-monitoring cutoff must survive restarts (old CloudTrail history must not become new incidents)."""
+"""The live-monitoring cutoff survives restarts for GCP LogEntries."""
 from datetime import timedelta
 
 from app.core.lab_model import utcnow
@@ -7,7 +7,7 @@ from app.services.runtime import get_runtime
 
 
 def _rec(t):
-    return {"eventTime": t.isoformat().replace("+00:00", "Z")}
+    return {"timestamp": t.isoformat().replace("+00:00", "Z")}
 
 
 def test_cutoff_is_recorded_once_and_reused_after_restart(client):

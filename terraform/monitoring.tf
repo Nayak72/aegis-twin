@@ -1,145 +1,78 @@
-# ---- CloudTrail with narrowly scoped data events -> EventBridge (default bus) -> SQS
-resource "aws_cloudtrail" "lab" {
-  count          = var.enable_monitoring ? 1 : 0
-  name           = local.names.trail
-  s3_bucket_name = aws_s3_bucket.trail.id
-  # Multi-region so global IAM events (emitted in us-east-1) are written to this trail's bucket even when the lab runs
-  # in another region. The backend reads them from S3 because EventBridge only receives IAM events in us-east-1.
-  is_multi_region_trail         = true
-  include_global_service_events = true
-  enable_log_file_validation    = true
+# Genuine GCP Audit Logs -> Logging Sink -> Pub/Sub Topic -> Pull Subscription.
+# Uses bounded retention and narrow log filter to keep ingestion minimal inside Free Tier allowances.
 
-  advanced_event_selector {
-    name = "Management events"
-    field_selector {
-      field  = "eventCategory"
-      equals = ["Management"]
-    }
+resource "google_pubsub_topic" "audit_events" {
+  name                       = "${var.resource_prefix}-audit-topic"
+  message_retention_duration = "86400s" # 24h minimal retention
+
+  depends_on = [google_project_service.lab_apis]
+}
+
+resource "google_pubsub_subscription" "audit_pull" {
+  name                       = "${var.resource_prefix}-audit-sub"
+  topic                      = google_pubsub_topic.audit_events.id
+  ack_deadline_seconds       = 30
+  message_retention_duration = "86400s"
+  retain_acked_messages      = false
+}
+
+resource "google_logging_project_sink" "audit_sink" {
+  name                   = "${var.resource_prefix}-audit-sink"
+  destination            = "pubsub.googleapis.com/projects/${var.project_id}/topics/${google_pubsub_topic.audit_events.name}"
+  unique_writer_identity = true
+
+  filter = <<-EOT
+    logName:"cloudaudit.googleapis.com" OR (resource.type="cloud_run_revision" AND resource.labels.service_name="${var.resource_prefix}-document-service")
+  EOT
+
+  depends_on = [google_project_service.lab_apis]
+}
+
+# Grant ONLY this sink's writer identity permission to publish to the audit Pub/Sub topic.
+resource "google_pubsub_topic_iam_member" "sink_publisher" {
+  topic  = google_pubsub_topic.audit_events.name
+  role   = "roles/pubsub.publisher"
+  member = google_logging_project_sink.audit_sink.writer_identity
+}
+
+# Enable Data Access audit logging strictly for the lab services needed to evidence Scenarios 1-4.
+resource "google_project_iam_audit_config" "lab_audit_iam" {
+  project = var.project_id
+  service = "iamcredentials.googleapis.com"
+  audit_log_config {
+    log_type = "DATA_READ"
   }
-  advanced_event_selector {
-    name = "Lab S3 object reads"
-    field_selector {
-      field  = "eventCategory"
-      equals = ["Data"]
-    }
-    field_selector {
-      field  = "resources.type"
-      equals = ["AWS::S3::Object"]
-    }
-    field_selector {
-      field       = "resources.ARN"
-      starts_with = ["${aws_s3_bucket.sensitive.arn}/", "${aws_s3_bucket.reports.arn}/"]
-    }
-  }
-  advanced_event_selector {
-    name = "Lab DynamoDB table"
-    field_selector {
-      field  = "eventCategory"
-      equals = ["Data"]
-    }
-    field_selector {
-      field  = "resources.type"
-      equals = ["AWS::DynamoDB::Table"]
-    }
-    field_selector {
-      field  = "resources.ARN"
-      equals = [aws_dynamodb_table.customers.arn]
-    }
-  }
-  advanced_event_selector {
-    name = "Lab Lambda function"
-    field_selector {
-      field  = "eventCategory"
-      equals = ["Data"]
-    }
-    field_selector {
-      field  = "resources.type"
-      equals = ["AWS::Lambda::Function"]
-    }
-    field_selector {
-      field  = "resources.ARN"
-      equals = [aws_lambda_function.document.arn]
-    }
-  }
-  depends_on = [aws_s3_bucket_policy.trail]
-  tags       = local.tags
-}
-
-resource "aws_sqs_queue" "events" {
-  count                      = var.enable_monitoring ? 1 : 0
-  name                       = local.names.queue
-  message_retention_seconds  = 86400
-  visibility_timeout_seconds = 60
-  receive_wait_time_seconds  = 20
-  sqs_managed_sse_enabled    = true
-  tags                       = local.tags
-}
-
-# Rule 1: IAM and STS security events (management events; read-only ones such as AssumeRole need the
-# ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS state).
-resource "aws_cloudwatch_event_rule" "iam_sts" {
-  count       = var.enable_monitoring ? 1 : 0
-  name        = "${local.p}-iam-sts-events"
-  description = "AegisTwin: IAM policy/key changes and STS role assumption for lab identities"
-  state       = "ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS"
-  event_pattern = jsonencode({
-    source        = ["aws.iam", "aws.sts"]
-    "detail-type" = ["AWS API Call via CloudTrail"]
-    detail = {
-      eventName = ["PutUserPolicy", "DeleteUserPolicy", "PutRolePolicy", "DeleteRolePolicy", "UpdateAssumeRolePolicy", "UpdateAccessKey", "AssumeRole", "GetCallerIdentity"]
-    }
-  })
-  tags = local.tags
-}
-
-# Rule 2: application data access (S3 / DynamoDB / Lambda data events)
-resource "aws_cloudwatch_event_rule" "data_access" {
-  count       = var.enable_monitoring ? 1 : 0
-  name        = "${local.p}-data-access-events"
-  description = "AegisTwin: data events on the lab buckets, table and function"
-  event_pattern = jsonencode({
-    source        = ["aws.s3", "aws.dynamodb", "aws.lambda"]
-    "detail-type" = ["AWS API Call via CloudTrail"]
-    detail = {
-      eventName = ["GetObject", "ListObjects", "ListObjectsV2", "GetItem", "Query", "Scan", "Invoke", "PutBucketPolicy", "DeleteBucketPolicy"]
-    }
-  })
-  tags = local.tags
-}
-
-locals {
-  rules = var.enable_monitoring ? {
-    iam_sts     = aws_cloudwatch_event_rule.iam_sts[0]
-    data_access = aws_cloudwatch_event_rule.data_access[0]
-  } : {}
-}
-
-resource "aws_cloudwatch_event_target" "sqs" {
-  for_each = local.rules
-  rule     = each.value.name
-  arn      = aws_sqs_queue.events[0].arn
-}
-
-data "aws_iam_policy_document" "queue" {
-  count = var.enable_monitoring ? 1 : 0
-  statement {
-    sid       = "OnlyAegisTwinRules"
-    actions   = ["sqs:SendMessage"]
-    resources = [aws_sqs_queue.events[0].arn]
-    principals {
-      type        = "Service"
-      identifiers = ["events.amazonaws.com"]
-    }
-    condition {
-      test     = "ArnEquals"
-      variable = "aws:SourceArn"
-      values   = [for r in local.rules : r.arn]
-    }
+  audit_log_config {
+    log_type = "DATA_WRITE"
   }
 }
 
-resource "aws_sqs_queue_policy" "events" {
-  count     = var.enable_monitoring ? 1 : 0
-  queue_url = aws_sqs_queue.events[0].id
-  policy    = data.aws_iam_policy_document.queue[0].json
+resource "google_project_iam_audit_config" "lab_audit_storage" {
+  project = var.project_id
+  service = "storage.googleapis.com"
+  audit_log_config {
+    log_type = "DATA_READ"
+  }
+  audit_log_config {
+    log_type = "DATA_WRITE"
+  }
+}
+
+resource "google_project_iam_audit_config" "lab_audit_firestore" {
+  project = var.project_id
+  service = "firestore.googleapis.com"
+  audit_log_config {
+    log_type = "DATA_READ"
+  }
+}
+
+resource "google_project_iam_audit_config" "lab_audit_run" {
+  project = var.project_id
+  service = "run.googleapis.com"
+  audit_log_config {
+    log_type = "DATA_READ"
+  }
+  audit_log_config {
+    log_type = "DATA_WRITE"
+  }
 }

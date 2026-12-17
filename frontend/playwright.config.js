@@ -1,20 +1,20 @@
 // Playwright browser integration suite (system Chrome). Two projects share the same specs:
-//  - fixture:  real Fixture-mode backend (offline model)
-//  - aws-mock: MOCKED Live AWS backend (backend/tests/e2e_server.py: injected test adapter + scripted CloudTrail).
-//              This is automated integration testing, never genuine Live AWS validation.
+//  - fixture:  real Fixture-mode backend (offline GCP model)
+//  - gcp-mock: MOCKED Live GCP backend (backend/tests/e2e_server.py: injected test adapter + scripted Cloud Audit Logs).
+//              This is automated integration testing, never genuine Live GCP validation.
 import { defineConfig } from '@playwright/test'
 import path from 'node:path'
 
 process.env.E2E_RUN ||= String(Date.now())
 const ROOT = path.resolve(import.meta.dirname, '..')
 const WORK = path.join(import.meta.dirname, 'e2e', '.work', process.env.E2E_RUN)
-const PY = path.join(ROOT, 'backend', '.venv', 'Scripts', 'python.exe')
+const PY = path.join(ROOT, 'backend', '.venv', process.platform === 'win32' ? path.join('Scripts', 'python.exe') : path.join('bin', 'python'))
 const SERVER = path.join(ROOT, 'backend', 'tests', 'e2e_server.py')
-const PORTS = { fixture: { api: 8121, web: 5181 }, 'aws-mock': { api: 8123, web: 5182 } }
+const PORTS = { fixture: { api: 8121, web: 5181 }, 'gcp-mock': { api: 8123, web: 5182 } }
 
 const servers = Object.entries(PORTS).flatMap(([name, p]) => [
   {
-    command: `"${PY}" "${SERVER}" ${name === 'fixture' ? 'fixture' : 'aws'} ${p.api} http://localhost:${p.web} "${path.join(WORK, name)}"`,
+    command: `"${PY}" "${SERVER}" ${name === 'fixture' ? 'fixture' : 'gcp'} ${p.api} http://localhost:${p.web} "${path.join(WORK, name)}"`,
     url: `http://127.0.0.1:${p.api}/api/health`, reuseExistingServer: false, timeout: 60_000, cwd: ROOT,
   },
   {

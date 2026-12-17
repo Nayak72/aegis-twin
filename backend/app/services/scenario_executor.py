@@ -1,9 +1,9 @@
 """Universal mode-independent 18-stage workflow orchestrator driven by LabController.
 
 Supports exactly two execution modes:
-- 'fixture': Offline deterministic model & simulated containment/verification (no AWS calls/credentials).
-- 'aws': Live AWS discovery, scoped operator + server-side authorization, CloudTrail wait, allowlisted
-  containment under write-ahead OperationIntent journaling, and independent post-containment verification.
+- 'fixture': Offline deterministic GCP model & simulated containment/verification (zero cloud calls).
+- 'gcp': Live GCP discovery, scoped operator + server-side authorization, Cloud Audit Log / Pub/Sub wait,
+  allowlisted GCP containment under write-ahead OperationIntent journaling, and independent verification.
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from ..core import scoring
 from ..core.changes import apply_ops, describe_op, environment_revision, results_match_operations
 from ..core.dependencies import evaluate_services
 from ..core.lab_model import as_utc, utcnow
-from ..core.safety import SafetyError, approval_expiry, new_token, validate_account, validate_ops
+from ..core.safety import SafetyError, approval_expiry, new_token, validate_ops, validate_project
 from ..database import session_scope
 from ..errors import ServiceError, bad_request, conflict, not_found
 from ..models import (
@@ -221,6 +221,7 @@ def _transition_stage(
             "report_status",
             "report_revision_id",
             "recovery_required",
+            "authorization_deadline_at",
         ):
             if col_name in updates:
                 setattr(row, col_name, updates.pop(col_name))
@@ -274,9 +275,9 @@ def preview(
     scenario_id: str,
     *,
     operator_ctx: auth_service.OperatorContext | None = None,
-    reactivate_keys: bool = True,
+    reenable_service_accounts: bool = True,
 ) -> dict:
-    """Build redacted, server-persisted activation + containment envelope preview without mutating AWS."""
+    """Build redacted, server-persisted activation + containment envelope preview without mutating GCP."""
     sc = ws._scenario(rt, scenario_id)
     env_id = rt.settings.environment_id
     env = rt.environment(fresh=True)
@@ -289,24 +290,24 @@ def preview(
         monitoring = mh_fn(detailed=True) if "detailed" in inspect.signature(mh_fn).parameters else mh_fn()
     else:
         monitoring = {"status": "PASS", "checks": []}
-    op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "NOT_APPLICABLE", "caller_arn": None}
+    op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "NOT_APPLICABLE", "caller_principal": None}
 
     blockers: list[dict] = []
     if not rt.settings.is_fixture:
         if rt.settings.dry_run:
-            blockers.append({"code": "dry_run_blocked", "detail": "AEGIS_DRY_RUN=true fails closed in Live AWS mode; set AEGIS_DRY_RUN=false to authorize real mutations."})
+            blockers.append({"code": "dry_run_blocked", "detail": "AEGIS_DRY_RUN=true fails closed in Live GCP mode; set AEGIS_DRY_RUN=false to authorize real mutations."})
         if op_check.get("status") != "PASS":
-            blockers.append({"code": "operator_identity_invalid", "detail": op_check.get("detail") or "Operator STS identity failed validation."})
+            blockers.append({"code": "operator_identity_invalid", "detail": op_check.get("detail") or "GCP operator principal failed validation."})
         for c in preconditions:
             if c.get("status") != "PASS":
                 blockers.append({"code": "precondition_failed", "detail": c.get("detail") or c.get("check")})
-        if env.guardrail_visibility not in ("complete", "not_in_organization") or env.authorization_uncertainty():
+        if env.guardrail_visibility not in ("complete", "standalone_no_org") or env.authorization_uncertainty():
             blockers.append({
                 "code": "authorization_guardrails_unknown",
-                "detail": "Organizations SCP/RCP hierarchy is not completely readable; Live AWS execution will fail closed cleanly as BLOCKED.",
+                "detail": "GCP IAM/hierarchy guardrails are incomplete; Live GCP execution fails closed as BLOCKED.",
             })
         if operator_ctx is None or not operator_ctx.authenticated:
-            blockers.append({"code": "operator_session_required", "detail": "Sign in as an authenticated operator before starting Live AWS workflows."})
+            blockers.append({"code": "operator_session_required", "detail": "Sign in as an authenticated operator before starting Live GCP workflows."})
 
     with session_scope() as db:
         health, rec = lab_controller.derive_lab_health(db, env_id, rt)
@@ -314,12 +315,11 @@ def preview(
         if health in ("RECOVERY_REQUIRED", "BASELINE_UNVERIFIED"):
             blockers.append({"code": health.lower(), "detail": rec.get("reason") or f"Lab health is {health}; resolve via Reset or Baseline Reverify."})
 
-    tag = (rt.settings.tag_key, rt.settings.tag_value)
     safety_checks: list[dict] = []
     try:
-        safety_checks += validate_ops(plan["restore"], env, rt.lab, "reset", tag)
+        safety_checks += validate_ops(plan["restore"], env, rt.lab, "reset")
         baseline = apply_ops(env, plan["restore"])
-        safety_checks += validate_ops(plan["setup"], baseline, rt.lab, "scenario", tag)
+        safety_checks += validate_ops(plan["setup"], baseline, rt.lab, "scenario")
     except (SafetyError, ValueError) as exc:
         blockers.append({"code": "safety_rejected", "detail": str(exc)})
         safety_checks = []
@@ -346,7 +346,7 @@ def preview(
 
     plan_payload = {
         "scenario_id": scenario_id,
-        "account_id": rt.lab.account_id,
+        "project_id": rt.lab.project_id,
         "region": rt.lab.region,
         "environment_revision": env_rev,
         "session_revision": sess_rev,
@@ -355,7 +355,7 @@ def preview(
         "restore": [o.model_dump(mode="json") for o in plan["restore"]],
         "setup": [o.model_dump(mode="json") for o in plan["setup"]],
         "cutoff": plan["cutoff"].isoformat(),
-        "reactivate_keys": reactivate_keys,
+        "reenable_service_accounts": reenable_service_accounts,
     }
     with session_scope() as db:
         db.add(
@@ -409,12 +409,18 @@ def preview(
             # resources its activity uses (Scenario 2 is contained on the assumed analytics role). Anything outside
             # this pauses at WAITING_FOR_CONTAINMENT_AUTHORIZATION.
             "allowed_targets": sorted(ws._scenario_scope(sc)),
-            "allowed_operation_types": ["put_inline_policy", "delete_inline_policy", "set_access_key_status", "put_trust_policy", "put_resource_policy"],
+            "allowed_operation_types": [
+                "add_iam_binding_member",
+                "remove_iam_binding_member",
+                "restore_iam_policy_bindings",
+                "set_service_account_enabled",
+                "put_deny_policy_rule",
+                "delete_deny_policy_rule",
+            ],
         },
         "disruption_disclosure": disruption_disclosure,
     }
-    keys = [k.access_key_id for ident in env.identities for k in ident.access_keys if k.access_key_id]
-    return _redact(out, keys)
+    return out
 
 
 def start(
@@ -430,7 +436,7 @@ def start(
     allowed_targets: list[str] | None = None,
     allowed_operation_types: list[str] | None = None,
     max_disruption: float | None = None,
-    reactivate_keys: bool = True,
+    reenable_service_accounts: bool = True,
 ) -> dict:
     """Reserve exclusive lab workflow ownership atomically and start background execution (HTTP 202)."""
     ws._scenario(rt, scenario_id)
@@ -438,11 +444,11 @@ def start(
 
     if not rt.settings.is_fixture:
         if operator_ctx is None or not operator_ctx.authenticated:
-            raise ServiceError(401, "operator_session_required", "Authenticated operator session is required for Live AWS workflows.")
+            raise ServiceError(401, "operator_session_required", "Authenticated operator session is required for Live GCP workflows.")
         if rt.settings.dry_run:
             raise conflict(
                 "dry_run_blocked",
-                "AEGIS_DRY_RUN=true fails closed in Live AWS mode. Review safety setup and set AEGIS_DRY_RUN=false before live execution.",
+                "AEGIS_DRY_RUN=true fails closed in Live GCP mode. Review safety setup and set AEGIS_DRY_RUN=false before live execution.",
             )
 
     digest_payload = {
@@ -453,7 +459,7 @@ def start(
         "allowed_targets": sorted(allowed_targets or []),
         "allowed_operation_types": sorted(allowed_operation_types or []),
         "max_disruption": max_disruption,
-        "reactivate_keys": reactivate_keys,
+        "reenable_service_accounts": reenable_service_accounts,
         "acknowledge": bool(acknowledge),
     }
 
@@ -519,27 +525,30 @@ def start(
         # Immediate workflow-level report entry (supports run_id=null!)
         report_service.create_pending_revision(db, rt, wf_row)
 
-        # In AWS mode, if preview + explicit operator confirmation provided up front, store bounded server-side auth
+        # In Live GCP mode, if preview + explicit operator confirmation provided up front, store bounded server-side auth
         if not rt.settings.is_fixture and acknowledge and approved_by and preview_id:
             prv = db.get(WorkflowPreviewRow, preview_id)
             if prv is None or prv.environment_id != env_id or prv.scenario_id != scenario_id or as_utc(prv.expires_at) <= now:
                 raise conflict("preview_invalid_or_expired", "Workflow preview is missing or expired; preview again.")
             pjson = json.loads(prv.plan_json)
-            op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "PASS", "caller_arn": ""}
+            op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "PASS", "caller_principal": ""}
             if op_check.get("status") != "PASS":
-                raise ServiceError(403, "aws_operator_invalid", op_check.get("detail") or "AWS operator validation failed.")
+                raise ServiceError(403, "gcp_operator_invalid", op_check.get("detail") or "GCP operator validation failed.")
             exp = now + timedelta(seconds=rt.settings.approval_ttl_seconds)
+            principal = op_check.get("caller_principal") or ""
             db.add(
                 WorkflowAuthorizationRow(
                     id=f"auth-{secrets.token_hex(10)}",
                     environment_id=env_id,
                     workflow_id=wf_id,
                     purpose="scenario_activation",
-                    account_id=rt.settings.allowed_account_id,
-                    region=rt.settings.aws_region,
+                    project_id=rt.settings.gcp_project_id,
+                    account_id=rt.settings.gcp_project_id,
+                    region=rt.settings.gcp_region,
                     operator_session_id=operator_ctx.session_id if operator_ctx else None,
                     operator_name=operator_ctx.operator_name if operator_ctx else approved_by,
-                    aws_principal_arn=op_check.get("caller_arn") or "",
+                    cloud_principal=principal,
+                    aws_principal_arn=principal,
                     approved_by=approved_by,
                     auth_method=operator_ctx.auth_method if operator_ctx else "shared_operator_secret",
                     activation_digest=pjson["activation_digest"],
@@ -560,11 +569,13 @@ def start(
                         environment_id=env_id,
                         workflow_id=wf_id,
                         purpose="containment",
-                        account_id=rt.settings.allowed_account_id,
-                        region=rt.settings.aws_region,
+                        project_id=rt.settings.gcp_project_id,
+                        account_id=rt.settings.gcp_project_id,
+                        region=rt.settings.gcp_region,
                         operator_session_id=operator_ctx.session_id if operator_ctx else None,
                         operator_name=operator_ctx.operator_name if operator_ctx else approved_by,
-                        aws_principal_arn=op_check.get("caller_arn") or "",
+                        cloud_principal=principal,
+                        aws_principal_arn=principal,
                         approved_by=approved_by,
                         auth_method=operator_ctx.auth_method if operator_ctx else "shared_operator_secret",
                         environment_revision=pjson["environment_revision"],
@@ -833,6 +844,27 @@ def _perform_stages(
     if not past("VALIDATING_ENVIRONMENT"):
         check_alive()
         _update_workflow_fields(env_id, workflow_id, status="RUNNING")
+        # Scenario 2 needs the same service account that protects earlier issued
+        # credentials. Wait for their actual expiry before restoring/re-enabling
+        # it; never manufacture revocation by deleting session metadata.
+        if scenario_id == "risky_service_account_impersonation":
+            from .lab_reset import known_sessions
+            deadline = time.monotonic() + rt.settings.authorization_wait_timeout_seconds
+            while True:
+                check_alive()
+                sessions = [s for s in known_sessions(environment_id=env_id) if s.target_service_account == "analytics"]
+                if not sessions:
+                    break
+                if any(s.expires_at is None for s in sessions) or time.monotonic() >= deadline:
+                    _finalize_terminal(rt, env_id, workflow_id, status="BLOCKED", outcome="BLOCKED",
+                                       error_code="temporary_credential_active",
+                                       error_message="An earlier analytics credential is still active or has unknown expiry; temporary protection remains in place.",
+                                       stage_status="BLOCKED", recovery_required=False)
+                    return False
+                if _shutdown_requested:
+                    return True
+                _wake_event(workflow_id).wait(0.5)
+                _wake_event(workflow_id).clear()
         env = rt.environment(fresh=True)
         env_rev = environment_revision(env)
         if not fixture:
@@ -851,20 +883,18 @@ def _perform_stages(
                 _finalize_terminal(rt, env_id, workflow_id, status="BLOCKED", outcome="BLOCKED",
                                    error_code="preconditions_failed", error_message="; ".join(c["detail"] for c in failed), stage_status="BLOCKED")
                 return False
-            if env.guardrail_visibility not in ("complete", "not_in_organization") or env.authorization_uncertainty():
+            if env.guardrail_visibility not in ("complete", "standalone_no_org") or env.authorization_uncertainty():
                 _finalize_terminal(
                     rt, env_id, workflow_id, status="BLOCKED", outcome="BLOCKED",
                     error_code="authorization_guardrails_unknown",
-                    error_message="Live AWS execution blocked: organizational SCP/RCP guardrails cannot be completely read.",
+                    error_message="Live GCP execution blocked: IAM/hierarchy guardrails cannot be completely read.",
                     stage_status="BLOCKED",
                 )
                 return False
         _update_workflow_fields(env_id, workflow_id, environment_revision=env_rev)
         plan = ws.stage_prepare_plan(rt, scenario_id, env)
 
-    # 2-3. Activation authorization gate:
-    #   VALIDATING_ENVIRONMENT -> [WAITING_FOR_ACTIVATION_AUTHORIZATION] -> VALIDATING_ACTIVATION_AUTHORIZATION -> RESTORING_BASELINE
-    # Every resume after POST /authorize goes through VALIDATING_ACTIVATION_AUTHORIZATION (never straight to a mutation).
+    # 2-3. Activation authorization gate
     activation_auth_id = None
     activation_digest = None
     if not past("VALIDATING_ACTIVATION_AUTHORIZATION"):
@@ -873,7 +903,7 @@ def _perform_stages(
             _transition_stage(
                 env_id, workflow_id, "VALIDATING_ACTIVATION_AUTHORIZATION",
                 skipped_stages=("WAITING_FOR_ACTIVATION_AUTHORIZATION",), wf_status="RUNNING",
-                activation_authorization={"mode": "fixture", "detail": "Fixture mode changes no AWS resources; no activation authorization is required."},
+                activation_authorization={"mode": "fixture", "detail": "Fixture mode changes no GCP resources; no authorization required."},
             )
             _transition_stage(env_id, workflow_id, "RESTORING_BASELINE", wf_status="RUNNING")
         else:
@@ -897,16 +927,18 @@ def _perform_stages(
                         _transition_stage(env_id, workflow_id, "VALIDATING_ACTIVATION_AUTHORIZATION",
                                           skipped_stages=("WAITING_FOR_ACTIVATION_AUTHORIZATION",), wf_status="RUNNING")
                         continue
+                    deadline = utcnow() + timedelta(seconds=rt.settings.authorization_wait_timeout_seconds)
                     _transition_stage(env_id, workflow_id, "WAITING_FOR_ACTIVATION_AUTHORIZATION",
-                                      stage_status="RUNNING", wf_status="WAITING_FOR_AUTHORIZATION", pending_authorization=pending)
+                                      stage_status="RUNNING", wf_status="WAITING_FOR_AUTHORIZATION",
+                                      authorization_deadline_at=deadline, pending_authorization=pending)
                     continue
                 if stage_now == "WAITING_FOR_ACTIVATION_AUTHORIZATION":
                     if status_now == "WAITING_FOR_AUTHORIZATION" and not _wait_for_authorization(rt, env_id, workflow_id, fencing_token):
-                        return True  # shutdown: keep the reservation, resume after restart
+                        return True
                     check_alive()
-                    _transition_stage(env_id, workflow_id, "VALIDATING_ACTIVATION_AUTHORIZATION", wf_status="RUNNING", pending_authorization=None)
+                    _transition_stage(env_id, workflow_id, "VALIDATING_ACTIVATION_AUTHORIZATION", wf_status="RUNNING",
+                                      authorization_deadline_at=None, pending_authorization=None)
                     continue
-                # stage_now == VALIDATING_ACTIVATION_AUTHORIZATION: strict revalidation before ANY mutation
                 try:
                     auth = lab_controller.validate_boundary_authorization(
                         rt, purpose="scenario_activation", workflow_id=workflow_id, run_id=None,
@@ -915,10 +947,12 @@ def _perform_stages(
                     )
                 except ServiceError as auth_err:
                     if auth_err.code in REAUTHORIZABLE_ERRORS:
+                        deadline = utcnow() + timedelta(seconds=rt.settings.authorization_wait_timeout_seconds)
                         _transition_stage(
                             env_id, workflow_id, "WAITING_FOR_ACTIVATION_AUTHORIZATION",
                             stage_status="RUNNING", wf_status="WAITING_FOR_AUTHORIZATION",
                             finish_prev_status="FAILED", finish_prev_error=auth_err.message,
+                            authorization_deadline_at=deadline,
                             pending_authorization={**pending, "reason": auth_err.message, "error_code": auth_err.code},
                         )
                         continue
@@ -995,7 +1029,7 @@ def _perform_stages(
         req_run = ScenarioRunRequest(approved_by=(operator_ctx.operator_name if operator_ctx else "fixture-operator"), acknowledge=True)
         if not fixture:
             # Revalidate the (already consumed) activation authorization before this SECOND external mutation:
-            # operator session, AWS principal, TTL, workflow binding and the authorized setup digest.
+            # operator session, GCP principal, TTL, workflow binding and the authorized setup digest.
             if activation_auth_id is None:
                 with session_scope() as db:
                     det = json.loads(db.get(ScenarioWorkflowRow, workflow_id).details_json or "{}")
@@ -1036,7 +1070,7 @@ def _perform_stages(
             ws.stage_capture_attack_state(rt, scenario_id, run_id)
         except Exception as exc:  # noqa: BLE001
             log.warning("attack state snapshot failed for %s: %s", run_id, exc)
-        # Reconcile any early CloudTrail events arrived while activation committed
+        # Reconcile early Cloud Audit Log events that arrived while activation committed
         ws.reconcile_run_evidence(rt, scenario_id, run_id)
         _transition_stage(env_id, workflow_id, "WAITING_FOR_EVIDENCE", wf_status="WAITING_FOR_EVIDENCE")
 
@@ -1091,13 +1125,13 @@ def _perform_stages(
                 return True
             st = wait_out["status"]
             if st == "CANCELLED":
-                raise ServiceError(409, "workflow_cancelled", "Cancelled while waiting for live CloudTrail evidence.")
+                raise ServiceError(409, "workflow_cancelled", "Cancelled while waiting for live GCP evidence.")
             if st == "TIMED_OUT":
                 last_chk = wait_out.get("last_check") or {}
                 _finalize_terminal(
                     rt, env_id, workflow_id, status="TIMED_OUT", outcome="TIMED_OUT",
                     error_code="evidence_timeout",
-                    error_message=f"CloudTrail evidence wait timed out ({last_chk.get('reason')}: matched {last_chk.get('matched_count', 0)}/{last_chk.get('expected_count', '?')}).",
+                    error_message=f"Cloud Audit Log / Pub/Sub evidence wait timed out ({last_chk.get('reason')}: matched {last_chk.get('matched_count', 0)}/{last_chk.get('expected_count', '?')}).",
                     evidence_progress=last_chk, recovery_required=True,
                 )
                 return False
@@ -1200,7 +1234,7 @@ def _perform_stages(
             )
             break
 
-        # Live AWS: revalidate freshness, guardrail completeness, evidence gate, and containment envelope
+        # Live GCP: revalidate freshness, guardrail completeness, evidence gate, and containment envelope
         env_now = rt.environment(fresh=True)
         with session_scope() as db:
             rrow = ws._require_active(db, scenario_id, run_id, env_id)
@@ -1231,17 +1265,16 @@ def _perform_stages(
             )
             return False
 
-        op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "PASS", "caller_arn": ""}
-        op_arn = op_check.get("caller_arn") or ""
+        op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "PASS", "caller_principal": ""}
+        op_principal = op_check.get("caller_principal") or ""
         sim_full = ws.strategies(rt, scenario_id, run_id)
 
-        # Look for active scoped containment authorization (explicitly bound OR bounded envelope)
         auth_ok, need_pause_reason = _assess_live_containment_auth(
             rt, env_id, workflow_id, run_id, scenario_id, sim_id, raw_strat, sim_full["recommendation"],
-            ops, op_digest, op_arn, environment_revision(env_now), ev_rev, tc_rev, sess_rev, env_now,
+            ops, op_digest, op_principal, environment_revision(env_now), ev_rev, tc_rev, sess_rev, env_now,
         )
         if auth_ok:
-            # Final strict boundary check (operator, AWS ARN, digest, revisions, TTL, targets, op_types, max_disruption)
+        # Final strict boundary check (operator, GCP principal, digest, revisions, TTL, targets, op_types, max_disruption)
             try:
                 lab_controller.validate_boundary_authorization(
                     rt, purpose="containment", workflow_id=workflow_id, run_id=run_id,
@@ -1266,10 +1299,12 @@ def _perform_stages(
             except ServiceError as b_err:
                 need_pause_reason = b_err.message
 
-        # Pause workflow cleanly at WAITING_FOR_CONTAINMENT_AUTHORIZATION!
+        # Pause workflow cleanly at WAITING_FOR_CONTAINMENT_AUTHORIZATION with persisted deadline!
+        deadline = utcnow() + timedelta(seconds=rt.settings.authorization_wait_timeout_seconds)
         _transition_stage(
             env_id, workflow_id, "WAITING_FOR_CONTAINMENT_AUTHORIZATION",
             stage_status="RUNNING", wf_status="WAITING_FOR_AUTHORIZATION",
+            authorization_deadline_at=deadline,
             pending_authorization={
                 "purpose": "containment",
                 "reason": need_pause_reason,
@@ -1285,13 +1320,14 @@ def _perform_stages(
                 "evidence_revision": ev_rev,
                 "threat_context_revision": tc_rev,
                 "session_revision": sess_rev,
+                "deadline_at": deadline.isoformat(),
             },
         )
         if not _wait_for_authorization(rt, env_id, workflow_id, fencing_token):
             return True
         check_alive()
-        # MUST ALWAYS return into VALIDATING_CONTAINMENT_AUTHORIZATION (never straight to EXECUTING_CONTAINMENT)!
-        _transition_stage(env_id, workflow_id, "VALIDATING_CONTAINMENT_AUTHORIZATION", wf_status="RUNNING", pending_authorization=None)
+        _transition_stage(env_id, workflow_id, "VALIDATING_CONTAINMENT_AUTHORIZATION", wf_status="RUNNING",
+                          authorization_deadline_at=None, pending_authorization=None)
         continue
 
     # 15. EXECUTING_CONTAINMENT
@@ -1338,7 +1374,7 @@ def _stage_index(stage: str) -> int:
 
 
 def _wait_for_authorization(rt, env_id: str, workflow_id: str, fencing_token: int) -> bool:
-    """Wait without holding rt.lock or LabMutationLockRow until authorized, cancelled, or stopped."""
+    """Wait without holding rt.lock or LabMutationLockRow until authorized, timed out, cancelled, or stopped."""
     wake = _wake_event(workflow_id)
     cancel_ev = lab_controller.cancel_event_for(workflow_id)
     while True:
@@ -1354,6 +1390,8 @@ def _wait_for_authorization(rt, env_id: str, workflow_id: str, fencing_token: in
                 raise ServiceError(409, "workflow_cancelled", "Cancelled while awaiting authorization.")
             if wf.status != "WAITING_FOR_AUTHORIZATION":
                 return True
+            if wf.authorization_deadline_at is not None and utcnow() > as_utc(wf.authorization_deadline_at):
+                raise ServiceError(408, "authorization_timed_out", "Timed out waiting for operator authorization.")
         if wake.wait(timeout=0.2):
             wake.clear()
 
@@ -1369,7 +1407,7 @@ def _assess_live_containment_auth(
     recommendation: dict,
     ops: list[ChangeOp],
     op_digest: str,
-    operator_arn: str,
+    cloud_principal: str,
     env_rev: str,
     ev_rev: str | None,
     tc_rev: str | None,
@@ -1402,9 +1440,9 @@ def _assess_live_containment_auth(
             run_id=run_id,
             simulation_id=simulation_id,
             strategy_id=raw_strategy["strategy_id"],
-            account=auth.account_id,
+            project_id=auth.project_id or auth.account_id,
             region=auth.region,
-            operator_arn=auth.aws_principal_arn or operator_arn,
+            cloud_principal=auth.cloud_principal or auth.aws_principal_arn or cloud_principal,
             environment_revision=env_rev,
             evidence_revision=ev_rev or "",
             threat_context_revision=tc_rev or "",
@@ -1416,20 +1454,33 @@ def _assess_live_containment_auth(
         )
         assess_res = containment_scope.assess(
             binding,
-            scenario_id=scenario_id, run_id=run_id, simulation_id=simulation_id,
-            strategy=raw_strategy, recommendation=recommendation,
-            operator_arn=operator_arn, evidence_revision=ev_rev or "",
-            threat_context_revision=tc_rev or "", env=env, lab=rt.lab,
-            tag=(rt.settings.tag_key, rt.settings.tag_value),
+            scenario_id=scenario_id,
+            run_id=run_id,
+            simulation_id=simulation_id,
+            strategy=raw_strategy,
+            recommendation=recommendation,
+            cloud_principal=cloud_principal,
+            evidence_revision=ev_rev or "",
+            threat_context_revision=tc_rev or "",
+            env=env,
+            lab=rt.lab,
         )
         if not assess_res.get("within_scope"):
             return False, assess_res.get("reason") or "Containment candidate exceeds authorized envelope."
 
-        # Check explicit strategy mismatch if operator pinned a specific strategy earlier
+        # Reject stale explicit containment approvals if simulation/cloud state/evidence drifted
         if auth.bound_strategy_id and auth.bound_strategy_id != raw_strategy["strategy_id"]:
             return False, f"Selected strategy {raw_strategy['strategy_id']} differs from authorized {auth.bound_strategy_id}."
+        if auth.bound_simulation_id and auth.bound_simulation_id != simulation_id:
+            return False, "Simulation was recalculated after drift; re-authorization is required."
+        if auth.bound_operation_digest and auth.bound_operation_digest != op_digest:
+            return False, "Planned containment operations changed after drift; re-authorization is required."
+        if auth.bound_simulation_id and auth.environment_revision and auth.environment_revision != env_rev:
+            return False, "Cloud environment state changed after containment authorization; re-authorization is required."
+        if auth.bound_evidence_revision and auth.bound_evidence_revision != (ev_rev or ""):
+            return False, "Threat evidence changed after containment authorization; re-authorization is required."
 
-        # Bind exact candidate fields onto the envelope record before validate_boundary_authorization runs
+        # Bind exact candidate fields onto a broader run-start envelope before validate_boundary_authorization runs
         auth.run_id = run_id
         auth.environment_revision = env_rev
         auth.session_revision = sess_rev
@@ -1472,8 +1523,8 @@ def _execute_containment_ops(
     env = rt.environment(fresh=True)
     checks = []
     if not rt.settings.is_fixture:
-        checks.append(validate_account(rt.adapter))
-    checks += validate_ops(ops, env, rt.lab, "remediation", (rt.settings.tag_key, rt.settings.tag_value))
+        checks.append(validate_project(rt.adapter))
+    checks += validate_ops(ops, env, rt.lab, "remediation")
     cur_rev = environment_revision(env)
     token = new_token()
 
@@ -1578,7 +1629,7 @@ def _execute_containment_ops(
             inc.transition(incident, "FAILED")
         inc.record_operation(
             db, "remediation", f"workflow-{workflow_id}",
-            {"results": results, "match": inc.ops_match_entries(ops), "window_start": (inc.cloudtrail_window_start() - timedelta(minutes=1)).isoformat(),
+            {"results": results, "match": inc.ops_match_entries(ops), "window_start": (inc.audit_window_start() - timedelta(minutes=1)).isoformat(),
              "window_end": (utcnow() + timedelta(minutes=30)).isoformat()},
             approved_by=approved_by, environment_id=env_id,
         )
@@ -1616,12 +1667,12 @@ def authorize(
     if not rt.settings.is_fixture:
         if operator_ctx is None or not operator_ctx.authenticated:
             raise ServiceError(401, "operator_session_required", "Authenticated operator session is required.")
-        op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "PASS", "caller_arn": ""}
+        op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "PASS", "caller_principal": ""}
         if op_check.get("status") != "PASS":
-            raise ServiceError(403, "aws_operator_invalid", op_check.get("detail") or "AWS operator validation failed.")
-        aws_arn = op_check.get("caller_arn") or ""
+            raise ServiceError(403, "gcp_operator_invalid", op_check.get("detail") or "GCP operator validation failed.")
+        gcp_principal = op_check.get("caller_principal") or ""
     else:
-        aws_arn = "fixture:local"
+        gcp_principal = "fixture:local"
 
     with session_scope() as db:
         wf = db.get(ScenarioWorkflowRow, workflow_id)
@@ -1659,11 +1710,13 @@ def authorize(
                 workflow_id=wf.id,
                 run_id=wf.run_id,
                 purpose=auth_purpose,
-                account_id=rt.lab.account_id,
+                project_id=rt.lab.project_id,
+                account_id=rt.lab.project_id,
                 region=rt.lab.region,
                 operator_session_id=operator_ctx.session_id if operator_ctx else None,
                 operator_name=operator_ctx.operator_name if operator_ctx else approved_by,
-                aws_principal_arn=aws_arn,
+                cloud_principal=gcp_principal,
+                aws_principal_arn=gcp_principal,
                 approved_by=approved_by,
                 auth_method=operator_ctx.auth_method if operator_ctx else "shared_operator_secret",
                 activation_digest=act_digest,
@@ -1700,7 +1753,10 @@ def authorize(
         worker_alive = workflow_id in _active_workers
     if not worker_alive:
         if paused_stage == "WAITING_FOR_CONTAINMENT_AUTHORIZATION":
-            _transition_stage(env_id, workflow_id, "VALIDATING_CONTAINMENT_AUTHORIZATION", wf_status="RUNNING", pending_authorization=None)
+            _transition_stage(
+                env_id, workflow_id, "VALIDATING_CONTAINMENT_AUTHORIZATION",
+                wf_status="RUNNING", authorization_deadline_at=None, pending_authorization=None,
+            )
         _spawn_worker(rt, scenario_id, workflow_id, token, operator_ctx, resume_from_stage=target_resume)
     else:
         _wake_event(workflow_id).set()

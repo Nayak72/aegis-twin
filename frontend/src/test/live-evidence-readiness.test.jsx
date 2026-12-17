@@ -3,6 +3,11 @@ import { describe, expect, it } from 'vitest'
 import LiveEvidenceReadiness from '../components/intelligence/LiveEvidenceReadiness'
 
 describe('live evidence prerequisite', () => {
+  it('explains when the selected GCP run is not active', () => {
+    render(<LiveEvidenceReadiness result={{ ready: false, reason: 'active_gcp_run_required' }} />)
+    expect(screen.getByText('This is not the active GCP run.')).toBeInTheDocument()
+  })
+
   it('shows correlation progress without claiming containment', () => {
     render(<LiveEvidenceReadiness result={{ ready: false, reason: 'activity_events_pending', matched_count: 1, expected_count: 3 }} />)
     expect(screen.getByText('1 of 3 controlled calls matched.')).toBeInTheDocument()

@@ -23,67 +23,34 @@ from app.models import (
 from app.services import auth_service, lab_controller
 
 
-def _aws_settings(tmp_path, *, operator_secret="secret-pass-123", dry_run=False):
-    return Settings(
-        mode="aws",
-        aws_region="ap-southeast-2",
-        allowed_account_id="111122223333",
-        operator_user_name="aegistwin-lab-operator",
-        operator_secret=operator_secret,
-        dry_run=dry_run,
-        sqs_queue_url="https://sqs.ap-southeast-2.amazonaws.com/111122223333/aegis-q",
-        database_url=f"sqlite:///{(tmp_path / 'phase3.db').as_posix()}",
-        runtime_dir=tmp_path / "runtime",
-        snapshot_dir=tmp_path / "snapshots",
-        report_dir=tmp_path / "reports",
-        fixture_dir=Settings().fixture_dir,
-        event_poll_enabled=False,
-    )
+def _gcp_settings(tmp_path, *, operator_secret="secret-pass-123", dry_run=False):
+    from test_phase7_mocked_gcp_e2e import _gcp_settings as make_settings
+    cfg = make_settings(tmp_path)
+    cfg.operator_secret, cfg.dry_run = operator_secret, dry_run
+    cfg.database_url = f"sqlite:///{(tmp_path / 'phase3.db').as_posix()}"
+    return cfg
 
 
-class _DummyAwsAdapter:
-    def __init__(self, settings):
-        from app.adapters.fixture import FixtureLab
-        self._fix = FixtureLab(settings)
-        self.lab = self._fix.lab
-
-    def validate_operator(self):
-        return {"status": "PASS", "caller_arn": "arn:aws:iam::111122223333:user/aegistwin-lab-operator", "detail": "ok"}
-
-    def discover(self):
-        env = self._fix.discover()
-        env.mode = "aws"
-        env.account_id = "111122223333"
-        env.region = "ap-southeast-2"
-        return env
-
-    def monitoring_health(self):
-        return {"mode": "aws", "status": "PASS", "checks": [], "identity_status": "PASS", "identity_checks": []}
-
-    def apply_changes(self, ops, dry_run=False):
-        return self._fix.apply_changes(ops, dry_run=dry_run)
-
-    def probe(self, spec):
-        return self._fix.probe(spec)
+from test_phase7_mocked_gcp_e2e import ScriptedGcpWorkflowAdapter as _DummyGcpAdapter
 
 
 def test_operator_auth_security_csrf_origin_rate_limit_and_revocation(tmp_path):
     auth_service.clear_rate_limits_for_tests()
     # 1. Fail closed when operator secret unconfigured
-    unconfigured = _aws_settings(tmp_path, operator_secret="")
-    with TestClient(create_app(unconfigured, adapter=_DummyAwsAdapter(unconfigured)), headers={"X-AegisTwin-Client": "ui"}) as c:
+    unconfigured = _gcp_settings(tmp_path, operator_secret="")
+    with TestClient(create_app(unconfigured, adapter=_DummyGcpAdapter(unconfigured)), headers={"X-AegisTwin-Client": "ui"}) as c:
         r = c.post("/api/auth/login", json={"operator_name": "alice", "secret": "anything"})
         assert r.status_code == 503
         assert r.json()["error"]["code"] == "operator_auth_unavailable"
 
-        # Baseline reverify in AWS mode must fail closed without authenticated session
+        # Baseline reverify in GCP mode must fail closed without authenticated session
         r2 = c.post("/api/lab/baseline/reverify", json={"reason": "test"})
         assert r2.status_code == 401
         assert r2.json()["error"]["code"] == "operator_auth_unavailable"
 
     # 2. Full login, CSRF check, origin check, logout revocation, and rate limiting
-    cfg = _aws_settings(tmp_path, operator_secret="very-strong-secret")
-    with TestClient(create_app(cfg, adapter=_DummyAwsAdapter(cfg)), headers={"X-AegisTwin-Client": "ui"}) as c:
+    cfg = _gcp_settings(tmp_path, operator_secret="very-strong-secret")
+    with TestClient(create_app(cfg, adapter=_DummyGcpAdapter(cfg)), headers={"X-AegisTwin-Client": "ui"}) as c:
         # Foreign Origin denied
         bad_origin = c.post("/api/auth/login", json={"operator_name": "alice", "secret": "very-strong-secret"},
                             headers={"Origin": "https://evil.example.com"})
@@ -139,10 +106,10 @@ def test_reservation_distinct_from_mutation_lock_and_coordinated_reset(tmp_path)
         with session_scope() as db:
             db.add(ScenarioWorkflowRow(
                 id="wf-wait", environment_id=env_id, idempotency_key="k1",
-                scenario_id="excessive_s3_access", mode="fixture",
+                scenario_id="excessive_storage_access", mode="fixture",
                 status="WAITING_FOR_EVIDENCE", stage="WAITING_FOR_EVIDENCE",
             ))
-            token = lab_controller.acquire_workflow_reservation(db, env_id, "workflow", "wf-wait", scenario_id="excessive_s3_access")
+            token = lab_controller.acquire_workflow_reservation(db, env_id, "workflow", "wf-wait", scenario_id="excessive_storage_access")
 
         # Short mutation lock acquires & releases WITHOUT releasing workflow reservation!
         with lab_controller.short_mutation_lock(rt, "workflow", "wf-wait", "activate", fencing_token=token):
@@ -184,10 +151,10 @@ def test_crash_uncertain_intent_restart_reconciliation_and_monotonic_context_rev
         with session_scope() as db:
             db.add(ScenarioWorkflowRow(
                 id="wf-crash", environment_id=env_id, idempotency_key="kc",
-                scenario_id="excessive_s3_access", mode="fixture",
+                scenario_id="excessive_storage_access", mode="fixture",
                 status="RUNNING", stage="EXECUTING_CONTAINMENT", run_id="run-crash",
             ))
-            tok = lab_controller.acquire_workflow_reservation(db, env_id, "workflow", "wf-crash", scenario_id="excessive_s3_access")
+            tok = lab_controller.acquire_workflow_reservation(db, env_id, "workflow", "wf-crash", scenario_id="excessive_storage_access")
             now = utcnow()
             db.add(LabMutationLockRow(
                 environment_id=env_id, owner_id="wf-crash", operation="containment",
@@ -222,8 +189,8 @@ def test_crash_uncertain_intent_restart_reconciliation_and_monotonic_context_rev
 
 
 def test_boundary_authorization_rejects_revoked_operator_session(tmp_path):
-    cfg = _aws_settings(tmp_path, operator_secret="op-pass")
-    with TestClient(create_app(cfg, adapter=_DummyAwsAdapter(cfg)), headers={"X-AegisTwin-Client": "tests"}):
+    cfg = _gcp_settings(tmp_path, operator_secret="op-pass")
+    with TestClient(create_app(cfg, adapter=_DummyGcpAdapter(cfg)), headers={"X-AegisTwin-Client": "tests"}):
         from datetime import timedelta
         from app.models import OperatorSessionRow
         from app.services.runtime import get_runtime
@@ -240,8 +207,8 @@ def test_boundary_authorization_rejects_revoked_operator_session(tmp_path):
 
 
 def test_boundary_authorization_revalidates_digest_revisions_and_expiry(tmp_path):
-    cfg = _aws_settings(tmp_path, operator_secret="op-pass")
-    adapter = _DummyAwsAdapter(cfg)
+    cfg = _gcp_settings(tmp_path, operator_secret="op-pass")
+    adapter = _DummyGcpAdapter(cfg)
     with TestClient(create_app(cfg, adapter=adapter), headers={"X-AegisTwin-Client": "tests"}) as c:
         from app.services.runtime import get_runtime
         rt = get_runtime()
@@ -251,17 +218,17 @@ def test_boundary_authorization_revalidates_digest_revisions_and_expiry(tmp_path
         with session_scope() as db:
             db.add(ScenarioWorkflowRow(
                 id="wf-auth", environment_id=cfg.environment_id, idempotency_key="ka",
-                scenario_id="excessive_s3_access", mode="aws",
+                scenario_id="excessive_storage_access", mode="gcp",
                 status="WAITING_FOR_AUTHORIZATION", stage="WAITING_FOR_CONTAINMENT_AUTHORIZATION",
             ))
             db.add(WorkflowAuthorizationRow(
                 id="auth-1", environment_id=cfg.environment_id, workflow_id="wf-auth", run_id="run-1",
-                purpose="containment", account_id="111122223333", region="ap-southeast-2",
-                operator_name="alice", aws_principal_arn="arn:aws:iam::111122223333:user/aegistwin-lab-operator",
+                purpose="containment", project_id=cfg.gcp_project_id, region=cfg.gcp_region,
+                operator_name="alice", cloud_principal=adapter.validate_operator()["caller_principal"],
                 approved_by="alice", auth_method="shared_operator_secret",
                 environment_revision=rev, session_revision="srev-1",
-                allowed_targets_json='["lab-reports-user"]',
-                allowed_operation_types_json='["put_inline_policy"]',
+                allowed_targets_json='["sensitive-bucket"]',
+                allowed_operation_types_json='["remove_iam_binding_member"]',
                 maximum_disruption=0.25,
                 bound_simulation_id="sim-1", bound_strategy_id="strat-1",
                 bound_evidence_revision="ev-1", bound_threat_context_revision="tc-1",

@@ -50,9 +50,9 @@ def _sanitize_auth_records(db, env_id: str, wf_id: str) -> list[dict]:
             "operator_name": r.operator_name,
             "approved_by": r.approved_by,
             "auth_method": r.auth_method,
-            "aws_principal_arn": r.aws_principal_arn,
+            "cloud_principal": r.cloud_principal or r.aws_principal_arn,
             "status": r.status,
-            "account_id": r.account_id,
+            "project_id": r.project_id or r.account_id,
             "region": r.region,
             "maximum_disruption": r.maximum_disruption,
             "bound_strategy_id": r.bound_strategy_id,
@@ -242,7 +242,7 @@ def generate_workflow_report(
         snap_outcome = terminal_outcome or wf.outcome or snap_status
         snap_stage = "REPORT_READY" if terminal_status or wf.stage in ("GENERATING_REPORT", "REPORT_READY") else wf.stage
         auths = _sanitize_auth_records(db, env_id, workflow_id)
-        mode_label = "Fixture (modelled offline)" if wf.mode == "fixture" else "Live AWS"
+        mode_label = "Fixture (modelled offline)" if wf.mode == "fixture" else "Live GCP"
 
         if run_row is not None:
             base = ws.build_report(rt, db, run_row)
@@ -391,7 +391,7 @@ def get_workflow_report(rt, workflow_id: str) -> tuple[dict, str]:
             "scenario_id": wf.scenario_id,
             "environment_id": wf.environment_id,
             "mode": wf.mode,
-            "report_type": "Fixture (modelled offline)" if wf.mode == "fixture" else "Live AWS",
+            "report_type": "Fixture (modelled offline)" if wf.mode == "fixture" else "Live GCP",
             "report_status": wf.report_status,
             "pending": wf.report_status == "PENDING",
             "final": False,

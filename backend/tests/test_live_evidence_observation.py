@@ -1,24 +1,43 @@
-"""Persistent evidence observation does not start or mutate an AWS scenario."""
+"""Persistent evidence observation does not start or mutate a GCP scenario."""
 import threading
 import time
 
-from test_v3_safety import aws  # noqa: F401
+import pytest
+from fastapi.testclient import TestClient
+
+from test_phase7_mocked_gcp_e2e import ScriptedGcpWorkflowAdapter, _gcp_settings
 
 from app.database import session_scope
 from app.models import EvidenceObservationRow, ScenarioRunRow
 from app.services import live_evidence_observation
 
-SID = "excessive_s3_access"
+SID = "excessive_storage_access"
+
+
+@pytest.fixture
+def gcp(settings, tmp_path):
+    from app.main import create_app
+    from app.services import auth_service
+
+    configured = _gcp_settings(tmp_path)
+    vars(settings).update(vars(configured))
+    auth_service.clear_rate_limits_for_tests()
+    adapter = ScriptedGcpWorkflowAdapter(settings)
+    with TestClient(create_app(settings, adapter=adapter), headers={"X-AegisTwin-Client": "test"}) as client:
+        login = client.post("/api/auth/login", json={"operator_name": "test", "secret": settings.operator_secret})
+        assert login.status_code == 200
+        client.headers["X-AegisTwin-CSRF"] = login.json()["csrf_token"]
+        yield client, adapter
 
 
 def _active():
     with session_scope() as db:
         db.add(ScenarioRunRow(run_id="observation-run", scenario_id=SID, status="WAITING_FOR_EVIDENCE",
-                              active=True, archived=False, mode="aws"))
+                              active=True, archived=False, mode="gcp"))
 
 
-def test_persisted_observer_is_idempotent_and_does_not_mutate(aws, monkeypatch, settings):
-    client, adapter = aws
+def test_persisted_observer_is_idempotent_and_does_not_mutate(gcp, monkeypatch, settings):
+    client, adapter = gcp
     settings.live_evidence_timeout_seconds, settings.live_evidence_poll_seconds = 90, 3
     _active()
     entered, release = threading.Event(), threading.Event()
@@ -56,8 +75,8 @@ def test_persisted_observer_is_idempotent_and_does_not_mutate(aws, monkeypatch, 
     assert conflict.status_code == 409 and conflict.json()["error"]["code"] == "idempotency_conflict"
 
 
-def test_interrupted_observation_does_not_resume_or_overwrite(aws):
-    client, adapter = aws
+def test_interrupted_observation_does_not_resume_or_overwrite(gcp):
+    client, adapter = gcp
     _active()
     with session_scope() as db:
         db.add(EvidenceObservationRow(id="interrupted", idempotency_key="observation-interrupted", scenario_id=SID,
@@ -75,9 +94,9 @@ def test_observation_rejects_fixture_mode(client):
                        json={"run_id": "missing", "idempotency_key": "fixture-observation"}).status_code == 409
 
 
-def test_observation_requires_active_live_run(aws):
-    client, adapter = aws
+def test_observation_requires_active_live_run(gcp):
+    client, adapter = gcp
     response = client.post(f"/api/scenarios/{SID}/evidence-observations",
                            json={"run_id": "missing", "idempotency_key": "missing-observation"})
-    assert response.status_code == 409 and response.json()["error"]["code"] == "active_aws_run_required"
+    assert response.status_code == 409 and response.json()["error"]["code"] == "active_gcp_run_required"
     assert not adapter.mutations

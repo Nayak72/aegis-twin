@@ -1,5 +1,6 @@
 {
-  "version": 1,
+  "version": 2,
+  "provider": "gcp",
   "severity_thresholds": {
     "Low": 0,
     "Medium": 30,
@@ -9,7 +10,7 @@
   "evidence_weights": {
     "unexpected_identity_behavior": 20,
     "unexpected_resource_access": 30,
-    "unexpected_role_assumption": 30,
+    "unexpected_impersonation": 30,
     "policy_deviation": 40,
     "critical_data_access": 40,
     "request_burst": 20,
@@ -26,77 +27,77 @@
   "rules": [
     {
       "id": "R01",
-      "name": "Unexpected identity behavior",
+      "name": "Unexpected identity behaviour",
       "evidence": "unexpected_identity_behavior",
-      "description": "A lab identity performs (or attempts) an API operation that is not in its expected behaviour profile, exceeds its expected operation rate, or operates from outside its expected source networks. Matches against the local IOC list (data/ioc.json) add a known-bad-indicator evidence item."
+      "description": "A controlled service account performs or attempts an operation inconsistent with its approved profile, exceeds its rate threshold, or originates outside expected CIDRs."
     },
     {
       "id": "R02",
-      "name": "Unexpected role assumption",
-      "evidence": "unexpected_role_assumption",
-      "description": "An identity assumes (or attempts to assume) a role outside the approved role-assumption baseline."
+      "name": "Risky service account impersonation",
+      "evidence": "unexpected_impersonation",
+      "description": "A controlled service account calls GenerateAccessToken / GenerateIdToken / delegation APIs to impersonate another service account outside baseline."
     },
     {
       "id": "R03",
-      "name": "IAM policy deviation",
+      "name": "Unauthorized policy deviation",
       "evidence": "policy_deviation",
-      "description": "A designated lab IAM policy is changed so that it no longer matches the approved least-privilege baseline. The actor who changed the policy is recorded separately from the affected identity."
+      "description": "A designated lab IAM binding, service account policy, or Cloud Run invoker policy deviates from the approved baseline outside authorized application maintenance."
     },
     {
       "id": "R04",
-      "name": "Unexpected S3 access",
+      "name": "Unexpected protected-resource access",
       "evidence": "unexpected_resource_access",
-      "description": "Access or attempted access to sensitive S3 objects by an identity that is not expected to read them."
+      "description": "Abnormal read or access attempt against sensitive Cloud Storage objects or protected Firestore customer data."
     },
     {
       "id": "R05",
-      "name": "Unexpected DynamoDB or Lambda access",
+      "name": "Unexpected privileged workload invocation",
       "evidence": "unexpected_resource_access",
-      "description": "DynamoDB or Lambda operations outside the expected identity-to-resource relationships."
+      "description": "Unauthorized or anomalous private Cloud Run invocation enabling indirect exposure to downstream Firestore and Cloud Storage resources."
     },
     {
       "id": "R06",
-      "name": "Abnormal request frequency / repeated denials",
+      "name": "Abnormal request burst",
       "evidence": "request_burst",
-      "description": "Within a sliding window: unexpected operations >= threshold, denied operations >= denied threshold, or expected operations above the identity's normal rate."
+      "description": "Bounded sliding-window burst exceeding expected operation rate or triggering repeated authorization denials."
     }
   ],
   "scenario_patterns": [
     {
-      "scenario_id": "risky_role_assumption",
-      "title": "Risky role assumption and DynamoDB exposure",
-      "classification": "Privilege escalation via unexpected role assumption",
+      "scenario_id": "risky_service_account_impersonation",
+      "title": "Risky service account impersonation and Firestore exposure",
+      "classification": "Privilege escalation via unauthorized service account impersonation",
       "requires": [
         "R02"
       ],
-      "or_role_session": true
+      "or_impersonation_session": true
     },
     {
-      "scenario_id": "unauthorized_lambda_permission",
-      "title": "Unauthorized policy modification and Lambda access",
-      "classification": "Unauthorized IAM policy change enabling indirect data access",
+      "scenario_id": "unauthorized_cloud_run_invocation",
+      "title": "Unauthorized Cloud Run invocation and indirect data exposure",
+      "classification": "Unauthorized IAM invoker binding enabling indirect workload data exposure",
       "requires": [
         "R05"
       ],
       "requires_targets_any": [
-        "aegis-document-service"
+        "document-service"
       ]
     },
     {
-      "scenario_id": "excessive_s3_access",
-      "title": "Compromised credential with excessive S3 access",
-      "classification": "Suspected compromised cloud credential accessing sensitive storage",
+      "scenario_id": "excessive_storage_access",
+      "title": "Excessive Cloud Storage access",
+      "classification": "Over-privileged reporting identity reading sensitive Cloud Storage objects",
       "requires": [
         "R04"
       ],
       "requires_targets_any": [
-        "aegis-sensitive-data"
+        "sensitive-bucket"
       ]
     },
     {
       "scenario_id": "abnormal_data_collection",
-      "title": "Abnormal data collection by a legitimate identity",
-      "classification": "Abnormal bulk retrieval through a legitimate access path",
+      "title": "Abnormal legitimate data collection",
+      "classification": "Abnormal bulk retrieval through an authorized Cloud Run invocation path",
       "requires": [
         "R06"
       ]
@@ -105,12 +106,11 @@
   "indicator_classifications": [
     {
       "indicator": "ioc_match",
-      "classification": "Activity from known-bad infrastructure (local IOC match)"
+      "classification": "Activity matching local threat-intelligence indicator"
     },
     {
       "indicator": "unexpected_source",
-      "classification": "Valid credential used from an unexpected network"
+      "classification": "Controlled service account credential used from unexpected network"
     }
-  ],
-  "scenario_patterns_note": "Evaluated in order. A pattern matches when all 'requires' rules fired (or, with or_role_session, when the evidence includes use of a role session issued to the identity) and, if given, the evidence touches one of 'requires_targets_any'."
+  ]
 }

@@ -2,19 +2,19 @@
   "id": "abnormal_data_collection",
   "number": 4,
   "title": "Abnormal legitimate data collection",
-  "description": "The Document identity legitimately may invoke the Lambda, but performs an abnormal burst of retrievals. Full containment requires disrupting the legitimate Document Service.",
-  "affected_identity": "lab-document-user",
+  "description": "The authorized Document Caller identity performs an abnormal burst of private Cloud Run invocations without any IAM deviation. Full containment disrupts the 80%-weighted Document Service.",
+  "affected_identity": "document-caller",
   "critical_targets": [
-    "aegis-sensitive-data",
-    "aegis-customers"
+    "sensitive-bucket",
+    "firestore-db"
   ],
-  "expected_result": "Further dangerous access is prevented, at the cost of temporary Document Service unavailability.",
+  "expected_result": "Suspicious collection path is contained, with measured 80% business-service disruption on the Document Service path.",
   "setup_operations": [],
   "events_file": "scenario_4_events.json",
-  "aws_activity": [
+  "controlled_activity": [
     {
-      "identity": "document",
-      "call": "invoke_lambda",
+      "identity": "document-caller",
+      "call": "cloud_run_invoke",
       "customer_ids": [
         "CUST001",
         "CUST002",
@@ -33,5 +33,11 @@
         "CUST005"
       ]
     }
-  ]
+  ],
+  "expected_evidence_categories": [
+    "request_burst",
+    "unexpected_identity_behavior",
+    "critical_data_access"
+  ],
+  "reset_requirements": "Restore Document Caller IAM access or re-enable SA to restore 100% baseline service availability."
 }

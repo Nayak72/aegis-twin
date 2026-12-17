@@ -1,6 +1,6 @@
 """Preview and (after explicit confirmation) execute an approved lab reset via the running backend.
 
-Usage: python scripts/reset_lab.py [--api http://127.0.0.1:8000] [--keep-keys-disabled] [--coordinate-workflow]
+Usage: python scripts/reset_lab.py [--api http://127.0.0.1:8000] [--keep-sa-disabled] [--coordinate-workflow]
 Incident history is preserved. Zero-operation resets still run baseline verification, archival, and auth cleanup.
 """
 from __future__ import annotations
@@ -31,18 +31,18 @@ def call(opener, api: str, path: str, body: dict | None = None, *, csrf: str | N
         return json.loads(r.read())
 
 
-def execute_cli_reset(opener, api: str, *, reactivate: bool, coordinate_workflow: bool = False,
+def execute_cli_reset(opener, api: str, *, reenable_sas: bool, coordinate_workflow: bool = False,
                       approved_by: str | None = None, secret: str | None = None, auto_confirm: bool = False) -> dict | None:
-    preview = call(opener, api, "/api/lab/reset/preview", {"reactivate_keys": reactivate})
+    preview = call(opener, api, "/api/lab/reset/preview", {"reenable_service_accounts": reenable_sas})
     print(f"mode={preview['mode']} dry_run_blocked={preview.get('dry_run_blocked', preview.get('dry_run'))}")
     if preview.get("dry_run_blocked"):
-        print("Reset blocked: AEGIS_DRY_RUN=true is enabled in Live AWS mode.")
+        print("Reset blocked: AEGIS_DRY_RUN=true is enabled in Live GCP mode.")
         return None
     if preview["already_baseline"]:
         print("Lab configuration matches approved baseline (0 restoration ops); verification & archival will still execute.")
     else:
         for op in preview["operations"]:
-            print(f" - {op['op']:<24} {op['target']:<20} {op.get('policy_name') or op.get('access_key_id') or ''}  {op['description']}")
+            print(f" - {op['op']:<28} {op['target']:<20} {op.get('role') or op.get('member') or ''}  {op['description']}")
     if preview.get("requires_workflow_coordination") and not coordinate_workflow:
         print("An active workflow reserves the lab. Re-run with --coordinate-workflow to cancel & transfer cleanly.")
         return None
@@ -56,7 +56,7 @@ def execute_cli_reset(opener, api: str, *, reactivate: bool, coordinate_workflow
         return None
 
     csrf = None
-    if preview["mode"] == "aws":
+    if preview["mode"] == "gcp":
         op_sec = secret or os.environ.get("AEGIS_OPERATOR_SECRET") or os.environ.get("AEGIS_API_TOKEN")
         if not op_sec and not auto_confirm:
             op_sec = getpass.getpass("Operator secret (AEGIS_OPERATOR_SECRET): ")
@@ -72,7 +72,7 @@ def execute_cli_reset(opener, api: str, *, reactivate: bool, coordinate_workflow
             "operation_token": preview["operation_token"],
             "approved_by": name,
             "acknowledge": True,
-            "reactivate_keys": reactivate,
+            "reenable_service_accounts": reenable_sas,
             "coordinate_active_workflow": coordinate_workflow,
         },
         csrf=csrf,
@@ -88,10 +88,10 @@ def execute_cli_reset(opener, api: str, *, reactivate: bool, coordinate_workflow
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--api", default="http://127.0.0.1:8000")
-    ap.add_argument("--keep-keys-disabled", action="store_true")
+    ap.add_argument("--keep-sa-disabled", action="store_true")
     ap.add_argument("--coordinate-workflow", action="store_true")
     args = ap.parse_args()
-    execute_cli_reset(_build_opener(), args.api, reactivate=not args.keep_keys_disabled, coordinate_workflow=args.coordinate_workflow)
+    execute_cli_reset(_build_opener(), args.api, reenable_sas=not args.keep_sa_disabled, coordinate_workflow=args.coordinate_workflow)
 
 
 if __name__ == "__main__":

@@ -33,7 +33,8 @@ class EventRow(Base):
     source_ip: Mapped[str | None] = mapped_column(String(64))
     outcome: Mapped[str] = mapped_column(String(32))
     normalized_data_json: Mapped[str] = mapped_column(Text)
-    data_source: Mapped[str] = mapped_column(String(16))
+    data_source: Mapped[str] = mapped_column(String(32))
+    provider: Mapped[str] = mapped_column(String(16), default="gcp", server_default="gcp")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -207,6 +208,7 @@ class ScenarioWorkflowRow(Base):
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     fencing_token: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    authorization_deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     details_json: Mapped[str] = mapped_column(Text, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -267,7 +269,7 @@ class LabWorkflowReservationRow(Base):
 
 
 class LabMutationLockRow(Base):
-    """Short-lived exclusive lock strictly around external AWS/Fixture mutations; never releases workflow reservation."""
+    """Short-lived exclusive lock strictly around external GCP/Fixture mutations; never releases workflow reservation."""
     __tablename__ = "lab_mutation_locks"
     environment_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     owner_id: Mapped[str] = mapped_column(String(48), index=True)
@@ -299,7 +301,7 @@ class OperationIntentRow(Base):
 
 
 class OperatorSessionRow(Base):
-    """Server-side application operator authentication session (distinct from AWS IAM execution principal)."""
+    """Server-side application operator authentication session (distinct from GCP IAM execution principal)."""
     __tablename__ = "operator_sessions"
     id: Mapped[str] = mapped_column(String(48), primary_key=True)
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
@@ -328,18 +330,20 @@ class WorkflowPreviewRow(Base):
 
 
 class WorkflowAuthorizationRow(Base):
-    """Server-side scoped authorization bound to environment, operator, AWS principal, revisions, and purpose."""
+    """Server-side scoped authorization bound to environment, operator, GCP principal, revisions, and purpose."""
     __tablename__ = "workflow_authorizations"
     id: Mapped[str] = mapped_column(String(48), primary_key=True)
-    environment_id: Mapped[str] = mapped_column(String(64), index=True)
+    environment_id: Mapped[str] = mapped_column(String(128), index=True)
     workflow_id: Mapped[str | None] = mapped_column(ForeignKey("scenario_workflows.id"), nullable=True, index=True)
     run_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     purpose: Mapped[str] = mapped_column(String(32), index=True)  # baseline_restoration | scenario_activation | containment | reset | rollback
-    account_id: Mapped[str] = mapped_column(String(24))
+    project_id: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    account_id: Mapped[str] = mapped_column(String(64), default="", server_default="")
     region: Mapped[str] = mapped_column(String(32))
     operator_session_id: Mapped[str | None] = mapped_column(ForeignKey("operator_sessions.id"), nullable=True)
     operator_name: Mapped[str] = mapped_column(String(80))
-    aws_principal_arn: Mapped[str] = mapped_column(String(256))
+    cloud_principal: Mapped[str] = mapped_column(String(256), default="", server_default="")
+    aws_principal_arn: Mapped[str] = mapped_column(String(256), default="", server_default="")
     approved_by: Mapped[str] = mapped_column(String(80))
     auth_method: Mapped[str] = mapped_column(String(48))
     activation_digest: Mapped[str] = mapped_column(String(64), default="")
@@ -376,7 +380,7 @@ class IdempotencyRecordRow(Base):
 
 
 class MonitoringCheckpointRow(Base):
-    """Durable CloudTrail S3 log / SQS ingestion checkpoints scoped by environment."""
+    """Durable Cloud Logging ingestion checkpoints scoped by environment."""
     __tablename__ = "monitoring_checkpoints"
     __table_args__ = (UniqueConstraint("environment_id", "source", "checkpoint_key", name="uq_mon_ckpt"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -384,6 +388,19 @@ class MonitoringCheckpointRow(Base):
     source: Mapped[str] = mapped_column(String(48))
     checkpoint_key: Mapped[str] = mapped_column(String(128))
     cursor: Mapped[str] = mapped_column(String(512), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class LabBaselineRow(Base):
+    """Persisted baseline verification state per environment (Fixture auto-verifies; Live GCP begins UNVERIFIED)."""
+    __tablename__ = "lab_baseline_states"
+    environment_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    status: Mapped[str] = mapped_column(String(48), default="BASELINE_UNVERIFIED")
+    baseline_revision: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    temporary_protection: Mapped[bool] = mapped_column(Boolean, default=False)
+    details_json: Mapped[str] = mapped_column(Text, default="{}")
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -450,7 +467,7 @@ class ReportRevisionRow(Base):
 
 
 class LateEvidenceSupplementRow(Base):
-    """Append-only record of legitimate late CloudTrail events attributed after a run was archived."""
+    """Append-only record of legitimate late Cloud Audit Log / Pub/Sub events attributed after a run was archived."""
     __tablename__ = "late_evidence_supplements"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     environment_id: Mapped[str] = mapped_column(String(64), index=True)

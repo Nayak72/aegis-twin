@@ -55,6 +55,7 @@ export function timelineSteps(wf) {
 
 export const LAB_HEALTH = {
   BASELINE_VERIFIED: ['ok', 'Baseline verified'],
+  BASELINE_WITH_TEMPORARY_PROTECTION: ['ok', 'Baseline · temporary protection'],
   BASELINE_WITH_SESSION_PROTECTION: ['ok', 'Baseline · sessions contained'],
   SCENARIO_ACTIVE: ['accent', 'Scenario active'],
   MUTATION_IN_PROGRESS: ['warn', 'Change in progress'],

@@ -1,5 +1,7 @@
 # Live AWS validation
 
+> Historical AWS-era material: This document describes the retired AWS implementation and may not apply to GCP. See [GCP architecture](ARCHITECTURE.md), [GCP setup](GCP_SETUP.md), and [migration status](GCP_MIGRATION_STATUS.md).
+
 ## 13 December 2026 — read-only preflight after the universal-workflow refactor
 
 **Verdict: BLOCKED. No genuine Live AWS workflow was executed.** Mocked AWS integration tests (backend and browser)

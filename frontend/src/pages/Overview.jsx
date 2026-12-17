@@ -85,18 +85,18 @@ export default function Overview() {
       <section aria-labelledby="sc-title" className="mb-8">
         <SectionTitle meta={`${scenarios.length} workspaces`}><span id="sc-title">Security scenarios</span></SectionTitle>
         <p className="text-xs text-muted mb-3">{fixture
-          ? 'One action runs the universal workflow: restore and verify the simulated baseline, activate the scenario, detect, analyze, simulate, apply the selected eligible containment and verify it. No AWS resources are changed.'
-          : 'One action runs the same universal workflow against the allowlisted Live AWS lab after you sign in and authorize it. It waits for real CloudTrail evidence and pauses for authorization only when a containment falls outside the envelope you approved.'}</p>
+          ? 'One action runs the universal workflow: restore and verify the simulated baseline, activate the scenario, detect, analyze, simulate, apply the selected eligible containment and verify it. No GCP resources are changed.'
+          : 'One action runs the same universal workflow against the dedicated Live GCP lab after you sign in and authorize it. It waits for genuine Cloud Audit Logs / Cloud Run evidence and pauses for authorization only when a containment falls outside the envelope you approved.'}</p>
         <div className="rounded-lg border border-line bg-panel">
           <div className="hidden md:grid grid-cols-[40px_minmax(0,2.2fr)_minmax(0,1.2fr)_minmax(0,1fr)_150px_auto] gap-x-4 px-4 h-8 items-center t-label border-b border-line-subtle">
             <span>#</span><span>Scenario</span><span>Identity · severity</span><span>Critical exposure</span><span>Status</span><span className="w-7" />
           </div>
           {!scenarios.length ? <div className="p-4"><SkeletonRows rows={4} /></div> : (
             <ul>{scenarios.map((s) => <ScenarioRow key={s.id} s={s} environment={environment} selected={s.id === scenarioId} onOpen={() => open(s.id)}
-              liveMode={mode === 'aws' && status?.dry_run === false} reviewLiveScope={reviewLiveScope} reviewingScope={scopeReview?.loading} />)}</ul>
+              liveMode={mode === 'gcp' && status?.dry_run === false} reviewLiveScope={reviewLiveScope} reviewingScope={scopeReview?.loading} />)}</ul>
           )}
         </div>
-        {status?.mode === 'aws' && status?.dry_run === false && scopeReview && <LiveScopeReview scenarioName={scopeReview.name} scope={scopeReview.scope} loading={scopeReview.loading} error={scopeReview.error} />}
+        {status?.mode === 'gcp' && status?.dry_run === false && scopeReview && <LiveScopeReview scenarioName={scopeReview.name} scope={scopeReview.scope} loading={scopeReview.loading} error={scopeReview.error} />}
       </section>
       <div className="grid lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)] gap-8">
         <section aria-labelledby="act-title">
@@ -121,7 +121,7 @@ export default function Overview() {
           <dl className="text-xs divide-y divide-line-subtle border-y border-line-subtle">
             {[
               ['Mode', status ? <StatusDot key="m" tone={executionMode(status).tone}>{executionMode(status).label}</StatusDot> : '—'],
-              ['AWS connection', status ? (status.aws_connection === 'not_applicable' ? <span className="text-muted">Not used in fixture mode</span> : <StatusDot tone={status.aws_connection === 'connected' ? 'ok' : 'bad'}>{status.aws_connection}</StatusDot>) : '—'],
+              ['GCP connection', status ? (status.cloud_connection === 'not_applicable' ? <span className="text-muted">Not used in fixture mode</span> : <StatusDot tone={status.cloud_connection === 'connected' ? 'ok' : 'bad'}>{status.cloud_connection}</StatusDot>) : '—'],
               ['Event pipeline', mon ? <StatusDot tone={mon.connected ? 'ok' : 'warn'}>{mon.source}{mon.connected ? '' : ' · down'}</StatusDot> : '—'],
               ['Last event', mon?.last_event_time ? <span className="mono">{fmtTime(mon.last_event_time)}</span> : <span className="text-muted">None received</span>],
               ['Last discovery', status?.last_discovery ? <span className="mono">{fmtTime(status.last_discovery)}</span> : <span className="text-muted">Never</span>],

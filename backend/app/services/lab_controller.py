@@ -6,7 +6,7 @@ Coordinates:
 - Write-ahead OperationIntent journaling and startup reconciliation (including CANCEL_REQUESTED & UNCERTAIN ops)
 - Coordinated active-workflow cancellation + reset ownership transfer
 - Server-enforced LabHealth & recovery eligibility matrix
-- Authorization boundary revalidation (pre-mutation check for operator session, AWS principal, revisions, digest, TTL)
+- Authorization boundary revalidation (pre-mutation check for operator session, GCP principal, revisions, digest, TTL)
 - Atomic GET /api/lab/context snapshot with monotonic persisted context_revision
 """
 from __future__ import annotations
@@ -28,6 +28,7 @@ from ..core.lab_model import utcnow
 from ..database import session_scope
 from ..errors import ServiceError, conflict
 from ..models import (
+    LabBaselineRow,
     IdempotencyRecordRow,
     LabMutationLockRow,
     LabRecoveryRow,
@@ -313,7 +314,7 @@ def begin_operation_intent(
     op_dict: dict,
     expected_state: dict | None = None,
 ) -> str:
-    """Persist write-ahead operation intent BEFORE invoking any external AWS / adapter mutation."""
+    """Persist write-ahead operation intent BEFORE invoking any external GCP / adapter mutation."""
     intent_id = f"opint-{secrets.token_hex(12)}"
     now = utcnow()
     with session_scope() as db:
@@ -411,7 +412,7 @@ def coordinate_workflow_for_reset(
 ) -> tuple[int, str | None]:
     """Explicitly cancel/reconcile an active waiting workflow and transfer lab reservation to reset.
 
-    Raises 409 if an external AWS/Fixture mutation currently holds the short-lived mutation lock and cannot
+    Raises 409 if an external GCP/Fixture mutation currently holds the short-lived mutation lock and cannot
     finish within wait_seconds.
     """
     env_id = rt.settings.environment_id
@@ -503,11 +504,11 @@ def validate_boundary_authorization(
     target_ids: list[str] | None = None,
     op_types: list[str] | None = None,
 ) -> WorkflowAuthorizationRow | None:
-    """Revalidate authorization, operator identity, AWS principal, revisions, digest, and expiry at mutation boundary."""
+    """Revalidate authorization, operator identity, GCP principal, revisions, digest, and expiry at mutation boundary."""
     env_id = rt.settings.environment_id
     if rt.settings.is_fixture:
         return None
-    aws_arn = _check_operator_still_valid(rt, operator_ctx)
+    gcp_principal = _check_operator_still_valid(rt, operator_ctx)
     now = utcnow()
     failure: ServiceError | None = None
     consumed_auth: WorkflowAuthorizationRow | None = None
@@ -528,12 +529,12 @@ def validate_boundary_authorization(
         if _utc(auth.expires_at) <= now:
             auth.status = "EXPIRED"
             failure = ServiceError(409, "authorization_expired", f"The {purpose} authorization expired; re-authorize.", {"auth_id": auth.id})
-        elif auth.account_id != rt.settings.allowed_account_id or auth.region != rt.settings.aws_region:
+        elif (auth.project_id or auth.account_id) != rt.settings.gcp_project_id or auth.region != rt.settings.gcp_region:
             auth.status = "INVALIDATED"
-            failure = ServiceError(409, "authorization_scope_mismatch", "Authorization account/region mismatch.")
-        elif auth.aws_principal_arn and aws_arn and auth.aws_principal_arn != aws_arn:
+            failure = ServiceError(409, "authorization_scope_mismatch", "Authorization project/region mismatch.")
+        elif (auth.cloud_principal or auth.aws_principal_arn) and gcp_principal and (auth.cloud_principal or auth.aws_principal_arn) != gcp_principal:
             auth.status = "INVALIDATED"
-            failure = ServiceError(403, "principal_mismatch", "AWS execution principal changed since authorization.")
+            failure = ServiceError(403, "principal_mismatch", "GCP execution principal changed since authorization.")
         elif auth.environment_revision != expected_env_revision or auth.session_revision != expected_session_revision:
             auth.status = "INVALIDATED"
             failure = ServiceError(
@@ -600,10 +601,10 @@ def _check_operator_still_valid(rt, operator_ctx: auth_service.OperatorContext |
         raise ServiceError(401, "operator_session_required", "Authenticated operator session required at mutation boundary.")
     if operator_ctx.session_id and not auth_service.session_is_active(operator_ctx.session_id):
         raise ServiceError(401, "operator_session_invalid", "The authorizing operator session expired or was revoked.")
-    op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "PASS", "caller_arn": ""}
+    op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "PASS", "caller_principal": ""}
     if op_check.get("status") != "PASS":
-        raise ServiceError(403, "aws_operator_invalid", op_check.get("detail") or "AWS principal validation failed.")
-    return op_check.get("caller_arn") or ""
+        raise ServiceError(403, "gcp_operator_invalid", op_check.get("detail") or "GCP principal validation failed.")
+    return op_check.get("caller_principal") or ""
 
 
 def revalidate_consumed_authorization(
@@ -617,10 +618,10 @@ def revalidate_consumed_authorization(
 ) -> None:
     """Re-check an authorization already consumed at its VALIDATING_* gate before a LATER external mutation of the
     same authorized plan (e.g. ACTIVATING_SCENARIO after RESTORING_BASELINE). Never re-consumes; fails closed if the
-    authorization expired, was invalidated, belongs to another workflow, or the operator / AWS principal changed."""
+    authorization expired, was invalidated, belongs to another workflow, or the operator / GCP principal changed."""
     if rt.settings.is_fixture:
         return
-    aws_arn = _check_operator_still_valid(rt, operator_ctx)
+    gcp_principal = _check_operator_still_valid(rt, operator_ctx)
     if not auth_id:
         raise ServiceError(409, "authorization_required", f"No consumed {purpose} authorization is recorded for this workflow.")
     now = utcnow()
@@ -633,12 +634,74 @@ def revalidate_consumed_authorization(
         if _utc(auth.expires_at) <= now:
             auth.status = "EXPIRED"
             raise ServiceError(409, "authorization_expired", f"The {purpose} authorization expired before the next mutation.")
-        if auth.account_id != rt.settings.allowed_account_id or auth.region != rt.settings.aws_region:
-            raise ServiceError(409, "authorization_scope_mismatch", "Authorization account/region mismatch.")
-        if auth.aws_principal_arn and aws_arn and auth.aws_principal_arn != aws_arn:
-            raise ServiceError(403, "principal_mismatch", "AWS execution principal changed since authorization.")
+        if (auth.project_id or auth.account_id) != rt.settings.gcp_project_id or auth.region != rt.settings.gcp_region:
+            raise ServiceError(409, "authorization_scope_mismatch", "Authorization project/region mismatch.")
+        if (auth.cloud_principal or auth.aws_principal_arn) and gcp_principal and (auth.cloud_principal or auth.aws_principal_arn) != gcp_principal:
+            raise ServiceError(403, "principal_mismatch", "GCP execution principal changed since authorization.")
         if expected_digest and auth.activation_digest and auth.activation_digest != expected_digest:
             raise ServiceError(409, "authorization_digest_mismatch", "Planned operations changed since authorization.")
+
+
+def set_baseline_state(
+    db,
+    env_id: str,
+    *,
+    verified: bool,
+    status: str,
+    baseline_revision: str | None = None,
+    temporary_protection: bool = False,
+    details: dict | None = None,
+) -> None:
+    now = utcnow()
+    row = db.get(LabBaselineRow, env_id)
+    if row is None:
+        db.add(
+            LabBaselineRow(
+                environment_id=env_id,
+                verified=verified,
+                status=status,
+                baseline_revision=baseline_revision,
+                temporary_protection=temporary_protection,
+                details_json=json.dumps(details or {}, default=str),
+                verified_at=now if verified else None,
+                updated_at=now,
+            )
+        )
+    else:
+        row.verified = verified
+        row.status = status
+        row.baseline_revision = baseline_revision or row.baseline_revision
+        row.temporary_protection = temporary_protection
+        row.details_json = json.dumps(details or {}, default=str)
+        if verified:
+            row.verified_at = now
+        row.updated_at = now
+
+
+def ensure_fixture_baseline_verified(rt) -> None:
+    """Fixture startup automatically executes and persists deterministic offline baseline verification."""
+    if not rt.settings.is_fixture:
+        return
+    from . import lab_reset
+
+    env_id = rt.settings.environment_id
+    env = rt.environment(fresh=True)
+    sessions = lab_reset.known_sessions(environment_id=env_id)
+    actual = lab_reset.actual_verification(rt, env, sessions)
+    check = lab_reset.verify_reset(env, rt.lab, True, sessions, actual=actual, fixture=True)
+    ok = bool(check["baseline_verified"])
+    temp_prot = bool(check.get("temporary_protection"))
+    status = ("BASELINE_WITH_TEMPORARY_PROTECTION" if temp_prot else "BASELINE_VERIFIED") if ok else "BASELINE_UNVERIFIED"
+    with session_scope() as db:
+        set_baseline_state(
+            db,
+            env_id,
+            verified=ok,
+            status=status,
+            baseline_revision=environment_revision(env),
+            temporary_protection=temp_prot,
+            details={"startup_fixture_check": True, "warnings": check.get("warnings", [])},
+        )
 
 
 def derive_lab_health(db, env_id: str, rt, active_run: ScenarioRunRow | None = None) -> tuple[str, dict]:
@@ -654,6 +717,7 @@ def derive_lab_health(db, env_id: str, rt, active_run: ScenarioRunRow | None = N
     ).all()
     rec = db.get(LabRecoveryRow, env_id)
     mlock = db.get(LabMutationLockRow, env_id)
+    baseline = db.get(LabBaselineRow, env_id)
     last_reset = db.scalars(
         select(LabResetRow)
         .where(LabResetRow.environment_id == env_id)
@@ -676,7 +740,7 @@ def derive_lab_health(db, env_id: str, rt, active_run: ScenarioRunRow | None = N
     if mlock is not None:
         return "MUTATION_IN_PROGRESS", {"required": False, "operation": mlock.operation, "uncertain_intents": []}
 
-    if last_reset is not None and last_reset.outcome == "RESTORED_UNVERIFIED" and active_run is None:
+    if last_reset is not None and last_reset.outcome == "RESTORED_UNVERIFIED" and active_run is None and not (baseline and baseline.verified):
         return "BASELINE_UNVERIFIED", {
             "required": False,
             "reason": "Last reset restored configuration but baseline verification could not be confirmed; run baseline reverify or reset.",
@@ -687,10 +751,23 @@ def derive_lab_health(db, env_id: str, rt, active_run: ScenarioRunRow | None = N
     if active_run is not None:
         return "SCENARIO_ACTIVE", {"required": False, "run_id": active_run.run_id, "uncertain_intents": []}
 
-    if last_reset is not None and last_reset.known_sessions_contained and json.loads(last_reset.details_json or "{}").get("active_sessions_protected"):
-        return "BASELINE_WITH_SESSION_PROTECTION", {"required": False, "uncertain_intents": []}
+    if last_reset is not None and (
+        last_reset.outcome == "RESET_VERIFIED_WITH_TEMPORARY_PROTECTION"
+        or (last_reset.known_sessions_contained and json.loads(last_reset.details_json or "{}").get("active_sessions_protected"))
+    ):
+        return "BASELINE_WITH_TEMPORARY_PROTECTION", {"required": False, "uncertain_intents": []}
 
-    return "BASELINE_VERIFIED", {"required": False, "uncertain_intents": []}
+    if baseline is not None and baseline.verified:
+        return baseline.status, {"required": False, "uncertain_intents": [], "baseline_revision": baseline.baseline_revision}
+
+    if rt.settings.is_fixture:
+        return "BASELINE_VERIFIED", {"required": False, "uncertain_intents": []}
+
+    return "BASELINE_UNVERIFIED", {
+        "required": False,
+        "reason": "Live GCP baseline has not been verified yet; run read-only Baseline Reverify or an authorized Lab Reset.",
+        "uncertain_intents": [],
+    }
 
 
 def assert_operation_eligible(db, env_id: str, rt, operation: str) -> str:
@@ -720,7 +797,7 @@ def assert_operation_eligible(db, env_id: str, rt, operation: str) -> str:
     ).first()
     health, rec_info = derive_lab_health(db, env_id, rt, active_run)
     if health == "ENVIRONMENT_UNAVAILABLE" and operation in ("workflow_start", "containment", "reset", "rollback"):
-        raise ServiceError(503, "environment_unavailable", rec_info.get("reason") or "AWS environment unavailable.")
+        raise ServiceError(503, "environment_unavailable", rec_info.get("reason") or "GCP environment unavailable.")
     if health in ("RECOVERY_REQUIRED", "BASELINE_UNVERIFIED"):
         if operation in ("workflow_start", "containment"):
             raise ServiceError(
@@ -734,7 +811,7 @@ def assert_operation_eligible(db, env_id: str, rt, operation: str) -> str:
             # state is unknown, so only an authorized Lab Reset (restore + verify) may proceed.
             raise ServiceError(409, health.lower(), "Rollback is unavailable until recovery is resolved by Lab Reset.",
                                {"lab_health": health, "recovery": rec_info})
-    if health in ("BASELINE_VERIFIED", "BASELINE_WITH_SESSION_PROTECTION") and operation == "rollback":
+    if health in ("BASELINE_VERIFIED", "BASELINE_WITH_TEMPORARY_PROTECTION", "BASELINE_WITH_SESSION_PROTECTION") and operation == "rollback":
         raise conflict("nothing_to_rollback", "No active containment run to roll back.")
     return health
 
@@ -752,7 +829,7 @@ def eligibility(db, env_id: str, rt, operator_authenticated: bool) -> dict:
     dry_block = not rt.settings.is_fixture and rt.settings.dry_run
     for op in out:
         if out[op]["allowed"] and dry_block:
-            out[op] = {"allowed": False, "code": "dry_run_blocked", "message": "AEGIS_DRY_RUN=true blocks Live AWS mutations."}
+            out[op] = {"allowed": False, "code": "dry_run_blocked", "message": "AEGIS_DRY_RUN=true blocks Live GCP mutations."}
         elif out[op]["allowed"] and needs_login:
             out[op] = {"allowed": False, "code": "operator_session_required", "message": "Sign in as an operator first."}
     return out
@@ -786,6 +863,7 @@ def serialize_workflow(row: ScenarioWorkflowRow) -> dict:
         "report_revision_id": row.report_revision_id,
         "recovery_required": row.recovery_required,
         "cancel_requested": row.cancel_requested,
+        "authorization_deadline_at": row.authorization_deadline_at.isoformat() if row.authorization_deadline_at else None,
         "error_code": row.error_code,
         "error_message": row.error_message,
         "created_at": row.created_at.isoformat(),
@@ -860,12 +938,13 @@ def get_context(rt, request: Request | None = None, viewed_run_id: str | None = 
         return {
             "context_revision": ctx_rev,
             "environment_id": env_id,
+            "provider": "gcp",
             "mode": rt.settings.mode,
             "mode_label": rt.settings.mode_label,
             "lab_health": lab_health,
             "dry_run": rt.settings.dry_run,
             "dry_run_blocked": (not rt.settings.is_fixture and rt.settings.dry_run),
-            "aws_connection": "not_applicable" if rt.settings.is_fixture else (
+            "cloud_connection": "not_applicable" if rt.settings.is_fixture else (
                 "connected" if (cached_env is not None and rt.last_discovery_error is None) else "disconnected"
             ),
             "guardrail_visibility": getattr(cached_env, "guardrail_visibility", None) if cached_env else None,
@@ -910,7 +989,13 @@ def get_context(rt, request: Request | None = None, viewed_run_id: str | None = 
                 "reset_requires_coordination": bool(can_coordinated_reset and not matrix["reset"]["allowed"]),
                 "can_rollback": bool(matrix["rollback"]["allowed"]),
                 "blockers": {op: v.get("code") for op, v in matrix.items() if not v["allowed"]},
-                "can_reverify_baseline": lab_health in ("RECOVERY_REQUIRED", "BASELINE_UNVERIFIED", "BASELINE_VERIFIED", "BASELINE_WITH_SESSION_PROTECTION"),
+                "can_reverify_baseline": lab_health in (
+                    "RECOVERY_REQUIRED",
+                    "BASELINE_UNVERIFIED",
+                    "BASELINE_VERIFIED",
+                    "BASELINE_WITH_TEMPORARY_PROTECTION",
+                    "BASELINE_WITH_SESSION_PROTECTION",
+                ),
                 "requires_operator_login": (not rt.settings.is_fixture and not op_sess.get("authenticated")),
             },
         }
@@ -952,13 +1037,23 @@ def reverify_baseline(rt, operator_ctx: auth_service.OperatorContext, reason: st
 
     env = rt.environment(fresh=True)
     sessions = lab_reset.known_sessions(environment_id=env_id)
-    actual = lab_reset.actual_verification(rt, env, sessions) if not rt.settings.is_fixture else None
+    actual = lab_reset.actual_verification(rt, env, sessions)
     check = lab_reset.verify_reset(env, rt.lab, True, sessions, actual=actual, fixture=rt.settings.is_fixture)
     ok = bool(check["baseline_verified"])
+    temp_prot = bool(check.get("temporary_protection"))
 
     with session_scope() as db:
         rec = db.get(LabRecoveryRow, env_id)
         if ok:
+            set_baseline_state(
+                db,
+                env_id,
+                verified=True,
+                status="BASELINE_WITH_TEMPORARY_PROTECTION" if temp_prot else "BASELINE_VERIFIED",
+                baseline_revision=environment_revision(env),
+                temporary_protection=temp_prot,
+                details={"reason": reason, "operator": operator_ctx.operator_name},
+            )
             if rec is not None:
                 rec.required = False
                 rec.reason = f"Baseline reverified cleanly ({reason}) by {operator_ctx.operator_name}"
@@ -967,12 +1062,13 @@ def reverify_baseline(rt, operator_ctx: auth_service.OperatorContext, reason: st
                 select(LabResetRow).where(LabResetRow.environment_id == env_id).order_by(LabResetRow.created_at.desc()).limit(1)
             ).first()
             if latest_reset and latest_reset.outcome == "RESTORED_UNVERIFIED":
-                latest_reset.outcome = "RESET_VERIFIED"
+                latest_reset.outcome = "RESET_VERIFIED_WITH_TEMPORARY_PROTECTION" if temp_prot else "RESET_VERIFIED"
                 latest_reset.baseline_verified = True
                 latest_reset.legitimate_services_verified = True
-                latest_reset.known_sessions_contained = bool(check.get("known_sessions_contained", True))
+                latest_reset.known_sessions_contained = check.get("known_sessions_contained") != "FAIL"
                 latest_reset.updated_at = utcnow()
         else:
+            set_baseline_state(db, env_id, verified=False, status="BASELINE_UNVERIFIED", details={"warnings": check.get("warnings", [])})
             if rec is None:
                 rec = LabRecoveryRow(environment_id=env_id, required=True, reason="Baseline reverify failed",
                                      failed_operation="baseline.reverify", updated_at=utcnow())

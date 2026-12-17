@@ -1,45 +1,41 @@
 {
-  "id": "unauthorized_lambda_permission",
+  "id": "unauthorized_cloud_run_invocation",
   "number": 3,
-  "title": "Unauthorized policy modification and Lambda access",
-  "description": "A controlled policy deviation grants the reporting identity permission to invoke the Document Service Lambda, which returns dummy sensitive documents and customer records.",
-  "affected_identity": "lab-reports-user",
+  "title": "Unauthorized Cloud Run invocation",
+  "description": "An unauthorized run.invoker binding allows the reporting identity to invoke the private Cloud Run Document Service, exposing downstream Firestore and Cloud Storage records.",
+  "affected_identity": "reports",
   "critical_targets": [
-    "aegis-sensitive-data",
-    "aegis-customers"
+    "sensitive-bucket",
+    "firestore-db"
   ],
-  "expected_result": "Unauthorized Lambda invocation is denied while Document and Reporting services remain operational.",
+  "expected_result": "Unauthorized Cloud Run invocation is blocked while Document Service and Reporting Service remain operational.",
   "setup_operations": [
     {
-      "op": "put_inline_policy",
-      "target": "lab-reports-user",
-      "policy_name": "aegistwin-scenario-lambda-invoke",
-      "document": {
-        "Version": "2012-10-17",
-        "Statement": [
-          {
-            "Sid": "ScenarioInvokeDocumentService",
-            "Effect": "Allow",
-            "Action": [
-              "lambda:InvokeFunction"
-            ],
-            "Resource": "arn:aws:lambda:${region}:${account}:function:${function}"
-          }
-        ]
-      },
-      "description": "Controlled scenario deviation (lab only)"
+      "op": "add_iam_binding_member",
+      "target": "document-service",
+      "target_type": "cloud_run",
+      "resource_name": "//run.googleapis.com/projects/${project_id}/locations/${region}/services/${document_service}",
+      "role": "roles/run.invoker",
+      "member": "serviceAccount:${reports_sa_email}",
+      "description": "Controlled scenario deviation granting Cloud Run invoker access to reports SA"
     }
   ],
   "events_file": "scenario_3_events.json",
-  "aws_activity": [
+  "controlled_activity": [
     {
       "identity": "reports",
-      "call": "invoke_lambda",
+      "call": "cloud_run_invoke",
       "customer_ids": [
         "CUST001",
         "CUST002",
         "CUST003"
       ]
     }
-  ]
+  ],
+  "expected_evidence_categories": [
+    "policy_deviation",
+    "unexpected_resource_access",
+    "critical_data_access"
+  ],
+  "reset_requirements": "Restore approved Cloud Run invoker IAM policy and verify authorized caller succeeds."
 }

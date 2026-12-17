@@ -1,173 +1,160 @@
 {
-  "description": "Approved least-privilege baseline for the AegisTwin lab. ${...} placeholders are rendered from the lab resource map (fixture baseline or Terraform outputs).",
-  "identities": {
-    "lab-reports-user": {
-      "type": "IAM_USER",
-      "inline_policies": {
-        "aegistwin-reports-read": {
-          "Version": "2012-10-17",
-          "Statement": [
-            {
-              "Sid": "ReadReportAssets",
-              "Effect": "Allow",
-              "Action": [
-                "s3:GetObject"
-              ],
-              "Resource": "arn:aws:s3:::${report_bucket}/reports/*"
-            },
-            {
-              "Sid": "ListReportAssets",
-              "Effect": "Allow",
-              "Action": [
-                "s3:ListBucket"
-              ],
-              "Resource": "arn:aws:s3:::${report_bucket}"
-            }
-          ]
-        }
-      }
+  "description": "Approved least-privilege GCP baseline for the AegisTwin laboratory. ${...} placeholders are rendered from the GCP lab resource map (fixture baseline or Terraform outputs).",
+  "roles": {
+    "roles/storage.objectViewer": {
+      "title": "Storage Object Viewer",
+      "included_permissions": [
+        "storage.objects.get",
+        "storage.objects.list"
+      ],
+      "custom": false
     },
-    "lab-document-user": {
-      "type": "IAM_USER",
-      "inline_policies": {
-        "aegistwin-document-invoke": {
-          "Version": "2012-10-17",
-          "Statement": [
-            {
-              "Sid": "InvokeDocumentService",
-              "Effect": "Allow",
-              "Action": [
-                "lambda:InvokeFunction"
-              ],
-              "Resource": "arn:aws:lambda:${region}:${account}:function:${function}"
-            }
-          ]
-        }
-      }
+    "roles/storage.objectAdmin": {
+      "title": "Storage Object Admin",
+      "included_permissions": [
+        "storage.objects.get",
+        "storage.objects.list",
+        "storage.objects.create",
+        "storage.objects.delete",
+        "storage.objects.update"
+      ],
+      "custom": false
     },
-    "lab-analytics-role": {
-      "type": "IAM_ROLE",
-      "trust_policy": {
-        "Version": "2012-10-17",
-        "Statement": [
-          {
-            "Sid": "SameAccountDelegation",
-            "Effect": "Allow",
-            "Principal": {
-              "AWS": "arn:aws:iam::${account}:root"
-            },
-            "Action": "sts:AssumeRole"
-          }
-        ]
-      },
-      "inline_policies": {
-        "aegistwin-analytics-read": {
-          "Version": "2012-10-17",
-          "Statement": [
-            {
-              "Sid": "ReadCustomerRecords",
-              "Effect": "Allow",
-              "Action": [
-                "dynamodb:GetItem",
-                "dynamodb:Query"
-              ],
-              "Resource": "arn:aws:dynamodb:${region}:${account}:table/${table}"
-            }
-          ]
-        }
-      }
+    "roles/datastore.viewer": {
+      "title": "Cloud Datastore Viewer (Firestore read)",
+      "included_permissions": [
+        "datastore.entities.get",
+        "datastore.entities.list"
+      ],
+      "custom": false
     },
-    "lab-lambda-role": {
-      "type": "IAM_ROLE",
-      "trust_policy": {
-        "Version": "2012-10-17",
-        "Statement": [
-          {
-            "Sid": "LambdaServiceOnly",
-            "Effect": "Allow",
-            "Principal": {
-              "Service": "lambda.amazonaws.com"
-            },
-            "Action": "sts:AssumeRole"
-          }
-        ]
-      },
-      "inline_policies": {
-        "aegistwin-lambda-data": {
-          "Version": "2012-10-17",
-          "Statement": [
-            {
-              "Sid": "ReadDocuments",
-              "Effect": "Allow",
-              "Action": [
-                "s3:GetObject"
-              ],
-              "Resource": "arn:aws:s3:::${sensitive_bucket}/documents/*"
-            },
-            {
-              "Sid": "ReadCustomerRecords",
-              "Effect": "Allow",
-              "Action": [
-                "dynamodb:GetItem"
-              ],
-              "Resource": "arn:aws:dynamodb:${region}:${account}:table/${table}"
-            },
-            {
-              "Sid": "WriteOwnLogs",
-              "Effect": "Allow",
-              "Action": [
-                "logs:CreateLogStream",
-                "logs:PutLogEvents"
-              ],
-              "Resource": "arn:aws:logs:${region}:${account}:log-group:/aws/lambda/${function}:*"
-            }
-          ]
-        }
-      }
+    "roles/run.invoker": {
+      "title": "Cloud Run Invoker",
+      "included_permissions": [
+        "run.routes.invoke"
+      ],
+      "custom": false
+    },
+    "roles/iam.serviceAccountTokenCreator": {
+      "title": "Service Account Token Creator",
+      "included_permissions": [
+        "iam.serviceAccounts.get",
+        "iam.serviceAccounts.getAccessToken",
+        "iam.serviceAccounts.getOpenIdToken",
+        "iam.serviceAccounts.signBlob",
+        "iam.serviceAccounts.signJwt",
+        "iam.serviceAccounts.implicitDelegation"
+      ],
+      "custom": false
+    },
+    "roles/iam.serviceAccountOpenIdTokenCreator": {
+      "title": "Service Account OpenID Connect Identity Token Creator",
+      "included_permissions": [
+        "iam.serviceAccounts.get",
+        "iam.serviceAccounts.getOpenIdToken"
+      ],
+      "custom": false
+    },
+    "roles/iam.serviceAccountUser": {
+      "title": "Service Account User (actAs)",
+      "included_permissions": [
+        "iam.serviceAccounts.get",
+        "iam.serviceAccounts.actAs"
+      ],
+      "custom": false
+    },
+    "roles/logging.viewer": {
+      "title": "Logs Viewer",
+      "included_permissions": [
+        "logging.logEntries.list",
+        "logging.logs.list"
+      ],
+      "custom": false
+    },
+    "roles/pubsub.subscriber": {
+      "title": "Pub/Sub Subscriber",
+      "included_permissions": [
+        "pubsub.subscriptions.consume",
+        "pubsub.subscriptions.get"
+      ],
+      "custom": false
     }
   },
-  "approved_role_assumptions": [],
-  "containment_policy_prefix": "aegistwin-containment-",
-  "resource_policies": {
-    "aegis-sensitive-data": {
-      "Version": "2012-10-17",
-      "Statement": [
-        {
-          "Sid": "DenyInsecureTransport",
-          "Effect": "Deny",
-          "Principal": "*",
-          "Action": "s3:*",
-          "Resource": [
-            "arn:aws:s3:::${sensitive_bucket}",
-            "arn:aws:s3:::${sensitive_bucket}/*"
-          ],
-          "Condition": {
-            "Bool": {
-              "aws:SecureTransport": "false"
-            }
-          }
-        }
-      ]
+  "identities": {
+    "controller": {
+      "name": "${controller_sa_name}",
+      "email": "${controller_sa_email}",
+      "protected": true,
+      "description": "Authorized runtime controller and reset orchestrator (protected from scenario containment)."
     },
-    "aegis-report-assets": {
-      "Version": "2012-10-17",
-      "Statement": [
-        {
-          "Sid": "DenyInsecureTransport",
-          "Effect": "Deny",
-          "Principal": "*",
-          "Action": "s3:*",
-          "Resource": [
-            "arn:aws:s3:::${report_bucket}",
-            "arn:aws:s3:::${report_bucket}/*"
-          ],
-          "Condition": {
-            "Bool": {
-              "aws:SecureTransport": "false"
-            }
-          }
-        }
+    "reports": {
+      "name": "${reports_sa_name}",
+      "email": "${reports_sa_email}",
+      "protected": false,
+      "description": "Reporting identity authorized only to read non-sensitive reporting bucket assets at baseline."
+    },
+    "document": {
+      "name": "${document_sa_name}",
+      "email": "${document_sa_email}",
+      "protected": true,
+      "description": "Cloud Run document-processing service runtime identity (protected from direct scenario tampering)."
+    },
+    "analytics": {
+      "name": "${analytics_sa_name}",
+      "email": "${analytics_sa_email}",
+      "protected": false,
+      "description": "Limited analytics identity with Firestore viewer access and zero baseline impersonators."
+    },
+    "document-caller": {
+      "name": "${document_caller_sa_name}",
+      "email": "${document_caller_sa_email}",
+      "protected": false,
+      "description": "Legitimate Cloud Run invoker for the Document Service."
+    }
+  },
+  "project_iam_bindings": [
+    {
+      "role": "roles/datastore.viewer",
+      "members": [
+        "serviceAccount:${document_sa_email}",
+        "serviceAccount:${analytics_sa_email}"
       ]
     }
+  ],
+  "resource_iam_bindings": {
+    "report-bucket": [
+      {
+        "role": "roles/storage.objectViewer",
+        "members": [
+          "serviceAccount:${reports_sa_email}"
+        ]
+      }
+    ],
+    "sensitive-bucket": [
+      {
+        "role": "roles/storage.objectViewer",
+        "members": [
+          "serviceAccount:${document_sa_email}"
+        ]
+      }
+    ],
+    "document-service": [
+      {
+        "role": "roles/run.invoker",
+        "members": [
+          "serviceAccount:${document_caller_sa_email}"
+        ]
+      }
+    ]
+  },
+  "service_account_iam_bindings": {
+    "controller": [],
+    "reports": [],
+    "document": [],
+    "analytics": [],
+    "document-caller": []
+  },
+  "approved_containment_roles": {
+    "deny_prefix": "aegistwin-containment-"
   }
 }

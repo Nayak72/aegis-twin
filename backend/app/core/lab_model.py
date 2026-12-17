@@ -1,4 +1,4 @@
-"""Lab resource map, knowledge-base loading and policy template rendering."""
+"""GCP laboratory resource map, knowledge-base loader, and approved baseline builder."""
 from __future__ import annotations
 
 import copy
@@ -10,23 +10,31 @@ from pathlib import Path
 from typing import Any
 
 from ..config import DATA_DIR, REPO_ROOT
-from ..schemas import AccessKey, Environment, Identity, Policy, Resource, Service
+from ..schemas import (
+    Environment,
+    IamBinding,
+    IamCondition,
+    IamPolicy,
+    Identity,
+    Resource,
+    ResourceHierarchyNode,
+    RoleDefinition,
+    Service,
+)
 
 LAB_DIR = REPO_ROOT / "lab"
 
-IDENTITY_IDS = ["lab-reports-user", "lab-document-user", "lab-analytics-role", "lab-lambda-role"]
-RESOURCE_IDS = ["aegis-sensitive-data", "aegis-report-assets", "aegis-cloudtrail-logs", "aegis-customers", "aegis-document-service"]
-# Identities whose configuration remediation may change. The Lambda execution role is protected.
-REMEDIABLE_IDENTITIES = {"lab-reports-user", "lab-document-user", "lab-analytics-role"}
-# Application buckets whose bucket policy may be restored to the approved template (never the CloudTrail bucket).
-REMEDIABLE_RESOURCES = {"aegis-sensitive-data", "aegis-report-assets"}
+IDENTITY_IDS = ["controller", "reports", "document", "analytics", "document-caller"]
+RESOURCE_IDS = ["sensitive-bucket", "report-bucket", "firestore-db", "document-service"]
+PROTECTED_IDENTITIES = {"controller", "document"}
+REMEDIABLE_IDENTITIES = {"reports", "analytics", "document-caller"}
+REMEDIABLE_RESOURCES = {"sensitive-bucket", "report-bucket", "document-service"}
 
 RESOURCE_META = {
-    "aegis-sensitive-data": {"type": "S3_BUCKET", "criticality": 10, "critical": True},
-    "aegis-report-assets": {"type": "S3_BUCKET", "criticality": 3, "critical": False},
-    "aegis-cloudtrail-logs": {"type": "S3_BUCKET", "criticality": 9, "critical": False, "protected": True, "monitoring": True},
-    "aegis-customers": {"type": "DYNAMODB_TABLE", "criticality": 10, "critical": True},
-    "aegis-document-service": {"type": "LAMBDA_FUNCTION", "criticality": 6, "critical": False},
+    "sensitive-bucket": {"type": "GCS_BUCKET", "criticality": 10, "critical": True},
+    "report-bucket": {"type": "GCS_BUCKET", "criticality": 3, "critical": False},
+    "firestore-db": {"type": "FIRESTORE_DATABASE", "criticality": 10, "critical": True},
+    "document-service": {"type": "CLOUD_RUN_SERVICE", "criticality": 6, "critical": False},
 }
 
 
@@ -46,61 +54,99 @@ def load_json(name: str) -> Any:
 
 
 def knowledge(name: str) -> Any:
-    """Return a deep copy so callers never mutate the cached knowledge base."""
+    """Return a deep copy so callers never mutate cached knowledge files."""
     return copy.deepcopy(load_json(name))
+
+
+def principal_email(principal: str | None) -> str | None:
+    """Normalize serviceAccount:/user:/principal:// strings into an email identifier when present."""
+    if not principal:
+        return principal
+    p = str(principal).strip()
+    if p.startswith("serviceAccount:"):
+        return p[len("serviceAccount:"):]
+    if p.startswith("user:"):
+        return p[len("user:"):]
+    if p.startswith("principal://iam.googleapis.com/") and "/serviceAccounts/" in p:
+        return p.split("/serviceAccounts/", 1)[1]
+    return p
 
 
 @dataclass
 class LabMap:
-    """Maps logical lab ids to real names/ARNs (from fixture baseline or Terraform outputs)."""
-    account_id: str
+    """Maps logical lab IDs to concrete GCP project IDs, SA emails, and resource names."""
+
+    project_id: str
+    project_number: str
     region: str
     names: dict[str, str]
     operator_names: list[str] = field(default_factory=list)
-    # Exact IAM ARNs of the explicitly authorized operator identities (users or roles). Derived from operator_names in
-    # the lab account plus any configured AEGIS_AUTHORIZED_OPERATOR_ARNS; never extended with whatever STS returns.
-    operator_arns: set[str] = field(default_factory=set)
+    operator_principals: set[str] = field(default_factory=set)
 
-    def __post_init__(self):
-        if self.account_id:
-            self.operator_arns = set(self.operator_arns) | {f"arn:aws:iam::{self.account_id}:user/{n}" for n in self.operator_names if n}
+    def __post_init__(self) -> None:
+        self.operator_principals = {principal_email(p) for p in self.operator_principals if p}
 
-    def is_operator(self, actor_arn: str | None, actor_name: str | None = None, account_id: str | None = None) -> bool:
-        """Authorized operator recognition. ARN-based whenever an ARN is known (assumed-role session ARNs are reduced to
-        their role ARN); the IAM user-name fallback applies only to records that carry no ARN, in the lab account."""
-        if actor_arn:
-            return principal_arn(actor_arn) in self.operator_arns
-        if account_id and account_id != self.account_id:
+    def is_operator(
+        self,
+        actor_principal: str | None,
+        actor_name: str | None = None,
+        project_id: str | None = None,
+    ) -> bool:
+        if project_id and project_id != self.project_id:
             return False
+        email = principal_email(actor_principal)
+        controller = principal_email(self.names.get("controller"))
+        if email and (email in self.operator_principals or (controller and email == controller)):
+            return True
         return bool(actor_name and actor_name in self.operator_names)
 
-    def arn(self, logical: str) -> str:
-        n = self.names[logical]
+    def sa_email(self, logical: str) -> str:
+        val = self.names[logical]
+        if "@" in val:
+            return val
+        return f"{val}@{self.project_id}.iam.gserviceaccount.com"
+
+    def sa_short_name(self, logical: str) -> str:
+        return self.sa_email(logical).split("@", 1)[0]
+
+    def member(self, logical: str) -> str:
+        return f"serviceAccount:{self.sa_email(logical)}"
+
+    def full_resource_name(self, logical: str) -> str:
+        if logical in IDENTITY_IDS:
+            return f"projects/{self.project_id}/serviceAccounts/{self.sa_email(logical)}"
+        name = self.names[logical]
         meta = RESOURCE_META.get(logical)
-        if logical.endswith("-user"):
-            return f"arn:aws:iam::{self.account_id}:user/{n}"
-        if logical.endswith("-role"):
-            return f"arn:aws:iam::{self.account_id}:role/{n}"
-        if meta and meta["type"] == "S3_BUCKET":
-            return f"arn:aws:s3:::{n}"
-        if meta and meta["type"] == "DYNAMODB_TABLE":
-            return f"arn:aws:dynamodb:{self.region}:{self.account_id}:table/{n}"
-        if meta and meta["type"] == "LAMBDA_FUNCTION":
-            return f"arn:aws:lambda:{self.region}:{self.account_id}:function:{n}"
+        if not meta:
+            raise KeyError(logical)
+        if meta["type"] == "GCS_BUCKET":
+            return f"//storage.googleapis.com/projects/_/buckets/{name}"
+        if meta["type"] == "FIRESTORE_DATABASE":
+            return f"//firestore.googleapis.com/projects/{self.project_id}/databases/{name}"
+        if meta["type"] == "CLOUD_RUN_SERVICE":
+            return f"//run.googleapis.com/projects/{self.project_id}/locations/{self.region}/services/{name}"
         raise KeyError(logical)
 
     def placeholders(self) -> dict[str, str]:
         return {
-            "account": self.account_id,
+            "project_id": self.project_id,
+            "project_number": self.project_number,
             "region": self.region,
-            "reports_user": self.names["lab-reports-user"],
-            "document_user": self.names["lab-document-user"],
-            "analytics_role": self.names["lab-analytics-role"],
-            "lambda_role": self.names["lab-lambda-role"],
-            "sensitive_bucket": self.names["aegis-sensitive-data"],
-            "report_bucket": self.names["aegis-report-assets"],
-            "table": self.names["aegis-customers"],
-            "function": self.names["aegis-document-service"],
+            "controller_sa_name": self.sa_short_name("controller"),
+            "controller_sa_email": self.sa_email("controller"),
+            "reports_sa_name": self.sa_short_name("reports"),
+            "reports_sa_email": self.sa_email("reports"),
+            "document_sa_name": self.sa_short_name("document"),
+            "document_sa_email": self.sa_email("document"),
+            "analytics_sa_name": self.sa_short_name("analytics"),
+            "analytics_sa_email": self.sa_email("analytics"),
+            "document_caller_sa_name": self.sa_short_name("document-caller"),
+            "document_caller_sa_email": self.sa_email("document-caller"),
+            "sensitive_bucket": self.names["sensitive-bucket"],
+            "report_bucket": self.names["report-bucket"],
+            "firestore_db": self.names.get("firestore-db", "(default)"),
+            "document_service": self.names["document-service"],
+            "document_service_url": self.names.get("document-service-url", f"https://{self.names['document-service']}-{self.region}.run.app"),
         }
 
     def render(self, template: Any) -> Any:
@@ -108,115 +154,250 @@ class LabMap:
         for key, value in self.placeholders().items():
             text = text.replace("${" + key + "}", value)
         if "${" in text:
-            raise ValueError("unrendered placeholder in policy template")
+            raise ValueError("unrendered placeholder in GCP policy template")
         return json.loads(text)
 
     def logical_for_name(self, name: str) -> str | None:
+        clean = principal_email(name)
         for logical, real in self.names.items():
-            if real == name:
+            if real == name or real == clean:
+                return logical
+            if logical in IDENTITY_IDS and (self.sa_email(logical) == clean or self.sa_short_name(logical) == clean):
                 return logical
         return None
 
-    def logical_for_arn(self, arn: str) -> str | None:
-        """Resolve a resource/identity ARN (or object ARN) to a logical lab id."""
-        if not arn:
+    def logical_for_resource_name(self, res_name: str) -> str | None:
+        if not res_name:
             return None
-        for logical in self.names:
+        s = res_name.strip()
+        for logical in IDENTITY_IDS + RESOURCE_IDS:
+            if logical not in self.names and logical != "firestore-db":
+                continue
             try:
-                base = self.arn(logical)
+                full = self.full_resource_name(logical)
             except KeyError:
                 continue
-            if arn == base or arn.startswith(base + "/") or arn.startswith(base + ":"):
+            real = self.names.get(logical, "")
+            if (
+                s == full
+                or s.startswith(full + "/")
+                or s == f"projects/_/buckets/{real}"
+                or s.startswith(f"projects/_/buckets/{real}/objects/")
+                or s == f"gs://{real}"
+                or s.startswith(f"gs://{real}/")
+                or (logical == "firestore-db" and f"/databases/{real}" in s)
+                or (logical == "document-service" and f"/services/{real}" in s)
+            ):
+                return logical
+            if logical in IDENTITY_IDS and self.sa_email(logical) in s:
                 return logical
         return None
-
-
-def principal_arn(arn: str | None) -> str | None:
-    """Normalize a caller ARN to the IAM principal it acts as.
-
-    arn:aws:sts::<acct>:assumed-role/<role>/<session> -> arn:aws:iam::<acct>:role/<role>; IAM user/role ARNs are returned
-    unchanged (any IAM path is kept, so matching stays exact)."""
-    if not arn:
-        return arn
-    parts = arn.split(":", 5)
-    if len(parts) == 6 and parts[2] == "sts" and parts[5].startswith("assumed-role/"):
-        role = parts[5].split("/")[1]
-        return f"arn:aws:iam::{parts[4]}:role/{role}"
-    return arn
 
 
 def fixture_lab_map(fixture_dir: Path) -> LabMap:
     data = json.loads((fixture_dir / "baseline.json").read_text(encoding="utf-8"))
     lab = data["lab"]
-    return LabMap(lab["account_id"], lab["region"], lab["names"], lab.get("operator_names", []))
+    return LabMap(
+        project_id=lab["project_id"],
+        project_number=str(lab.get("project_number", "100000000001")),
+        region=lab.get("region", "us-central1"),
+        names=lab["names"],
+        operator_names=lab.get("operator_names", ["aegistwin-lab-operator", "aegistwin-provisioner"]),
+        operator_principals=set(lab.get("operator_principals", [])),
+    )
 
 
-def aws_lab_map(settings) -> LabMap:
-    ops = [n for n in [settings.operator_user_name, "aegistwin-provisioner"] if n]
-    extra = {a for a in getattr(settings, "authorized_operator_arns", []) or [] if a}
-    return LabMap(settings.allowed_account_id, settings.aws_region, dict(settings.aws_names), ops, extra)
+def gcp_lab_map(settings) -> LabMap:
+    names = {
+        "controller": settings.controller_service_account,
+        "reports": settings.reports_service_account,
+        "document": settings.document_service_account,
+        "analytics": settings.analytics_service_account,
+        "document-caller": settings.document_caller_service_account,
+        "sensitive-bucket": settings.sensitive_bucket,
+        "report-bucket": settings.report_bucket,
+        "firestore-db": settings.firestore_database or "(default)",
+        "document-service": settings.document_service,
+        "document-service-url": settings.document_service_url,
+        "logging-sink": settings.logging_sink,
+        "pubsub-topic": settings.pubsub_topic,
+        "pubsub-subscription": settings.pubsub_subscription,
+    }
+    names = {k: v for k, v in names.items() if v}
+    names.update({k: v for k, v in (settings.gcp_names or {}).items() if v})
+    names.setdefault("firestore-db", settings.firestore_database or "(default)")
+    ops = [n for n in ("aegistwin-lab-operator", "aegistwin-provisioner") if n]
+    principals = {p for p in (settings.authorized_operator_principals or []) if p}
+    if settings.controller_service_account:
+        principals.add(settings.controller_service_account)
+    return LabMap(
+        project_id=settings.gcp_project_id,
+        project_number=str(settings.gcp_project_number),
+        region=settings.gcp_region,
+        names=names,
+        operator_names=ops,
+        operator_principals=principals,
+    )
 
 
 def services() -> list[Service]:
     return [Service(**s) for s in knowledge("dependencies.json")["services"]]
 
 
-def approved_policies(lab: LabMap, logical: str) -> dict[str, dict]:
-    ident = knowledge("baseline_permissions.json")["identities"].get(logical, {})
-    return {name: lab.render(doc) for name, doc in ident.get("inline_policies", {}).items()}
+def builtin_role_definitions() -> dict[str, RoleDefinition]:
+    raw = knowledge("baseline_permissions.json").get("roles", {})
+    return {
+        role_name: RoleDefinition(
+            name=role_name,
+            title=spec.get("title", role_name),
+            included_permissions=list(spec.get("included_permissions", [])),
+            custom=bool(spec.get("custom", False)),
+        )
+        for role_name, spec in raw.items()
+    }
 
 
-def approved_trust(lab: LabMap, logical: str) -> dict | None:
-    ident = knowledge("baseline_permissions.json")["identities"].get(logical, {})
-    return lab.render(ident["trust_policy"]) if "trust_policy" in ident else None
+def _to_bindings(raw_list: list[dict]) -> list[IamBinding]:
+    out = []
+    for item in raw_list:
+        cond = IamCondition(**item["condition"]) if item.get("condition") else None
+        out.append(IamBinding(role=item["role"], members=sorted(set(item.get("members", []))), condition=cond))
+    return out
 
 
-def approved_resource_policy(lab: LabMap, logical: str) -> dict | None:
-    doc = knowledge("baseline_permissions.json").get("resource_policies", {}).get(logical)
-    return lab.render(doc) if doc else None
+def approved_project_bindings(lab: LabMap) -> list[IamBinding]:
+    raw = knowledge("baseline_permissions.json").get("project_iam_bindings", [])
+    return _to_bindings(lab.render(raw))
+
+
+def approved_resource_bindings(lab: LabMap, logical: str) -> list[IamBinding]:
+    raw = knowledge("baseline_permissions.json").get("resource_iam_bindings", {}).get(logical, [])
+    return _to_bindings(lab.render(raw))
+
+
+def approved_sa_bindings(lab: LabMap, logical: str) -> list[IamBinding]:
+    raw = knowledge("baseline_permissions.json").get("service_account_iam_bindings", {}).get(logical, [])
+    return _to_bindings(lab.render(raw))
 
 
 def containment_prefix() -> str:
-    return knowledge("baseline_permissions.json")["containment_policy_prefix"]
+    return knowledge("baseline_permissions.json")["approved_containment_roles"]["deny_prefix"]
 
 
 def sample_data() -> dict:
     return json.loads((LAB_DIR / "sample_data.json").read_text(encoding="utf-8"))
 
 
-def build_baseline_environment(lab: LabMap, designated_keys: dict[str, str], mode: str = "fixture") -> Environment:
-    """Render the approved baseline as a normalized environment (used for fixtures and reset targets)."""
-    tags = {"aegistwin": "lab"}
+def build_baseline_environment(lab: LabMap, mode: str = "fixture") -> Environment:
+    """Render the approved GCP least-privilege baseline as an Environment model."""
+    labels = {"aegistwin": "lab", "managed-by": "aegistwin"}
     data = sample_data()
-    identities = []
+    base_spec = knowledge("baseline_permissions.json")
+    ident_meta = base_spec.get("identities", {})
+
+    identities: list[Identity] = []
     for logical in IDENTITY_IDS:
-        kind = "IAM_USER" if logical.endswith("-user") else "IAM_ROLE"
-        keys = []
-        if kind == "IAM_USER" and designated_keys.get(logical):
-            keys = [AccessKey(access_key_id=designated_keys[logical], status="Active", designated=True)]
-        identities.append(Identity(
-            id=logical, name=lab.names[logical], type=kind, arn=lab.arn(logical),
-            policies=[Policy(name=n, document=d) for n, d in approved_policies(lab, logical).items()],
-            trust_policy=approved_trust(lab, logical), access_keys=keys,
-            protected=logical == "lab-lambda-role", tags=tags,
-        ))
-    resources = []
+        spec = lab.render(ident_meta.get(logical, {}))
+        sa_bindings = approved_sa_bindings(lab, logical)
+        identities.append(
+            Identity(
+                id=logical,
+                name=lab.sa_short_name(logical),
+                email=lab.sa_email(logical),
+                unique_id=f"10{abs(hash(logical)) % 10**17:017d}",
+                type="SERVICE_ACCOUNT",
+                resource_name=lab.full_resource_name(logical),
+                disabled=False,
+                iam_policy=IamPolicy(version=3, etag=f"baseline-sa-{logical}", bindings=sa_bindings),
+                protected=logical in PROTECTED_IDENTITIES,
+                labels=dict(labels),
+                description=spec.get("description", ""),
+            )
+        )
+
+    resources: list[Resource] = []
     for logical in RESOURCE_IDS:
         meta = RESOURCE_META[logical]
-        r = Resource(id=logical, name=lab.names[logical], type=meta["type"], arn=lab.arn(logical),
-                     criticality=meta["criticality"], critical=meta["critical"],
-                     protected=meta.get("protected", False), monitoring=meta.get("monitoring", False), tags=tags)
-        if logical == "aegis-sensitive-data":
-            r.objects = sorted(data["sensitive_documents"].keys())
-        elif logical == "aegis-report-assets":
-            r.objects = sorted(data["report_files"].keys())
-        elif logical == "aegis-document-service":
-            r.execution_role = "lab-lambda-role"
+        res_bindings = approved_resource_bindings(lab, logical)
+        r = Resource(
+            id=logical,
+            name=lab.names.get(logical, "(default)"),
+            type=meta["type"],
+            resource_name=lab.full_resource_name(logical),
+            project_id=lab.project_id,
+            location=lab.region,
+            parent=f"projects/{lab.project_id}",
+            criticality=meta["criticality"],
+            critical=meta["critical"],
+            protected=meta.get("protected", False),
+            monitoring=False,
+            iam_policy=IamPolicy(version=3, etag=f"baseline-res-{logical}", bindings=res_bindings)
+            if logical != "firestore-db"
+            else None,
+            labels=dict(labels),
+            tags={"aegistwin_lab": "true", "resource_role": logical},
+        )
+        if logical == "sensitive-bucket":
+            r.objects = sorted(data.get("sensitive_documents", {}).keys())
+            r.uniform_bucket_level_access = True
+            r.public_access_prevention = "enforced"
+        elif logical == "report-bucket":
+            r.objects = sorted(data.get("report_files", {}).keys())
+            r.uniform_bucket_level_access = True
+            r.public_access_prevention = "enforced"
+        elif logical == "firestore-db":
+            r.collections = ["customers"]
+        elif logical == "document-service":
+            r.runtime_service_account = "document"
+            r.service_url = lab.placeholders()["document_service_url"]
+            r.ingress = "INGRESS_TRAFFIC_ALL"
+            r.invoker_iam_checked = True
             r.returns_data_from = [
-                {"resource": "aegis-sensitive-data", "action": "s3:GetObject", "object_prefix": "documents/"},
-                {"resource": "aegis-customers", "action": "dynamodb:GetItem"},
+                {"resource": "sensitive-bucket", "permission": "storage.objects.get", "object_prefix": "documents/"},
+                {"resource": "firestore-db", "permission": "datastore.entities.get", "collection": "customers"},
             ]
-        r.resource_policy = approved_resource_policy(lab, logical)
         resources.append(r)
-    return Environment(mode=mode, account_id=lab.account_id, region=lab.region, identities=identities,
-                       resources=resources, services=services())
+
+    project_policy = IamPolicy(
+        version=3,
+        etag="baseline-project",
+        bindings=approved_project_bindings(lab),
+    )
+    hierarchy = [
+        ResourceHierarchyNode(
+            level_type="project",
+            resource_name=f"projects/{lab.project_id}",
+            display_name=lab.project_id,
+            iam_policy=project_policy,
+            deny_policies=[],
+            iam_readable=True,
+            deny_readable=True,
+            ancestry_complete=True,
+        )
+    ]
+    env_id = "fixture:local" if mode == "fixture" else f"gcp:{lab.project_id}:{lab.project_number}:{lab.region}"
+    return Environment(
+        provider="gcp",
+        mode="fixture" if mode == "fixture" else "gcp",
+        environment_id=env_id,
+        project_id=lab.project_id,
+        project_number=lab.project_number,
+        region=lab.region,
+        organization_id=None,
+        ancestry_status="standalone_no_org",
+        discovery_status="complete",
+        discovery_complete=True,
+        identities=identities,
+        resources=resources,
+        services=services(),
+        services_running=True,
+        project_iam_policy=project_policy,
+        role_definitions=builtin_role_definitions(),
+        hierarchy=hierarchy,
+        deny_policies=[],
+        pab_policies=[],
+        org_policies=[],
+        audit_config={"data_access_enabled": True, "services": ["storage.googleapis.com", "iamcredentials.googleapis.com", "run.googleapis.com", "firestore.googleapis.com"]},
+        monitoring_health={"status": "healthy" if mode == "fixture" else "unverified"},
+        guardrail_visibility="standalone_no_org",
+    )

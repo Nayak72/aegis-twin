@@ -5,7 +5,7 @@ import sqlite3
 
 import pytest
 
-IDS = ["excessive_s3_access", "risky_role_assumption", "unauthorized_lambda_permission", "abnormal_data_collection"]
+IDS = ["excessive_storage_access", "risky_service_account_impersonation", "unauthorized_cloud_run_invocation", "abnormal_data_collection"]
 
 
 def flow(client, sid, *, execute=True, verify=True):
@@ -77,7 +77,7 @@ def test_migration_backs_up_and_adds_columns(tmp_path):
                 "affected_identity VARCHAR(128), severity VARCHAR(16), severity_score INTEGER, status VARCHAR(32), "
                 "evidence_json TEXT, mitre_json TEXT, analysis_json TEXT, mode VARCHAR(16), detected_at DATETIME, updated_at DATETIME)")
     now = "2026-01-01 00:00:00"
-    con.execute("INSERT INTO incidents VALUES (1,'S1','excessive_s3_access','lab-reports-user','High',70,'VERIFIED','{}','[]',"
+    con.execute("INSERT INTO incidents VALUES (1,'S1','excessive_storage_access','lab-reports-user','High',70,'VERIFIED','{}','[]',"
                 "'{\"stage_times\": {\"DETECTED\": 1, \"VERIFIED\": 2}}','fixture',?,?)", (now, now))
     con.execute("INSERT INTO incidents VALUES (2,'?',NULL,'lab-reports-user','Low',10,'DETECTED','{}','[]','{}','fixture',?,?)", (now, now))
     con.commit()
@@ -94,14 +94,14 @@ def test_migration_backs_up_and_adds_columns(tmp_path):
     assert out["migrated_incidents"] == [1] and out["unclassified_incidents"] == [2]
     con = sqlite3.connect(db)
     assert con.execute("SELECT run_id, scenario_id, archived, status FROM scenario_runs").fetchall() == \
-        [("legacy-1", "excessive_s3_access", 1, "VERIFIED")]
+        [("legacy-1", "excessive_storage_access", 1, "VERIFIED")]
     assert con.execute("SELECT count(*) FROM incidents").fetchone()[0] == 2  # nothing deleted
     assert migrate_legacy(_RT()) == {"skipped": True}
 
 
 # ---------------------------------------------------------------------------------------------- 3. state machine
 def test_unexecuted_workspace_has_null_runtime_fields(client):
-    w = client.get("/api/scenarios/excessive_s3_access/workspace").json()
+    w = client.get("/api/scenarios/excessive_storage_access/workspace").json()
     assert w["status"] == "READY" and w["run"] is None
     assert w["incident"] is None and w["verification"] is None and w["simulation"] is None
 
@@ -138,8 +138,8 @@ def test_single_active_scenario_and_baseline_restored_between_runs(client):
     clean = client.get(f"/api/scenarios/{IDS[0]}/graph?stage=baseline").json()  # derived from current - S2 policy removed
     assert base["counts"]["edges"] == clean["counts"]["edges"]
     rt = get_runtime()
-    remaining = [o.policy_name for o in reset_ops(rt.environment(fresh=True), rt.lab, True)]
-    assert all("s3" not in (p or "").lower() for p in remaining)  # S1 permission did not leak into S2
+    remaining = reset_ops(rt.environment(fresh=True), rt.lab, True)
+    assert all(not (o.target == "sensitive-bucket" and o.member == rt.lab.member("reports")) for o in remaining)
 
 
 # ---------------------------------------------------------------------------------------------- 5. graph endpoint
@@ -158,7 +158,7 @@ def test_graph_stages_and_unavailable_banners(client):
     assert stale["available"] is False
 
 
-@pytest.mark.parametrize("sid,before,after", [(IDS[0], 15, 14), (IDS[1], 17, 15), (IDS[2], 15, 14), (IDS[3], 14, 13)])
+@pytest.mark.parametrize("sid,before,after", [(IDS[0], 15, 14), (IDS[1], 17, 14), (IDS[2], 15, 14), (IDS[3], 14, 13)])
 def test_recommended_strategy_edge_deltas(client, sid, before, after):
     st = flow(client, sid, execute=False)["strategies"]
     rec = next(r for r in st["strategy_results"] if r["strategy_id"] == st["recommendation"]["strategy_id"])
@@ -218,7 +218,7 @@ def test_revision_covers_authorization_state_only(fixture_env):
     from datetime import datetime, timezone
 
     from app.core.changes import environment_revision
-    from app.schemas import Policy
+    from app.schemas import DenyPolicy, IamBinding
 
     env, _ = fixture_env
     r0 = environment_revision(env)
@@ -226,10 +226,10 @@ def test_revision_covers_authorization_state_only(fixture_env):
     e.discovered_at = datetime(2030, 1, 1, tzinfo=timezone.utc)
     e.identities[0].last_used = datetime(2030, 1, 1, tzinfo=timezone.utc)
     assert environment_revision(e) == r0
-    for mutate in (lambda x: x.identities[0].tags.update(team="x"), lambda x: x.resources[0].tags.update(exposure="public"),
+    for mutate in (lambda x: x.identities[0].labels.update(team="x"), lambda x: x.resources[0].tags.update(exposure="public"),
                    lambda x: setattr(x.services[0], "criticality", 99),
-                   lambda x: x.scps.append(Policy(name="deny-all", document={"Statement": []})),
-                   lambda x: setattr(x.identities[0], "permissions_boundary", Policy(name="pb", document={"Statement": []}))):
+                   lambda x: x.deny_policies.append(DenyPolicy(name="deny-all", attachment_point=f"projects/{x.project_id}")),
+                   lambda x: x.project_iam_policy.bindings.append(IamBinding(role="roles/run.invoker", members=["user:test@example.com"]))):
         e = env.model_copy(deep=True)
         mutate(e)
         assert environment_revision(e) != r0

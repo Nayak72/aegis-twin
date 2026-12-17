@@ -1,5 +1,5 @@
 const REASONS = {
-  active_aws_run_required: 'This is not the active AWS run.',
+  active_gcp_run_required: 'This is not the active GCP run.',
   complete_activity_required: 'Controlled activity is incomplete or its outcome was not recorded.',
   activity_request_ids_required: 'Controlled activity request IDs are missing or invalid.',
   detection_pending: 'Waiting for a detection to be attributed to this run.',

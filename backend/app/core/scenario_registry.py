@@ -1,12 +1,37 @@
-"""Scenario registry: the four canonical scenarios, loaded and validated once. Sole source of truth for the UI."""
+"""Scenario registry: the four canonical GCP scenarios, loaded and validated once."""
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
-CANONICAL_IDS = ("excessive_s3_access", "risky_role_assumption", "unauthorized_lambda_permission", "abnormal_data_collection")
-REQUIRED_FIELDS = ("id", "number", "title", "description", "affected_identity", "critical_targets", "expected_result",
-                   "setup_operations", "events_file", "aws_activity")
+CANONICAL_IDS = (
+    "excessive_storage_access",
+    "risky_service_account_impersonation",
+    "unauthorized_cloud_run_invocation",
+    "abnormal_data_collection",
+)
+
+LEGACY_SCENARIO_ID_MAP = {
+    "excessive_s3_access": "excessive_storage_access",
+    "risky_role_assumption": "risky_service_account_impersonation",
+    "unauthorized_lambda_permission": "unauthorized_cloud_run_invocation",
+    "abnormal_data_collection": "abnormal_data_collection",
+}
+
+REQUIRED_FIELDS = (
+    "id",
+    "number",
+    "title",
+    "description",
+    "affected_identity",
+    "critical_targets",
+    "expected_result",
+    "setup_operations",
+    "events_file",
+    "controlled_activity",
+    "expected_evidence_categories",
+    "reset_requirements",
+)
 
 
 class RegistryError(RuntimeError):
@@ -25,7 +50,7 @@ class ScenarioRegistry:
         found.sort(key=lambda s: s["number"])
         ids = tuple(s["id"] for s in found)
         if len(found) != 4 or ids != CANONICAL_IDS:
-            raise RegistryError(f"expected exactly the 4 canonical scenarios {CANONICAL_IDS} in order, found {ids}")
+            raise RegistryError(f"expected exactly the 4 canonical GCP scenarios {CANONICAL_IDS} in order, found {ids}")
         if [s["number"] for s in found] != [1, 2, 3, 4]:
             raise RegistryError("scenario numbers must be 1..4")
         self._by_id = {s["id"]: s for s in found}
@@ -36,6 +61,11 @@ class ScenarioRegistry:
 
     def get(self, scenario_id: str) -> dict | None:
         return self._by_id.get(scenario_id)
+
+    def resolve_legacy(self, scenario_id: str | None) -> str | None:
+        if not scenario_id:
+            return None
+        return LEGACY_SCENARIO_ID_MAP.get(scenario_id, scenario_id)
 
     def all(self) -> list[dict]:
         return [self._by_id[i] for i in CANONICAL_IDS]

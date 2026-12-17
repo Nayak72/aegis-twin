@@ -19,12 +19,12 @@ describe('strategy mismatch (test 8)', () => {
 
 describe('canonical comparison layout (test 9)', () => {
   it('places shared nodes identically regardless of which snapshot they came from', () => {
-    const before = { nodes: [node('u', 'IAM_USER'), node('r', 'IAM_ROLE'), node('b', 'S3_BUCKET')] }
-    const afterA = { nodes: [node('u', 'IAM_USER'), node('b', 'S3_BUCKET')] }
-    const afterB = { nodes: [node('u', 'IAM_USER'), node('s', 'ROLE_SESSION'), node('b', 'S3_BUCKET')] }
+    const before = { nodes: [node('u', 'SERVICE_ACCOUNT'), node('s', 'IMPERSONATION_SESSION'), node('b', 'GCS_BUCKET')] }
+    const afterA = { nodes: [node('u', 'SERVICE_ACCOUNT'), node('b', 'GCS_BUCKET')] }
+    const afterB = { nodes: [node('u', 'SERVICE_ACCOUNT'), node('s', 'IMPERSONATION_SESSION'), node('b', 'GCS_BUCKET')] }
     const all = canonicalPositions([before, afterA, afterB])
     expect(canonicalPositions([before, afterB, afterA])).toEqual(all) // order-independent
-    for (const id of ['u', 'r', 'b']) expect(all[id]).toBeDefined()
+    for (const id of ['u', 's', 'b']) expect(all[id]).toBeDefined()
     // switching strategy (A -> B) does not move the before graph's nodes: one map for the whole simulation
     expect(all.u).toEqual(canonicalPositions([before, afterA, afterB]).u)
   })

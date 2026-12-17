@@ -4,28 +4,39 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app.config import Settings  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def _isolate_from_real_aws(monkeypatch, tmp_path):
-    """Tests must never see the developer's AWS profiles, credentials or .env AWS settings."""
-    for var in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+def _isolate_from_real_cloud(monkeypatch, tmp_path):
+    """Tests must never see developer ADC/gcloud credentials or real GCP projects."""
+    for var in (
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_CLOUD_PROJECT",
+        "GCLOUD_PROJECT",
+        "CLOUDSDK_CORE_PROJECT",
+        "GCP_PROJECT_ID",
+        "GCP_PROJECT_NUMBER",
+    ):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no-aws-config"))
-    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-aws-credentials"))
-    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(tmp_path / "no-adc.json"))
     # Legacy suites drive the internal incident engine directly with replayed (scenario-less) incidents.
     monkeypatch.setenv("AEGIS_LEGACY_INCIDENT_WORKFLOW", "true")
 
 
 @pytest.fixture
 def settings(tmp_path):
-    return Settings(mode="fixture", database_url=f"sqlite:///{(tmp_path / 'test.db').as_posix()}",
-                    runtime_dir=tmp_path / "runtime", snapshot_dir=tmp_path / "snapshots", report_dir=tmp_path / "reports",
-                    fixture_dir=ROOT / "data" / "fixtures")
+    return Settings(
+        mode="fixture",
+        database_url=f"sqlite:///{(tmp_path / 'test.db').as_posix()}",
+        runtime_dir=tmp_path / "runtime",
+        snapshot_dir=tmp_path / "snapshots",
+        report_dir=tmp_path / "reports",
+        fixture_dir=ROOT / "data" / "fixtures",
+    )
 
 
 @pytest.fixture
@@ -69,8 +80,16 @@ def run_full_workflow(client, scenario_id, approver="tester"):
     assert v.status_code == 200, v.text
     rep = client.get(f"/api/incidents/{iid}/report")
     assert rep.status_code == 200
-    return {"incident_id": iid, "run": run, "analysis": a.json(), "simulation": s, "approval": ap, "execution": ex.json(),
-            "verification": v.json(), "report": rep.json()}
+    return {
+        "incident_id": iid,
+        "run": run,
+        "analysis": a.json(),
+        "simulation": s,
+        "approval": ap,
+        "execution": ex.json(),
+        "verification": v.json(),
+        "report": rep.json(),
+    }
 
 
 def reset_lab(client):

@@ -3,7 +3,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useApi } from '../hooks/usePolling'
 
-const SCENARIOS = [1, 2, 3, 4].map((i) => ({ id: ['excessive_s3_access', 'risky_role_assumption', 'unauthorized_lambda_permission', 'abnormal_data_collection'][i - 1],
+const SCENARIOS = [1, 2, 3, 4].map((i) => ({ id: ['excessive_storage_access', 'risky_service_account_impersonation', 'unauthorized_cloud_run_invocation', 'abnormal_data_collection'][i - 1],
   number: i, title: `Scenario ${i}`, status: 'READY', active: false, description: '', affected_identity: 'u', critical_targets: [], setup_operation_count: 0, expected_result: '' }))
 
 vi.mock('../api/client', () => {
@@ -54,7 +54,7 @@ describe('AppContext + ScenarioSelector', () => {
     expect(localStorage.getItem('aegis.incident')).toBeNull()
     expect(localStorage.getItem('aegis.strategy')).toBeNull()
     const trigger = await screen.findByRole('button', { name: /^Scenario:/ })
-    await waitFor(() => expect(trigger).toHaveAccessibleName(/Excessive S3 access/))
+    await waitFor(() => expect(trigger).toHaveAccessibleName(/Excessive Cloud Storage access/))
     await act(async () => { trigger.click() })
     const options = await screen.findAllByRole('option')
     expect(options).toHaveLength(4)

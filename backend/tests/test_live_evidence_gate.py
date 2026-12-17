@@ -9,26 +9,26 @@ from app.models import EventRow, IncidentRow, ScenarioRunRow, utcnow
 from app.services.live_evidence_gate import readiness
 
 
-def completed_activity(*request_ids, source="s3.amazonaws.com", event_name="GetObject", actor="lab-user"):
+def completed_activity(*request_ids, source="storage.googleapis.com", event_name="storage.objects.get", actor="lab-user"):
     return json.dumps({"activity_status": "EXECUTED", "activity_requests": [
         {"step": "test", "outcome": "ALLOWED", "request_id": request_id, "event_source": source,
          "event_name": event_name, "actor_identity": actor} for request_id in request_ids]})
 
 
-def test_requires_active_matching_aws_run_and_live_support(client):
+def test_requires_active_matching_gcp_run_and_live_support(client):
     now = utcnow()
-    scenario, run_id = "excessive_s3_access", "gate-test"
-    assert readiness(scenario, run_id)["reason"] == "active_aws_run_required"
+    scenario, run_id = "excessive_storage_access", "gate-test"
+    assert readiness(scenario, run_id)["reason"] == "active_gcp_run_required"
     with session_scope() as db:
         incident = IncidentRow(title="test", scenario_id=scenario, run_id=run_id, affected_identity="lab-user",
-                               severity="HIGH", severity_score=80, status="DETECTED", mode="aws", detected_at=now,
+                               severity="HIGH", severity_score=80, status="DETECTED", mode="gcp", detected_at=now,
                                evidence_json=json.dumps({"scenario_id": scenario, "supporting_event_ids": ["event-1"]}), mitre_json="[]")
         db.add(incident)
         db.flush()
         db.add(ScenarioRunRow(run_id=run_id, scenario_id=scenario, status="DETECTED", active=True, archived=False,
-                              mode="aws", incident_id=incident.id, details_json=completed_activity("req-1")))
+                              mode="gcp", incident_id=incident.id, details_json=completed_activity("req-1")))
         db.add(EventRow(event_id="event-1", run_id=run_id, scenario_id=scenario, event_time=now, received_at=now,
-                        event_source="s3.amazonaws.com", event_name="GetObject", actor_identity="lab-user", outcome="success",
+                        event_source="storage.googleapis.com", event_name="storage.objects.get", actor_identity="lab-user", outcome="success",
                         normalized_data_json='{"request_id":"req-1"}', data_source="replay"))
     assert readiness(scenario, run_id)["reason"] == "live_attributed_support_required"
     with session_scope() as db:
@@ -45,7 +45,7 @@ def test_requires_active_matching_aws_run_and_live_support(client):
     assert readiness(scenario, run_id)["reason"] == "live_attributed_support_required"
     with session_scope() as db:
         db.query(ScenarioRunRow).filter_by(run_id=run_id).one().active = False
-    assert readiness(scenario, run_id)["reason"] == "active_aws_run_required"
+    assert readiness(scenario, run_id)["reason"] == "active_gcp_run_required"
 
 
 @pytest.mark.parametrize("evidence", ["invalid-json", "[]", "{}", '{"supporting_event_ids": []}',
@@ -53,22 +53,22 @@ def test_requires_active_matching_aws_run_and_live_support(client):
 def test_rejects_missing_or_malformed_support(client, evidence):
     now = utcnow()
     with session_scope() as db:
-        incident = IncidentRow(title="test", scenario_id="excessive_s3_access", run_id="gate-malformed",
+        incident = IncidentRow(title="test", scenario_id="excessive_storage_access", run_id="gate-malformed",
                                affected_identity="lab-user", severity="HIGH", severity_score=80, status="DETECTED",
-                               mode="aws", detected_at=now, evidence_json=evidence, mitre_json="[]")
+                               mode="gcp", detected_at=now, evidence_json=evidence, mitre_json="[]")
         db.add(incident)
         db.flush()
-        db.add(ScenarioRunRow(run_id="gate-malformed", scenario_id="excessive_s3_access", status="DETECTED",
-                              active=True, archived=False, mode="aws", incident_id=incident.id,
+        db.add(ScenarioRunRow(run_id="gate-malformed", scenario_id="excessive_storage_access", status="DETECTED",
+                              active=True, archived=False, mode="gcp", incident_id=incident.id,
                               details_json=completed_activity("req-1")))
-    assert readiness("excessive_s3_access", "gate-malformed")["reason"] == "supporting_event_ids_required"
+    assert readiness("excessive_storage_access", "gate-malformed")["reason"] == "supporting_event_ids_required"
 
 
 def test_all_same_identity_followup_detections_require_live_attributed_evidence(client):
     now = utcnow()
-    scenario, run_id = "risky_role_assumption", "gate-followup"
+    scenario, run_id = "risky_service_account_impersonation", "gate-followup"
     with session_scope() as db:
-        def incident(identity, event, mode="aws", scenario_id=scenario):
+        def incident(identity, event, mode="gcp", scenario_id=scenario):
             row = IncidentRow(title="test", scenario_id=scenario_id, run_id=run_id, affected_identity=identity,
                               severity="HIGH", severity_score=80, status="DETECTED", mode=mode, detected_at=now,
                               evidence_json=json.dumps({"scenario_id": scenario_id, "supporting_event_ids": [event]}), mitre_json="[]")
@@ -79,11 +79,11 @@ def test_all_same_identity_followup_detections_require_live_attributed_evidence(
         incident("lab-reports-user", "followup")
         incident("different-identity", "not-in-context", mode="fixture")
         db.add(ScenarioRunRow(run_id=run_id, scenario_id=scenario, status="DETECTED", active=True, archived=False,
-                              mode="aws", incident_id=primary.id, details_json=completed_activity("req-primary", "req-followup",
-                                  source="sts.amazonaws.com", event_name="AssumeRole", actor="lab-reports-user")))
+                              mode="gcp", incident_id=primary.id, details_json=completed_activity("req-primary", "req-followup",
+                                  source="iamcredentials.googleapis.com", event_name="iam.serviceAccounts.getAccessToken", actor="lab-reports-user")))
         for eid, source in [("primary", "live"), ("followup", "replay")]:
             db.add(EventRow(event_id=eid, run_id=run_id, scenario_id=scenario, event_time=now, received_at=now,
-                            event_source="sts.amazonaws.com", event_name="AssumeRole", actor_identity="lab-reports-user", outcome="success",
+                            event_source="iamcredentials.googleapis.com", event_name="iam.serviceAccounts.getAccessToken", actor_identity="lab-reports-user", outcome="success",
                             normalized_data_json=json.dumps({"request_id": f"req-{eid}"}), data_source=source))
     assert readiness(scenario, run_id)["reason"] == "live_attributed_support_required"
     with session_scope() as db:
@@ -93,31 +93,31 @@ def test_all_same_identity_followup_detections_require_live_attributed_evidence(
     assert len(result["incident_ids"]) == 2
     with session_scope() as db:
         followup = db.query(IncidentRow).filter_by(run_id=run_id, affected_identity="lab-reports-user").order_by(IncidentRow.id.desc()).first()
-        followup.scenario_id = "excessive_s3_access"
+        followup.scenario_id = "excessive_storage_access"
     assert readiness(scenario, run_id)["reason"] == "matching_detection_required"
 
 
 @pytest.mark.parametrize("status", [None, "ACTIVITY_PARTIAL", "ACTIVITY_FAILED", "SETUP_FAILED"])
 def test_incomplete_or_unrecorded_activity_is_not_ready(client, status):
     with session_scope() as db:
-        db.add(ScenarioRunRow(run_id="gate-activity", scenario_id="excessive_s3_access", status="DETECTED", active=True,
-                              archived=False, mode="aws", details_json=json.dumps({"activity_status": status})))
-    assert readiness("excessive_s3_access", "gate-activity")["reason"] == "complete_activity_required"
+        db.add(ScenarioRunRow(run_id="gate-activity", scenario_id="excessive_storage_access", status="DETECTED", active=True,
+                              archived=False, mode="gcp", details_json=json.dumps({"activity_status": status})))
+    assert readiness("excessive_storage_access", "gate-activity")["reason"] == "complete_activity_required"
 
 
 def test_activity_calls_require_distinct_live_correlated_events(client):
     now = utcnow()
-    scenario, run_id = "excessive_s3_access", "gate-correlation"
+    scenario, run_id = "excessive_storage_access", "gate-correlation"
     with session_scope() as db:
         incident = IncidentRow(title="test", scenario_id=scenario, run_id=run_id, affected_identity="lab-user", severity="HIGH",
-                               severity_score=80, status="DETECTED", mode="aws", detected_at=now,
+                               severity_score=80, status="DETECTED", mode="gcp", detected_at=now,
                                evidence_json=json.dumps({"scenario_id": scenario, "supporting_event_ids": ["support"]}), mitre_json="[]")
         db.add(incident)
         db.flush()
         db.add(ScenarioRunRow(run_id=run_id, scenario_id=scenario, status="DETECTED", active=True, archived=False,
-                              mode="aws", incident_id=incident.id, details_json=completed_activity("a", "b")))
+                              mode="gcp", incident_id=incident.id, details_json=completed_activity("a", "b")))
         db.add(EventRow(event_id="support", run_id=run_id, scenario_id=scenario, event_time=now, received_at=now,
-                        event_source="s3.amazonaws.com", event_name="GetObject", actor_identity="lab-user", outcome="success",
+                        event_source="storage.googleapis.com", event_name="storage.objects.get", actor_identity="lab-user", outcome="success",
                         normalized_data_json='{"request_id":"a"}', data_source="live"))
     result = readiness(scenario, run_id)
     assert result["reason"] == "activity_events_pending" and result["matched_count"] == 1
@@ -126,7 +126,7 @@ def test_activity_calls_require_distinct_live_correlated_events(client):
     assert endpoint.json()["matched_count"] == 1 and endpoint.json()["run_id"] == run_id
     with session_scope() as db:
         db.add(EventRow(event_id="second", run_id=run_id, scenario_id=scenario, event_time=now, received_at=now,
-                        event_source="s3.amazonaws.com", event_name="GetObject", actor_identity="lab-user", outcome="success",
+                        event_source="storage.googleapis.com", event_name="storage.objects.get", actor_identity="lab-user", outcome="success",
                         normalized_data_json='{"request_id":"b"}', data_source="replay"))
     assert readiness(scenario, run_id)["reason"] == "activity_events_pending"
     with session_scope() as db:
@@ -137,40 +137,40 @@ def test_activity_calls_require_distinct_live_correlated_events(client):
     with session_scope() as db:
         event = db.query(EventRow).filter_by(event_id="second").one()
         event.actor_identity = "lab-user"
-        event.event_source = "lambda.amazonaws.com"
+        event.event_source = "run.googleapis.com"
     assert readiness(scenario, run_id)["reason"] == "activity_events_pending"
     with session_scope() as db:
-        db.query(EventRow).filter_by(event_id="second").one().event_source = "s3.amazonaws.com"
+        db.query(EventRow).filter_by(event_id="second").one().event_source = "storage.googleapis.com"
     assert readiness(scenario, run_id)["ready"]
     with session_scope() as db:
         incident = db.query(IncidentRow).filter_by(run_id=run_id).one()
-        incident.evidence_json = json.dumps({"scenario_id": "risky_role_assumption", "supporting_event_ids": ["support"]})
+        incident.evidence_json = json.dumps({"scenario_id": "risky_service_account_impersonation", "supporting_event_ids": ["support"]})
     assert readiness(scenario, run_id)["reason"] == "detection_classification_mismatch"
     with session_scope() as db:
         db.query(ScenarioRunRow).filter_by(run_id=run_id).one().details_json = completed_activity("a", "a")
     assert readiness(scenario, run_id)["reason"] == "activity_request_ids_required"
 
 
-def test_lambda_versioned_invoke_event_is_accepted(client):
+def test_trusted_cloud_run_application_event_is_accepted(client):
     now = utcnow()
-    scenario, run_id = "unauthorized_lambda_permission", "gate-lambda-version"
+    scenario, run_id = "unauthorized_cloud_run_invocation", "gate-cloud-run"
     with session_scope() as db:
         incident = IncidentRow(title="test", scenario_id=scenario, run_id=run_id, affected_identity="lab-user", severity="HIGH",
-                               severity_score=80, status="DETECTED", mode="aws", detected_at=now,
-                               evidence_json=json.dumps({"scenario_id": scenario, "supporting_event_ids": ["lambda-event"]}), mitre_json="[]")
+                               severity_score=80, status="DETECTED", mode="gcp", detected_at=now,
+                               evidence_json=json.dumps({"scenario_id": scenario, "supporting_event_ids": ["run-event"]}), mitre_json="[]")
         db.add(incident)
         db.flush()
         db.add(ScenarioRunRow(run_id=run_id, scenario_id=scenario, status="DETECTED", active=True, archived=False,
-                              mode="aws", incident_id=incident.id, details_json=completed_activity("lambda-request",
-                                  source="lambda.amazonaws.com", event_name="Invoke")))
-        db.add(EventRow(event_id="lambda-event", run_id=run_id, scenario_id=scenario, event_time=now, received_at=now,
-                        event_source="lambda.amazonaws.com", event_name="Invoke20150331v2", actor_identity="lab-user",
-                        outcome="success", normalized_data_json='{"request_id":"lambda-request"}', data_source="live"))
+                              mode="gcp", incident_id=incident.id, details_json=completed_activity("run-request",
+                                  source="run.googleapis.com", event_name="run.routes.invoke")))
+        db.add(EventRow(event_id="run-event", run_id=run_id, scenario_id=scenario, event_time=now, received_at=now,
+                        event_source="run.googleapis.com", event_name="document_service.process", actor_identity="lab-user",
+                        outcome="success", normalized_data_json='{"request_id":"run-request"}', data_source="live"))
     assert readiness(scenario, run_id)["ready"]
 
 
 def test_readiness_endpoint_requires_run_and_known_scenario(client):
-    assert client.get("/api/scenarios/excessive_s3_access/live-evidence-readiness").status_code == 422
+    assert client.get("/api/scenarios/excessive_storage_access/live-evidence-readiness").status_code == 422
     assert client.get("/api/scenarios/unknown/live-evidence-readiness", params={"run_id": "r"}).status_code == 404
 
 
@@ -178,10 +178,10 @@ def test_waiter_observes_new_database_evidence_without_blocking_ingestion(client
     from app.services.live_evidence_wait import wait_for_evidence
 
     now = utcnow()
-    scenario, run_id = "excessive_s3_access", "gate-delivery"
+    scenario, run_id = "excessive_storage_access", "gate-delivery"
     with session_scope() as db:
         db.add(ScenarioRunRow(run_id=run_id, scenario_id=scenario, status="WAITING_FOR_EVIDENCE", active=True,
-                              archived=False, mode="aws", details_json=completed_activity("activity-req")))
+                              archived=False, mode="gcp", details_json=completed_activity("activity-req")))
     entered = threading.Event()
     output = []
     worker = threading.Thread(target=lambda: output.append(wait_for_evidence(
@@ -191,13 +191,13 @@ def test_waiter_observes_new_database_evidence_without_blocking_ingestion(client
         assert entered.wait(2)
         with session_scope() as db:
             incident = IncidentRow(title="test", scenario_id=scenario, run_id=run_id, affected_identity="lab-user",
-                                   severity="HIGH", severity_score=80, status="DETECTED", mode="aws", detected_at=now,
+                                   severity="HIGH", severity_score=80, status="DETECTED", mode="gcp", detected_at=now,
                                    evidence_json=json.dumps({"scenario_id": scenario, "supporting_event_ids": ["event"]}), mitre_json="[]")
             db.add(incident)
             db.flush()
             db.query(ScenarioRunRow).filter_by(run_id=run_id).one().incident_id = incident.id
             db.add(EventRow(event_id="event", run_id=run_id, scenario_id=scenario, event_time=now, received_at=now,
-                            event_source="s3.amazonaws.com", event_name="GetObject", actor_identity="lab-user", outcome="success",
+                            event_source="storage.googleapis.com", event_name="storage.objects.get", actor_identity="lab-user", outcome="success",
                             normalized_data_json='{"request_id":"activity-req"}', data_source="live"))
         worker.join(3)
         assert not worker.is_alive() and output[0]["status"] == "READY"

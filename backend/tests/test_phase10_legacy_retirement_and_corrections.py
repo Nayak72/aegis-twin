@@ -17,7 +17,7 @@ from app.main import create_app
 from app.models import LabMutationLockRow, LabWorkflowReservationRow
 from app.services import workflow_models
 
-SID = "excessive_s3_access"
+SID = "excessive_storage_access"
 LEGACY_STEPS = [
     ("post", f"/api/scenarios/{SID}/run", {}),
     ("post", f"/api/scenarios/{SID}/analyze", {}),
@@ -118,83 +118,69 @@ def test_progress_counts_only_completed_or_skipped_stages():
     assert workflow_models.compute_progress_pct(st, "RUNNING") == round(100 * 2 / len(workflow_models.WORKFLOW_STAGES))
 
 
-# ------------------------------------------------------------------ Organizations: ListRoots PolicyTypes tri-state
-def test_list_roots_policy_type_status_is_tri_state():
-    from app.adapters.aws_discovery import policy_type_status
+# GCP ancestry and deny-policy visibility.
+@pytest.mark.parametrize(("parent", "visibility", "levels"), [
+    ("", "standalone_no_org", ["project"]),
+    ("organizations/456", "unknown", ["organization", "project"]),
+    ("folders/456", "unknown", ["folder", "project"]),
+])
+def test_project_ancestry_preserves_visibility(monkeypatch, parent, visibility, levels):
+    from types import SimpleNamespace
+    from google.cloud import resourcemanager_v3
+    from app.adapters.gcp_discovery import _discover_cloud_asset_ancestry
 
-    enabled = [{"Id": "r-1", "PolicyTypes": [{"Type": "SERVICE_CONTROL_POLICY", "Status": "ENABLED"}]}]
-    assert policy_type_status(enabled, "SERVICE_CONTROL_POLICY") is True
-    assert policy_type_status(enabled, "RESOURCE_CONTROL_POLICY") is False  # absent on the root = confirmed disabled
-    pending = [{"Id": "r-1", "PolicyTypes": [{"Type": "RESOURCE_CONTROL_POLICY", "Status": "PENDING_ENABLE"}]}]
-    assert policy_type_status(pending, "RESOURCE_CONTROL_POLICY") is None
-    assert policy_type_status([], "SERVICE_CONTROL_POLICY") is None  # nothing readable = unknown
+    class Projects:
+        def __init__(self, **kwargs):
+            pass
+        def get_project(self, **kwargs):
+            return SimpleNamespace(name="projects/123", parent=parent)
 
-
-class _FakeOrg:
-    def __init__(self, *, org_id="o-lab", rcp_status=None, account_in_org=True):
-        self.org_id, self.rcp_status, self.account_in_org = org_id, rcp_status, account_in_org
-
-    def describe_organization(self):
-        return {"Organization": {"Id": self.org_id, "MasterAccountId": "999988887777"}}
-
-    def describe_account(self, AccountId):
-        if not self.account_in_org:
-            from botocore.exceptions import ClientError
-            raise ClientError({"Error": {"Code": "AccountNotFoundException"}}, "DescribeAccount")
-        return {"Account": {"Id": AccountId, "Status": "ACTIVE"}}
-
-    def list_roots(self):
-        types = [{"Type": "SERVICE_CONTROL_POLICY", "Status": "ENABLED"}]
-        if self.rcp_status:
-            types.append({"Type": "RESOURCE_CONTROL_POLICY", "Status": self.rcp_status})
-        return {"Roots": [{"Id": "r-root", "PolicyTypes": types}]}
-
-    def list_parents(self, ChildId):
-        return {"Parents": [{"Id": "r-root", "Type": "ROOT"}]}
-
-    def get_paginator(self, name):
-        method = getattr(self, name)
-
-        class _P:
-            def paginate(self, **kw):
-                return [method(**kw)]
-        return _P()
-
-    def list_policies_for_target(self, TargetId, Filter, **_):
-        return {"Policies": [{"Id": f"p-{TargetId}", "Name": "FullAWSAccess", "Arn": "arn:x"}]} if Filter == "SERVICE_CONTROL_POLICY" else {"Policies": []}
-
-    def describe_policy(self, PolicyId):
-        return {"Policy": {"Content": json.dumps({"Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]})}}
+    monkeypatch.setattr(resourcemanager_v3, "ProjectsClient", Projects)
+    hierarchy, observed = _discover_cloud_asset_ancestry(None, "test-project", [])
+    assert observed == visibility
+    assert [node.level_type for node in hierarchy] == levels
+    if parent:
+        assert not hierarchy[0].iam_readable and not hierarchy[0].ancestry_complete
 
 
-def _discovery(fake, expected_org_id=None):
-    from app.adapters.aws_discovery import AwsDiscovery
-    from app.core.lab_model import fixture_lab_map
-    from app.config import Settings
+@pytest.mark.parametrize(("status", "readable"), [(404, False), (403, False), (503, False)])
+def test_deny_policy_visibility_distinguishes_absent_from_unreadable(monkeypatch, status, readable):
+    from types import SimpleNamespace
+    from google.auth.transport import requests as auth_requests
+    from app.adapters.gcp_discovery import _discover_deny_policies
 
-    lab = fixture_lab_map(Settings().fixture_dir)
-    d = AwsDiscovery(object(), lab, {}, org_session=object(), expected_org_id=expected_org_id)
-    d._client = lambda name, sess=None: fake
-    return d
+    class Session:
+        def __init__(self, creds):
+            pass
+        def get(self, url, timeout):
+            assert "projects%2F123" in url
+            return SimpleNamespace(status_code=status)
 
-
-def test_confirmed_disabled_rcp_does_not_block_and_delegated_read_profile_is_accepted():
-    # The read profile lives in the management account (999988887777), NOT the lab account: still valid.
-    out = _discovery(_FakeOrg(rcp_status=None))._organizational_guardrails()
-    assert out["rcp_enabled"] is False and out["scp_enabled"] is True
-    assert out["visibility"] == "complete", out["advisory"]
-
-
-def test_pending_policy_type_keeps_guardrails_uncertain():
-    out = _discovery(_FakeOrg(rcp_status="PENDING_ENABLE"))._organizational_guardrails()
-    assert out["rcp_enabled"] is None and out["visibility"] == "observed_only"
+    monkeypatch.setattr(auth_requests, "AuthorizedSession", Session)
+    warnings = []
+    policies, observed = _discover_deny_policies(None, "123", warnings)
+    assert policies == [] and observed is readable
+    assert bool(warnings) is (not readable)
 
 
-def test_read_profile_from_another_organization_is_rejected():
-    out = _discovery(_FakeOrg(org_id="o-other"), expected_org_id="o-lab")._organizational_guardrails()
-    assert out["visibility"] == "unavailable" and "not the authorized organization" in out["advisory"]
-    out = _discovery(_FakeOrg(account_in_org=False))._organizational_guardrails()
-    assert out["visibility"] == "unavailable"
+def test_readable_deny_policy_preserves_rules(monkeypatch):
+    from types import SimpleNamespace
+    from google.auth.transport import requests as auth_requests
+    from app.adapters.gcp_discovery import _discover_deny_policies
+
+    class Session:
+        def __init__(self, creds):
+            pass
+        def get(self, url, timeout):
+            body = {"policies": [{"name": "policies/lab", "rules": [{"denyRule": {
+                "deniedPrincipals": ["principalSet://goog/public:all"],
+                "deniedPermissions": ["storage.googleapis.com/objects.get"],
+            }}]}]}
+            return SimpleNamespace(status_code=200, json=lambda: body)
+
+    monkeypatch.setattr(auth_requests, "AuthorizedSession", Session)
+    policies, readable = _discover_deny_policies(None, "123", [])
+    assert readable and policies[0].rules[0].denied_permissions == ["storage.googleapis.com/objects.get"]
 
 
 # ------------------------------------------------------------------ consumed-authorization revalidation
@@ -206,21 +192,21 @@ def test_revalidate_consumed_authorization_fails_closed(tmp_path):
     from app.models import OperatorSessionRow, WorkflowAuthorizationRow
     from app.services import auth_service, lab_controller
     from app.services.runtime import get_runtime
-    from test_phase3_controller_and_auth import _aws_settings, _DummyAwsAdapter
+    from test_phase3_controller_and_auth import _gcp_settings, _DummyGcpAdapter
 
-    cfg = _aws_settings(tmp_path, operator_secret="op-pass")
-    with TestClient(create_app(cfg, adapter=_DummyAwsAdapter(cfg)), headers={"X-AegisTwin-Client": "tests"}):
+    cfg = _gcp_settings(tmp_path, operator_secret="op-pass")
+    with TestClient(create_app(cfg, adapter=_DummyGcpAdapter(cfg)), headers={"X-AegisTwin-Client": "tests"}):
         rt = get_runtime()
         from app.models import ScenarioWorkflowRow
         with session_scope() as db:
             db.add(ScenarioWorkflowRow(id="wf-1", environment_id=cfg.environment_id, idempotency_key="k-wf-1",
-                                       scenario_id=SID, mode="aws", status="RUNNING", stage="ACTIVATING_SCENARIO"))
+                                       scenario_id=SID, mode="gcp", status="RUNNING", stage="ACTIVATING_SCENARIO"))
             db.flush()
             db.add(OperatorSessionRow(id="s-ok", token_hash="a" * 64, csrf_token_hash="c" * 64, operator_name="alice",
                                       auth_method="shared_operator_secret", expires_at=utcnow() + timedelta(hours=1)))
             db.add(WorkflowAuthorizationRow(
                 id="auth-act", environment_id=cfg.environment_id, workflow_id="wf-1", purpose="scenario_activation",
-                account_id=cfg.allowed_account_id, region=cfg.aws_region, operator_name="alice", aws_principal_arn="",
+                project_id=cfg.gcp_project_id, region=cfg.gcp_region, operator_name="alice", cloud_principal=cfg.controller_service_account,
                 approved_by="alice", auth_method="shared_operator_secret", activation_digest="dig-1",
                 environment_revision="e", session_revision="s", status="CONSUMED", expires_at=utcnow() + timedelta(minutes=5)))
         ctx = auth_service.OperatorContext(True, "alice", "shared_operator_secret", "s-ok", False)

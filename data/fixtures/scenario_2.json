@@ -1,44 +1,40 @@
 {
-  "id": "risky_role_assumption",
+  "id": "risky_service_account_impersonation",
   "number": 2,
-  "title": "Risky role assumption and DynamoDB exposure",
-  "description": "A controlled policy lets the reporting identity assume the analytics role, which can read dummy DynamoDB records. A role session is issued and used before containment.",
-  "affected_identity": "lab-reports-user",
+  "title": "Risky service account impersonation",
+  "description": "The reporting identity is granted Token Creator on the analytics service account, mints a short-lived access token, and accesses synthetic Firestore customer records.",
+  "affected_identity": "reports",
   "critical_targets": [
-    "aegis-customers"
+    "firestore-db"
   ],
-  "expected_result": "New unauthorized assumption and access through the known existing session are both blocked.",
+  "expected_result": "New impersonation attempts and access through remaining unexpired tokens are contained while legitimate services stay operational.",
   "setup_operations": [
     {
-      "op": "put_inline_policy",
-      "target": "lab-reports-user",
-      "policy_name": "aegistwin-scenario-assume-analytics",
-      "document": {
-        "Version": "2012-10-17",
-        "Statement": [
-          {
-            "Sid": "ScenarioAssumeAnalytics",
-            "Effect": "Allow",
-            "Action": [
-              "sts:AssumeRole"
-            ],
-            "Resource": "arn:aws:iam::${account}:role/${analytics_role}"
-          }
-        ]
-      },
-      "description": "Controlled scenario deviation (lab only)"
+      "op": "add_iam_binding_member",
+      "target": "analytics",
+      "target_type": "service_account",
+      "resource_name": "projects/${project_id}/serviceAccounts/${analytics_sa_email}",
+      "role": "roles/iam.serviceAccountTokenCreator",
+      "member": "serviceAccount:${reports_sa_email}",
+      "description": "Controlled scenario deviation allowing reports SA to impersonate analytics SA"
     }
   ],
   "events_file": "scenario_2_events.json",
-  "aws_activity": [
+  "controlled_activity": [
     {
       "identity": "reports",
-      "call": "assume_role_then_get_item",
-      "role": "lab-analytics-role",
+      "call": "impersonate_then_firestore_get",
+      "target_sa": "analytics",
       "customer_ids": [
         "CUST001",
         "CUST002"
       ]
     }
-  ]
+  ],
+  "expected_evidence_categories": [
+    "policy_deviation",
+    "unexpected_impersonation",
+    "critical_data_access"
+  ],
+  "reset_requirements": "Remove Token Creator binding and maintain temporary protection until known impersonated tokens expire."
 }

@@ -46,8 +46,8 @@ RESUMABLE_READ_STAGES = frozenset({
 
 WORKFLOW_STAGE_TRANSITIONS: dict[str, frozenset[str]] = {
     "VALIDATING_ENVIRONMENT": frozenset({
-        "WAITING_FOR_ACTIVATION_AUTHORIZATION",  # Live AWS without a pre-bound activation authorization
-        "VALIDATING_ACTIVATION_AUTHORIZATION",  # Fixture, or Live AWS pre-authorized at start (waiting SKIPPED)
+        "WAITING_FOR_ACTIVATION_AUTHORIZATION",  # Live GCP without a pre-bound activation authorization
+        "VALIDATING_ACTIVATION_AUTHORIZATION",  # Fixture, or Live GCP pre-authorized at start (waiting SKIPPED)
         "GENERATING_REPORT",
     }),
     "WAITING_FOR_ACTIVATION_AUTHORIZATION": frozenset({

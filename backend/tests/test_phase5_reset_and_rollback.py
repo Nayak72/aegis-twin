@@ -17,7 +17,7 @@ from app.main import create_app
 from app.models import IncidentRow, LabRecoveryRow, LabResetRow, LabWorkflowReservationRow, ScenarioRunRow
 from app.services import lab_controller, scenario_workspace
 from app.services.workflow_models import RESET_STAGES, TERMINAL_WORKFLOW_STATUSES
-from test_v3_safety import IDS, aws  # noqa: F401
+from test_v3_safety import IDS, gcp_recording  # noqa: F401
 
 
 def _wait_wf(c: TestClient, wf_id: str, target=TERMINAL_WORKFLOW_STATUSES | {"WAITING_FOR_AUTHORIZATION"}, timeout=15.0):
@@ -32,13 +32,13 @@ def _wait_wf(c: TestClient, wf_id: str, target=TERMINAL_WORKFLOW_STATUSES | {"WA
 
 def test_fixture_11_stage_durable_reset_idempotency_and_consecutive_resets(client: TestClient):
     # Complete Scenario 1
-    w = client.post("/api/scenarios/excessive_s3_access/workflow/start", json={"idempotency_key": "p5-s1-001"}).json()
+    w = client.post("/api/scenarios/excessive_storage_access/workflow/start", json={"idempotency_key": "p5-s1-001"}).json()
     wf = _wait_wf(client, w["workflow_id"])
     assert wf["status"] == "COMPLETED"
     run_id = wf["run_id"]
 
     # Reset preview & idempotent execute
-    prv = client.post("/api/lab/reset/preview", json={"reactivate_keys": True}).json()
+    prv = client.post("/api/lab/reset/preview", json={"reenable_service_accounts": True}).json()
     assert prv["active_run"]["run_id"] == run_id
 
     body = {
@@ -46,7 +46,7 @@ def test_fixture_11_stage_durable_reset_idempotency_and_consecutive_resets(clien
         "operation_token": prv["operation_token"],
         "approved_by": "alice",
         "acknowledge": True,
-        "reactivate_keys": True,
+        "reenable_service_accounts": True,
     }
     res1 = client.post("/api/lab/reset", json=body)
     assert res1.status_code == 200
@@ -74,26 +74,26 @@ def test_fixture_11_stage_durable_reset_idempotency_and_consecutive_resets(clien
     assert ctx["active_run_id"] is None
     assert ctx["active_workflow_id"] is None
     assert ctx["lab_health"] == "BASELINE_VERIFIED"
-    assert len(client.get("/api/scenarios/excessive_s3_access/history").json()) == 1
+    assert len(client.get("/api/scenarios/excessive_storage_access/history").json()) == 1
 
     # Consecutive zero-op reset still runs all verification checks cleanly
     res3 = client.post(
         "/api/lab/reset",
-        json={"idempotency_key": "p5-rst-002", "approved_by": "alice", "acknowledge": True, "reactivate_keys": True},
+        json={"idempotency_key": "p5-rst-002", "approved_by": "alice", "acknowledge": True, "reenable_service_accounts": True},
     )
     assert res3.status_code == 200
     assert res3.json()["outcome"] == "RESET_VERIFIED"
     assert client.get(f"/api/lab/reset/{res3.json()['reset_id']}").json()["baseline_verified"] is True
 
 
-def test_restored_unverified_bug_fixed_blocks_activation_until_reverified(aws, monkeypatch):  # noqa: F811
-    c, adapter = aws
+def test_restored_unverified_bug_fixed_blocks_activation_until_reverified(gcp_recording, monkeypatch):  # noqa: F811
+    c, adapter = gcp_recording
     from app.services import lab_reset
 
     # Activate Scenario 1
-    prv_s1 = c.post("/api/scenarios/excessive_s3_access/preview").json()
+    prv_s1 = c.post("/api/scenarios/excessive_storage_access/preview").json()
     r = c.post(
-        "/api/scenarios/excessive_s3_access/run",
+        "/api/scenarios/excessive_storage_access/run",
         json={"operation_token": prv_s1["operation_token"], "approved_by": "t", "acknowledge": True},
     )
     assert r.status_code == 200
@@ -120,7 +120,7 @@ def test_restored_unverified_bug_fixed_blocks_activation_until_reverified(aws, m
     assert ctx["lab_health"] == "RECOVERY_REQUIRED"
     assert ctx["mutation_eligibility"]["can_start_workflow"] is False
 
-    blocked = c.post("/api/scenarios/risky_role_assumption/workflow/start", json={"idempotency_key": "blk-unv-1"})
+    blocked = c.post("/api/scenarios/risky_service_account_impersonation/workflow/start", json={"idempotency_key": "blk-unv-1"})
     assert blocked.status_code == 409
     assert blocked.json()["error"]["code"] == "recovery_required"
 
@@ -142,7 +142,7 @@ def test_mark_recovery_persists_without_active_run(client: TestClient):
     assert "drift detected" in ctx["recovery"]["reason"]
 
     # Blocked from normal start, permitted to reset
-    blk = client.post("/api/scenarios/excessive_s3_access/workflow/start", json={"idempotency_key": "blk-no-run-1"})
+    blk = client.post("/api/scenarios/excessive_storage_access/workflow/start", json={"idempotency_key": "blk-no-run-1"})
     assert blk.status_code == 409
     assert blk.json()["error"]["code"] == "recovery_required"
 
@@ -153,46 +153,18 @@ def test_mark_recovery_persists_without_active_run(client: TestClient):
 
 
 def test_coordinated_reset_during_paused_workflow_and_dry_run_block(tmp_path):
-    from app.adapters.fixture import FixtureLab
 
-    class _PausedAwsAdapter(FixtureLab):
-        def validate_operator(self):
-            return {"status": "PASS", "account": "111122223333", "caller_arn": "arn:aws:iam::111122223333:user/op", "detail": "ok"}
+    from test_phase7_mocked_gcp_e2e import ScriptedGcpWorkflowAdapter, _gcp_settings
 
-        def identity_checks(self, refresh: bool = False):
-            return [
-                {"check": "Operator identity", "status": "PASS", "detail": "ok"},
-                {"check": "Test profile reports -> lab-reports-user", "status": "PASS", "detail": "ok"},
-                {"check": "Test profile document -> lab-document-user", "status": "PASS", "detail": "ok"},
-            ]
-
-        def monitoring_health(self):
-            return {
-                "mode": "aws", "status": "PASS", "checks": [],
-                "identity_status": "PASS", "identity_checks": self.identity_checks(),
-            }
-
-        def discover(self):
-            env = super().discover()
-            env.mode = "aws"
-            env.account_id = "111122223333"
-            env.region = "ap-southeast-2"
-            return env
-
-    cfg = Settings(
-        mode="aws", aws_region="ap-southeast-2", allowed_account_id="111122223333",
-        operator_user_name="op", operator_secret="sec-123", dry_run=False,
-        sqs_queue_url="https://sqs.ap-southeast-2.amazonaws.com/111122223333/q",
-        database_url=f"sqlite:///{(tmp_path / 'coord.db').as_posix()}",
-        runtime_dir=tmp_path / "runtime", snapshot_dir=tmp_path / "snapshots",
-        report_dir=tmp_path / "reports", fixture_dir=Settings().fixture_dir, event_poll_enabled=False,
-    )
-    with TestClient(create_app(cfg, adapter=_PausedAwsAdapter(cfg)), headers={"X-AegisTwin-Client": "tests"}) as c:
+    cfg = _gcp_settings(tmp_path)
+    cfg.operator_secret = "sec-123"
+    with TestClient(create_app(cfg, adapter=ScriptedGcpWorkflowAdapter(cfg)), headers={"X-AegisTwin-Client": "tests"}) as c:
         login = c.post("/api/auth/login", json={"operator_name": "alice", "secret": "sec-123"}).json()
         c.headers["X-AegisTwin-CSRF"] = login["csrf_token"]
+        assert c.post("/api/lab/baseline/reverify", json={"reason": "test baseline"}).json()["verified"]
 
         # Start workflow without up-front authorization -> pauses at WAITING_FOR_ACTIVATION_AUTHORIZATION
-        wf_id = c.post("/api/scenarios/excessive_s3_access/workflow/start", json={"idempotency_key": "paused-1"}).json()["workflow_id"]
+        wf_id = c.post("/api/scenarios/excessive_storage_access/workflow/start", json={"idempotency_key": "paused-1"}).json()["workflow_id"]
         wf = _wait_wf(c, wf_id, {"WAITING_FOR_AUTHORIZATION"})
         assert wf["stage"] == "WAITING_FOR_ACTIVATION_AUTHORIZATION"
 
@@ -220,7 +192,7 @@ def test_coordinated_reset_during_paused_workflow_and_dry_run_block(tmp_path):
         assert wf_after["status"] == "CANCELLED"
         assert wf_after["report_status"] == "READY"
 
-        # Dry run fails closed for Live AWS reset
+        # Dry run fails closed for Live GCP reset
         from app.services.runtime import get_runtime
         get_runtime().settings.dry_run = True
         dry_blk = c.post("/api/lab/reset", json={"idempotency_key": "rst-dry-001", "approved_by": "alice", "acknowledge": True})
@@ -270,7 +242,7 @@ def test_cli_reset_zero_op_baseline_still_verifies_and_archives(client: TestClie
 
     # CLI reset MUST NOT exit early; it must verify, finalize, and archive the active run!
     res = reset_lab.execute_cli_reset(
-        _ClientAdapter(), "http://testserver", reactivate=True, approved_by="cli-op", auto_confirm=True
+        _ClientAdapter(), "http://testserver", reenable_sas=True, approved_by="cli-op", auto_confirm=True
     )
     assert res["outcome"] == "RESET_VERIFIED"
     assert res["active_scenario_cleared"] is True
@@ -278,14 +250,14 @@ def test_cli_reset_zero_op_baseline_still_verifies_and_archives(client: TestClie
 
 
 def test_rollback_vs_reset_distinction_and_workflow_guard(client: TestClient):
-    w = client.post("/api/scenarios/excessive_s3_access/workflow/start", json={"idempotency_key": "rb-s1-001"}).json()
+    w = client.post("/api/scenarios/excessive_storage_access/workflow/start", json={"idempotency_key": "rb-s1-001"}).json()
     wf = _wait_wf(client, w["workflow_id"])
     run_id = wf["run_id"]
 
     # Preview and execute Rollback -> returns active run to ROLLED_BACK pre-remediation state (not baseline!)
-    rb_prv = client.post(f"/api/scenarios/excessive_s3_access/rollback/preview", json={"run_id": run_id}).json()
+    rb_prv = client.post(f"/api/scenarios/excessive_storage_access/rollback/preview", json={"run_id": run_id}).json()
     rb = client.post(
-        "/api/scenarios/excessive_s3_access/rollback",
+        "/api/scenarios/excessive_storage_access/rollback",
         json={"run_id": run_id, "operation_token": rb_prv["operation_token"], "approved_by": "alice", "acknowledge": True},
     )
     assert rb.status_code == 200

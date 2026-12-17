@@ -334,7 +334,7 @@ export function ConfirmDialog({ open, title, children, confirmLabel = 'Confirm',
   const [name, setName] = useState('')
   const [ack, setAck] = useState(false)
   const id = useId()
-  useEffect(() => { if (open) { setAck(false); setName('') } }, [open])
+  useEffect(() => { if (!open) { setAck(false); setName('') } }, [open])
   const ok = !blocked && ack && (!requireName || name.trim().length > 0)
   return (
     <Dialog open={open} onClose={onCancel} title={title} icon={icon} tone={danger ? 'bad' : 'accent'} width={width}

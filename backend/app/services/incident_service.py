@@ -11,8 +11,8 @@ from sqlalchemy import func, select, update
 from ..core import reporting
 from ..core.attack_analysis import path_elements
 from ..core.changes import describe_op, environment_revision, inverse_ops, results_match_operations, snapshot_targets
-from ..core.lab_model import approved_policies, approved_resource_policy, approved_trust, as_utc, utcnow
-from ..core.safety import SafetyError, approval_expiry, new_token, tokens_match, validate_account, validate_ops
+from ..core.lab_model import approved_project_bindings, approved_resource_bindings, approved_sa_bindings, as_utc, utcnow
+from ..core.safety import SafetyError, approval_expiry, new_token, tokens_match, validate_ops, validate_project
 from ..core.simulator import IncidentContext, analyze_environment, run_simulation
 from ..core.threat_intelligence import DetectionContext, detect, in_scope, normalize, parse_time, sessions_from_incident
 from ..core.twin import to_cytoscape
@@ -24,7 +24,7 @@ from ..schemas import ApproveRequest, ChangeOp, FeedbackRequest, RemediateReques
 from .runtime import Runtime
 
 log = logging.getLogger("aegistwin.incidents")
-_detection_lock = threading.Lock()  # API replays and the SQS consumer thread may detect concurrently
+_detection_lock = threading.Lock()  # API replays and the Pub/Sub consumer thread may detect concurrently
 
 TRANSITIONS = {
     "DETECTED": {"ANALYZED", "CLOSED"},
@@ -135,56 +135,68 @@ def record_operation(
     return row
 
 
-VERIFICATION_WINDOW_GRACE = timedelta(seconds=30)  # clock skew between this host and AWS event timestamps
-# CloudTrail eventTime has whole-second precision (sub-seconds are truncated). Window starts are floored to the second
+VERIFICATION_WINDOW_GRACE = timedelta(seconds=30)  # clock skew between this host and GCP event timestamps
+# Cloud Audit Logs timestamps may be truncated/buffered slightly across delivery paths. Window starts are floored to the second
 # and moved back by this bounded tolerance so a probe issued in the same second as the window opened still matches.
-CLOUDTRAIL_TIME_TOLERANCE = timedelta(seconds=1)
+AUDIT_TIME_TOLERANCE = timedelta(seconds=1)
 
 
-def cloudtrail_window_start(at: datetime | None = None) -> datetime:
-    return (at or utcnow()).replace(microsecond=0) - CLOUDTRAIL_TIME_TOLERANCE
+def audit_window_start(at: datetime | None = None) -> datetime:
+    return (at or utcnow()).replace(microsecond=0) - AUDIT_TIME_TOLERANCE
 
 
-PROBE_EVENTS = {"s3_get": "GetObject", "ddb_get": "GetItem", "invoke": "Invoke", "assume_role": "AssumeRole"}
+PROBE_EVENTS = {
+    "gcs_get": "storage.objects.get",
+    "firestore_get": "datastore.entities.get",
+    "impersonation_token_use": "datastore.entities.get",
+    "cloud_run_invoke": "run.routes.invoke",
+    "impersonate_sa": "iam.serviceAccounts.getAccessToken",
+}
 
 
 def verification_match(specs: list[dict]) -> list[dict]:
-    """Exact CloudTrail match entries for the probes about to run: identity (or controlled-session role), API call,
-    target resource and, for S3, the object key. Only those calls are labelled controlled_verification - any other
+    """Exact audit match entries for the probes about to run: identity (or controlled target service account), API operation,
+    target resource and, for GCS, the object key. Only those calls are labelled controlled_verification - any other
     activity by the same identities inside the window stays "observed" and is detected normally."""
     out = []
     for spec in specs:
         sess = spec.get("session")
-        actor = getattr(sess, "role_id", None) if sess is not None else spec.get("principal")
+        actor = getattr(sess, "target_service_account", None) if sess is not None else spec.get("principal")
         name = PROBE_EVENTS.get(spec.get("kind"))
         if not actor or not name:
             continue
-        target = {"s3_get": spec.get("resource"), "ddb_get": spec.get("resource"), "invoke": "aegis-document-service",
-                  "assume_role": spec.get("role")}[spec["kind"]]
+        target = {
+            "gcs_get": spec.get("resource"),
+            "firestore_get": spec.get("resource"),
+            "impersonation_token_use": spec.get("resource"),
+            "cloud_run_invoke": "document-service",
+            "impersonate_sa": spec.get("target_sa") or spec.get("resource"),
+        }.get(spec["kind"])
         m = {"actor_identity": actor, "event_name": name}
         if target:
             m["target_resources"] = [target]
-        if spec["kind"] == "s3_get" and spec.get("key"):
-            m["object_key"] = spec["key"]
+        obj = spec.get("object_name") or spec.get("key")
+        if spec["kind"] == "gcs_get" and obj:
+            m["object_key"] = obj
         if m not in out:
             out.append(m)
     return out
 
 
 def open_verification_window(db, reference: str, specs: list[dict]) -> int:
-    """Record a verification operation window BEFORE live probes run, so their CloudTrail records (including AccessDenied
+    """Record a verification operation window BEFORE live probes run, so their audit records (including permission denied
     retries while IAM changes propagate) are classified controlled_verification instead of attacker activity (no false
     R06 burst). The match is exact per probe (see verification_match). The window is provisional: it is closed by
     _close_operation_window as soon as the probes finish."""
     return record_operation(db, "verification", reference, {
-        "match": verification_match(specs), "window_start": cloudtrail_window_start().isoformat(),
+        "match": verification_match(specs), "window_start": audit_window_start().isoformat(),
         "window_end": (utcnow() + timedelta(minutes=30)).isoformat()}).id
 
 
 def _close_operation_window(op_id: int) -> None:
     """End a verification window when its probes have finished.
 
-    Events are matched to operations by their own CloudTrail event time, so delivery delay does not matter: probes
+    Events are matched to operations by their own Cloud Audit Log event time, so delivery delay does not matter: probes
     happen only while verification runs. Leaving the window open (it used to be 30 minutes) made the next controlled
     scenario's activity by the same lab identities look like AegisTwin's own probes, and it was never detected.
     """
@@ -235,17 +247,28 @@ def operation_contexts(db, env_id: str | None = None) -> list[dict]:
 
 
 def ops_match_entries(ops: list[ChangeOp]) -> list[dict]:
-    names = {"put_inline_policy": ["PutUserPolicy", "PutRolePolicy"], "delete_inline_policy": ["DeleteUserPolicy", "DeleteRolePolicy"],
-             "set_access_key_status": ["UpdateAccessKey"], "put_trust_policy": ["UpdateAssumeRolePolicy"],
-             "put_resource_policy": ["PutBucketPolicy"]}
     out = []
     for op in ops:
-        for n in names[op.op]:
-            m = {"event_name": n, "target_identity": op.target} if op.op != "put_resource_policy" else \
-                {"event_name": n, "target_resources": [op.target]}
-            if op.policy_name:
-                m["policy_name"] = op.policy_name
-            out.append(m)
+        if op.op == "set_service_account_enabled":
+            names = ["google.iam.admin.v1.EnableServiceAccount" if op.enabled else "google.iam.admin.v1.DisableServiceAccount"]
+            for n in names:
+                out.append({"event_name": n, "target_identity": op.target})
+        elif op.op in ("put_deny_policy_rule", "delete_deny_policy_rule"):
+            for n in ("google.iam.v2.Policies.CreatePolicy", "google.iam.v2.Policies.UpdatePolicy", "google.iam.v2.Policies.DeletePolicy"):
+                out.append({"event_name": n, "target_resources": [op.target]})
+        else:
+            if op.target_type == "service_account":
+                names = ["google.iam.admin.v1.SetIAMPolicy", "SetIamPolicy"]
+                for n in names:
+                    out.append({"event_name": n, "target_identity": op.target})
+            elif op.target_type == "bucket":
+                for n in ("storage.setIamPolicy", "storage.buckets.setIamPolicy"):
+                    out.append({"event_name": n, "target_resources": [op.target]})
+            elif op.target_type == "cloud_run":
+                for n in ("google.cloud.run.v2.Services.SetIamPolicy", "run.services.setIamPolicy"):
+                    out.append({"event_name": n, "target_resources": [op.target]})
+            else:
+                out.append({"event_name": "SetIamPolicy", "target_resources": [op.target]})
     return out
 
 
@@ -405,7 +428,7 @@ def run_detection(rt: Runtime, since: datetime, allow_create: bool = True) -> di
 
 
 def _learn_operator_network(rt: Runtime, db, ev: dict) -> None:
-    """Auto mode: remember the public networks the authorized operator calls AWS from (persisted across restarts)."""
+    """Auto mode: remember the public networks the authorized operator calls GCP from (persisted across restarts)."""
     import ipaddress
 
     if "auto" not in [c.lower() for c in rt.settings.expected_source_cidrs]:
@@ -413,14 +436,14 @@ def _learn_operator_network(rt: Runtime, db, ev: dict) -> None:
     try:
         ip = ipaddress.ip_address(ev.get("source_ip") or "")
     except ValueError:
-        return  # AWS-internal source such as lambda.amazonaws.com
+        return  # GCP-internal caller source
     if ip.is_private or ip.is_loopback:
         return
     cidr = f"{ip}/32"
     if cidr in rt.learned_networks:
         return
     rt.learned_networks.add(cidr)
-    record_operation(db, "operator_network", cidr, {"first_seen": ev.get("event_time"), "source": "operator CloudTrail activity"})
+    record_operation(db, "operator_network", cidr, {"first_seen": ev.get("event_time"), "source": "operator Cloud Audit Logs"}, environment_id=rt.settings.environment_id)
     log.info("learned operator network %s", cidr)
 
 
@@ -430,28 +453,36 @@ def expected_networks(rt: Runtime) -> list[str]:
     if "auto" in [c.lower() for c in rt.settings.expected_source_cidrs]:
         if not rt.learned_networks_loaded:
             with session_scope() as db:
-                rt.learned_networks |= {r.reference for r in db.scalars(select(OperationRow).where(OperationRow.kind == "operator_network"))}
+                rt.learned_networks |= {
+                    r.reference
+                    for r in db.scalars(
+                        select(OperationRow).where(
+                            OperationRow.environment_id == rt.settings.environment_id,
+                            OperationRow.kind == "operator_network",
+                        )
+                    )
+                }
             rt.learned_networks_loaded = True
         return sorted(set(configured) | rt.learned_networks)
     return configured
 
 
 def _supersede_misattributed(db, draft: dict) -> None:
-    """Out-of-order delivery: role-session events seen before their AssumeRole are first attributed to the role.
+    """Out-of-order delivery: impersonated events seen before their token grant are first attributed to the target SA.
 
     When a later draft re-attributes ALL of an untouched (DETECTED) incident's evidence to the identity that was issued
     the session, that earlier incident is closed as superseded instead of remaining a duplicate.
     """
     ids = set(draft["supporting_event_ids"])
-    session_roles = {s["role_id"] for s in draft.get("sessions", [])}
-    if not session_roles:
+    session_sas = {s.get("target_service_account") or s.get("role_id") for s in draft.get("sessions", []) if s.get("target_service_account") or s.get("role_id")}
+    if not session_sas:
         return
     for inc in db.scalars(select(IncidentRow).where(IncidentRow.status == "DETECTED",
-                                                    IncidentRow.affected_identity.in_(sorted(session_roles)))).all():
+                                                    IncidentRow.affected_identity.in_(sorted(session_sas)))).all():
         held = set(json.loads(inc.evidence_json).get("supporting_event_ids", []))
         if held and held <= ids:
             analysis = json.loads(inc.analysis_json or "{}")
-            analysis["superseded"] = {"reason": f"evidence re-attributed to {draft['affected_identity']} after the AssumeRole "
+            analysis["superseded"] = {"reason": f"evidence re-attributed to {draft['affected_identity']} after impersonation "
                                                 "event arrived (out-of-order delivery)", "at": utcnow().isoformat()}
             inc.analysis_json = json.dumps(analysis, default=str)
             transition(inc, "CLOSED")
@@ -471,7 +502,7 @@ def reevaluate(rt: Runtime) -> dict:
     """Re-apply the current rules to the whole stored history (idempotent). Only refreshes the classification of
     existing open incidents; never creates incidents and never changes contained/closed ones."""
     with session_scope() as db:
-        first = db.scalar(select(func.min(EventRow.event_time)))
+        first = db.scalar(select(func.min(EventRow.event_time)).where(EventRow.environment_id == rt.settings.environment_id))
     if first is None:
         return {"incidents_created": [], "incidents_updated": []}
     return run_detection(rt, as_utc(first), allow_create=False)
@@ -557,8 +588,8 @@ def _context(row: IncidentRow, now: datetime | None = None) -> IncidentContext:
             if sess.id not in seen:
                 seen.add(sess.id)
                 sessions.append(sess)
-    if "aegis-document-service" in observed:
-        observed |= {"aegis-sensitive-data", "aegis-customers"}
+    if "document-service" in observed:
+        observed |= {"sensitive-bucket", "firestore-db"}
     return IncidentContext(row.id, row.affected_identity, sessions, observed, now or utcnow())
 
 
@@ -586,19 +617,7 @@ def analyze(rt: Runtime, incident_id: int) -> dict:
         analysis["attack_graph"] = to_cytoscape(g, nodes, edges, set(result["reachable_critical"]), compromised)
         analysis["analysis_revision"] = environment_revision(env)
         analysis["analyzed_at"] = utcnow().isoformat()
-        known_denials = set(rt.scp_denials)
         analysis["oracle"] = _oracle(rt, env, g, ctx, result)
-        denied = {(r["action"], r["resource_arn"]) for r in analysis["oracle"].get("results", []) if r.get("allowed_by_org") is False}
-        if denied - known_denials:
-            # AWS enforces an organization guardrail the model could not read: model it and recompute the analysis.
-            rt.scp_denials |= denied
-            env = rt.environment(fresh=True)
-            result, g = analyze_environment(env, ctx)
-            nodes, edges = path_elements(result)
-            analysis["attack"] = result
-            analysis["attack_graph"] = to_cytoscape(g, nodes, edges, set(result["reachable_critical"]), compromised)
-            analysis["analysis_revision"] = environment_revision(env)
-            analysis["oracle"]["scp_adjusted"] = sorted(f"{a} on {r}" for a, r in denied)
         row.analysis_json = json.dumps(analysis, default=str)
         _supersede_pending(db, incident_id)
         transition(row, "ANALYZED")
@@ -607,17 +626,16 @@ def analyze(rt: Runtime, incident_id: int) -> dict:
 
 
 def _oracle(rt: Runtime, env, g, ctx: IncidentContext, result: dict) -> dict:
-    """Independent cross-check of EVERY identity-side permission edge in the twin (guardrail sweep)."""
+    """Independent cross-check of EVERY identity-side permission edge in the twin (Policy Troubleshooter sweep)."""
     return guardrail_sweep(rt, env, g)
 
 
 def guardrail_sweep(rt: Runtime, env, g=None) -> dict:
-    """Ask AWS's IAM policy simulator about every allowed permission edge of every lab IAM user/role.
+    """Cross-check modelled identity permissions against GCP Policy Troubleshooter (supplementary oracle).
 
-    Covers the whole modelled permission surface (not only attack-path hops), so organization SCP denials are learned
-    for every lab permission. Results are cached per environment revision. Role sessions cannot be simulated.
+    Covers the modelled permission surface per environment revision; temporary impersonation sessions cannot be queried directly.
     """
-    from ..core.permissions import authorize, principal_for
+    from ..core.permissions import authorize
     from ..core.twin import build_graph
 
     revision = environment_revision(env)
@@ -628,24 +646,22 @@ def guardrail_sweep(rt: Runtime, env, g=None) -> dict:
     items, seen = [], set()
     for u, v, d in g.edges(data=True):
         ident = env.identity(u)
-        if ident is None or d.get("type") not in ("CAN_READ", "CAN_INVOKE", "CAN_ASSUME") or d.get("status") != "allow":
+        if ident is None or d.get("type") not in ("CAN_READ", "CAN_WRITE", "CAN_INVOKE", "CAN_IMPERSONATE") or d.get("status") != "allow":
             continue
-        for action in d["actions"]:
-            arn = (d["resources"] or [g.nodes[v]["arn"]])[0]
-            if (u, action, arn) in seen:
+        res_name = g.nodes[v].get("resource_name") or v
+        for action in d.get("permissions") or d.get("actions") or []:
+            if (u, action, res_name) in seen:
                 continue
-            seen.add((u, action, arn))
-            mine = authorize(principal_for(ident, env=env), action, arn, account_id=env.account_id).result
-            items.append({"principal": u, "principal_arn": ident.arn, "action": action, "resource_arn": arn, "aegis": mine})
+            seen.add((u, action, res_name))
+            mine = authorize(env, u, action, v).decision
+            items.append({"principal": u, "principal_email": ident.email, "permission": action, "resource": v, "resource_name": res_name, "aegis": mine})
     try:
         out = rt.adapter.oracle_check(items) if items else {"available": True, "results": [], "agreement": None}
     except Exception as exc:  # noqa: BLE001 - the oracle is advisory; never block analysis
         return {"available": False, "reason": f"{type(exc).__name__}", "results": []}
-    out["scope"] = f"{len(items)} identity-side permission edge(s) - all lab users/roles"
+    out["scope"] = f"{len(items)} service-account permission edge(s) in {env.project_id}"
     if out.get("available"):
         rt.guardrail_cache[revision] = out
-        denied = {(r["action"], r["resource_arn"]) for r in out.get("results", []) if r.get("allowed_by_org") is False}
-        rt.scp_denials |= denied
     return out
 
 
@@ -712,16 +728,12 @@ def get_strategies(incident_id: int) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------- approval / remediation
-def _safety_tag(rt: Runtime) -> tuple[str, str]:
-    return (rt.settings.tag_key, rt.settings.tag_value)
-
-
 def approve(rt: Runtime, incident_id: int, req: ApproveRequest) -> dict:
     if not req.acknowledge:
         raise bad_request("acknowledgement_required", "explicit acknowledgement of the planned changes is required")
     with rt.exclusive("incident_service.approve"), session_scope() as db:
         row = db.get(IncidentRow, incident_id)
-        if row is None:
+        if row is None or row.environment_id != rt.settings.environment_id:
             raise not_found(f"incident {incident_id}")
         if row.status not in ("SIMULATED", "APPROVED"):
             raise conflict("not_simulated", f"incident must be simulated before approval (status {row.status})")
@@ -740,7 +752,7 @@ def approve(rt: Runtime, incident_id: int, req: ApproveRequest) -> dict:
                            {"simulated_revision": sim.environment_revision, "current_revision": current})
         ops = [ChangeOp(**o) for o in result["ops"]]
         try:
-            checks = validate_ops(ops, env, rt.lab, "remediation", _safety_tag(rt))
+            checks = validate_ops(ops, env, rt.lab, "remediation")
         except SafetyError as exc:
             raise ServiceError(403, "safety_rejected", str(exc)) from exc
         _supersede_pending(db, incident_id)
@@ -796,11 +808,11 @@ def remediate(rt: Runtime, incident_id: int, req: RemediateRequest) -> dict:
         mutation_started = False
         try:
             if not rt.settings.is_fixture:
-                checks.append(validate_account(rt.adapter))
+                checks.append(validate_project(rt.adapter))
             env = rt.environment(fresh=True)
             if environment_revision(env) != revision:
                 raise conflict("stale_simulation", "environment changed after approval; re-simulate and re-approve")
-            checks += validate_ops(ops, env, rt.lab, "remediation", _safety_tag(rt))
+            checks += validate_ops(ops, env, rt.lab, "remediation")
             snapshot_ref = write_snapshot(rt, incident_id, action_id=req.action_id, kind="remediation",
                                           snapshot=snapshot_targets(env, ops), revision=revision)
             dry = rt.settings.dry_run and not rt.settings.is_fixture
@@ -961,20 +973,26 @@ def rollback(rt: Runtime, incident_id: int, req: RollbackRequest, ownership: dic
         env = rt.environment(fresh=True)
         revision = environment_revision(env)
         warnings = []
-        for p in snapshot.get("policies", []):
-            approved = approved_policies(rt.lab, p["target"])
-            if p["document"] is not None and approved.get(p["policy_name"]) != p["document"]:
-                warnings.append(f"WARNING: rollback restores non-approved policy '{p['policy_name']}' on {p['target']} - "
+        for p in snapshot.get("iam_policies", []):
+            ttype, target = p.get("target_type"), p.get("target")
+            if ttype == "service_account":
+                approved = approved_sa_bindings(rt.lab, target)
+            elif ttype == "project":
+                approved = approved_project_bindings(rt.lab)
+            else:
+                approved = approved_resource_bindings(rt.lab, target)
+            cur_norm = {(b["role"], tuple(sorted(b.get("members") or []))) for b in p.get("bindings", [])}
+            app_norm = {(b.role, tuple(sorted(b.members))) for b in approved}
+            if cur_norm != app_norm:
+                warnings.append(f"WARNING: rollback restores non-approved IAM bindings on {ttype} '{target}' - "
                                 "this re-introduces the vulnerable scenario configuration.")
-        for r in snapshot.get("resource_policies", []):
-            if r["document"] is not None and r["document"] != approved_resource_policy(rt.lab, r["target"]):
-                warnings.append(f"WARNING: rollback restores a non-approved bucket policy on {r['target']}.")
-        for t in snapshot.get("trust_policies", []):
-            if t["document"] is not None and t["document"] != approved_trust(rt.lab, t["target"]):
-                warnings.append(f"WARNING: rollback restores a non-approved trust policy on {t['target']}.")
-        for k in snapshot.get("access_keys", []):
-            if k["status"] == "Active":
-                warnings.append(f"Rollback re-activates the designated access key of {k['target']}.")
+        for sa in snapshot.get("service_accounts", []):
+            if not sa.get("disabled"):
+                warnings.append(f"WARNING: rollback re-enables service account '{sa['target']}'; any unexpired temporary "
+                                "credentials issued for it may regain access.")
+        for dp in snapshot.get("deny_policies", []):
+            if dp.get("deny_policy") is None:
+                warnings.append(f"WARNING: rollback removes application deny policy '{dp.get('name')}'.")
         preview = {"incident_id": incident_id, "action_id": req.action_id, "operations": [describe_op(o, env) for o in ops],
                    "warnings": warnings, "environment_revision": revision}
         if req.preview_only or not req.operation_token:
@@ -991,10 +1009,8 @@ def rollback(rt: Runtime, incident_id: int, req: RollbackRequest, ownership: dic
             op_row.approved_by = req.approved_by
         try:
             if not rt.settings.is_fixture:
-                validate_account(rt.adapter)
-            allowed_docs = [p["document"] for p in snapshot.get("policies", []) + snapshot.get("trust_policies", [])
-                            + snapshot.get("resource_policies", []) if p["document"] is not None]
-            validate_ops(ops, env, rt.lab, "rollback", _safety_tag(rt), allowed_docs)
+                validate_project(rt.adapter)
+            validate_ops(ops, env, rt.lab, "rollback", snapshot.get("iam_policies", []))
         except SafetyError as exc:
             raise ServiceError(403, "safety_rejected", str(exc)) from exc
         dry = rt.settings.dry_run and not rt.settings.is_fixture
@@ -1033,8 +1049,10 @@ def rollback(rt: Runtime, incident_id: int, req: RollbackRequest, ownership: dic
 
 
 def _consume_operation(db, kind: str, reference: str, token: str, revision: str) -> OperationRow:
-    rows = db.scalars(select(OperationRow).where(OperationRow.kind == kind, OperationRow.reference == reference,
-                                                 OperationRow.status == "PENDING").order_by(OperationRow.id.desc())).all()
+    env_id = _current_env_id()
+    rows = db.scalars(select(OperationRow).where(OperationRow.environment_id == env_id, OperationRow.kind == kind,
+                                                 OperationRow.reference == reference, OperationRow.status == "PENDING")
+                      .order_by(OperationRow.id.desc())).all()
     for r in rows:
         d = json.loads(r.details_json)
         if tokens_match(d.get("token"), token):
@@ -1052,7 +1070,7 @@ def _consume_operation(db, kind: str, reference: str, token: str, revision: str)
 def close(rt: Runtime, incident_id: int) -> dict:
     with session_scope() as db:
         row = db.get(IncidentRow, incident_id)
-        if row is None:
+        if row is None or row.environment_id != rt.settings.environment_id:
             raise not_found(f"incident {incident_id}")
         transition(row, "CLOSED")
         return incident_summary(row)
@@ -1061,9 +1079,10 @@ def close(rt: Runtime, incident_id: int) -> dict:
 # ---------------------------------------------------------------------------------------------- analyst feedback
 def record_feedback(incident_id: int, req: FeedbackRequest) -> dict:
     """Feedback stage of the TI lifecycle: analyst disposition, stored with the incident (latest wins, history kept)."""
+    env_id = _current_env_id()
     with session_scope() as db:
         row = db.get(IncidentRow, incident_id)
-        if row is None:
+        if row is None or row.environment_id != env_id:
             raise not_found(f"incident {incident_id}")
         analysis = json.loads(row.analysis_json or "{}")
         entry = {"disposition": req.disposition, "analyst": req.analyst, "notes": req.notes, "at": utcnow().isoformat()}
@@ -1080,8 +1099,9 @@ def rule_suggestions() -> dict:
     """
     ops: dict[tuple, dict] = {}
     sources: dict[tuple, dict] = {}
+    env_id = _current_env_id()
     with session_scope() as db:
-        for row in db.scalars(select(IncidentRow)).all():
+        for row in db.scalars(select(IncidentRow).where(IncidentRow.environment_id == env_id)).all():
             fb = (json.loads(row.analysis_json or "{}").get("analyst_feedback") or [None])[-1]
             if not fb or fb["disposition"] == "true_positive":
                 continue
@@ -1126,12 +1146,13 @@ def incident_report(rt: Runtime, incident_id: int) -> dict:
 
 def metrics(rt: Runtime) -> dict:
     now = utcnow()
+    env_id = rt.settings.environment_id
     with session_scope() as db:
-        incidents = db.scalars(select(IncidentRow)).all()
-        events_total = db.scalar(select(func.count(EventRow.id)))
-        recent = db.scalars(select(EventRow).where(EventRow.received_at >= now - timedelta(hours=1))).all()
-        actions = db.scalars(select(ActionRow).order_by(ActionRow.id.desc()).limit(10)).all()
-        verifs = db.scalars(select(VerificationRow)).all()
+        incidents = db.scalars(select(IncidentRow).where(IncidentRow.environment_id == env_id)).all()
+        events_total = db.scalar(select(func.count(EventRow.id)).where(EventRow.environment_id == env_id))
+        recent = db.scalars(select(EventRow).where(EventRow.environment_id == env_id, EventRow.received_at >= now - timedelta(hours=1))).all()
+        actions = db.scalars(select(ActionRow).where(ActionRow.environment_id == env_id).order_by(ActionRow.id.desc()).limit(10)).all()
+        verifs = db.scalars(select(VerificationRow).where(VerificationRow.environment_id == env_id)).all()
         by_sev = {s: 0 for s in ("High", "Medium", "Low")}
         by_status: dict[str, int] = {}
         det_lat, dec_lat, proc_lat = [], [], []
@@ -1190,7 +1211,7 @@ def metrics(rt: Runtime) -> dict:
                               "security_unknown": len([v for v in verifs if v.security_status == "UNKNOWN"])},
             "evaluation": json.loads(eval_path.read_text(encoding="utf-8")) if eval_path.exists() else None,
             "latency_note": "Processing latency (event received -> incident created) is measured in every mode. Detection latency and "
-                            "delivery delay use event timestamps: in fixture mode replays rebase them, so those are not AWS measurements.",
+                            "delivery delay use event timestamps: in fixture mode replays rebase them, so those are not GCP measurements.",
         }
 
 
@@ -1212,11 +1233,12 @@ def rate_threshold_suggestions(days: int = 30) -> list[dict]:
 
     window = timedelta(seconds=get_runtime_settings().correlation_window_seconds)
     expected = knowledge("expected_behavior.json")["identities"]
+    env_id = _current_env_id()
     with session_scope() as db:
         excluded = set()
-        for inc in db.scalars(select(IncidentRow)).all():
+        for inc in db.scalars(select(IncidentRow).where(IncidentRow.environment_id == env_id)).all():
             excluded |= set(json.loads(inc.evidence_json).get("supporting_event_ids", []))
-        rows = db.scalars(select(EventRow).where(EventRow.event_time >= utcnow() - timedelta(days=days))
+        rows = db.scalars(select(EventRow).where(EventRow.environment_id == env_id, EventRow.event_time >= utcnow() - timedelta(days=days))
                           .order_by(EventRow.event_time)).all()
         times: dict[str, list[datetime]] = {}
         for r in rows:

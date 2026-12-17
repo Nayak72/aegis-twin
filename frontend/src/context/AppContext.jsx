@@ -53,7 +53,7 @@ export function AppProvider({ children }) {
   const [view, setViewState] = useState(() => readJson(sessionStorage, VIEW_KEY, { mode: 'active', scenarioId: null, runId: null }))
   const [strategies, setStrategies] = useState(() => readJson(sessionStorage, STRATEGY_KEY, {}))
   const [busyAction, setBusyAction] = useState(null)
-  const [runDialog, setRunDialog] = useState(null) // { scenarioId } for the global Live AWS run dialog
+  const [runDialog, setRunDialog] = useState(null) // { scenarioId } for the global Live GCP run dialog
   const [signInOpen, setSignInOpen] = useState(false)
   const actionLock = useRef(false)
 
@@ -187,7 +187,7 @@ export function AppProvider({ children }) {
 
   // ---------------------------------------------------------------- shared lab actions
   const startScenario = useCallback(async (id, opts = {}) => {
-    if (!fixture && !opts.preview) { setRunDialog({ scenarioId: id }); return null } // Live AWS: preview + authorize first
+    if (!fixture && !opts.preview) { setRunDialog({ scenarioId: id }); return null } // Live GCP: preview + authorize first
     return runAction('start', async () => {
       const key = intentKey('start', id)
       const body = { idempotency_key: key }
@@ -227,12 +227,12 @@ export function AppProvider({ children }) {
     return r
   }), [runAction, activeWorkflowId, notify])
 
-  const resetLab = useCallback(({ approvedBy, operationToken, reactivateKeys = true, coordinate } = {}) => runAction('reset', async () => {
+  const resetLab = useCallback(({ approvedBy, operationToken, reenableServiceAccounts = true, coordinate } = {}) => runAction('reset', async () => {
     const key = intentKey('reset', 'lab')
     try {
       const r = await api.reset({
         idempotency_key: key, approved_by: approvedBy || (fixture ? 'fixture-operator' : operatorSession?.operator_name),
-        acknowledge: true, reactivate_keys: reactivateKeys, operation_token: operationToken,
+        acknowledge: true, reenable_service_accounts: reenableServiceAccounts, operation_token: operationToken,
         // The reset preview (server state when the operator confirmed) is authoritative; the polled context is a fallback.
         coordinate_active_workflow: coordinate ?? !!eligibility.reset_requires_coordination,
       })

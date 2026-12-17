@@ -1,28 +1,67 @@
-output "account_id" { value = var.account_id }
-output "region" { value = var.region }
+output "project_id" {
+  value = var.project_id
+}
 
-output "reports_user_name" { value = aws_iam_user.reports.name }
-output "reports_user_arn" { value = aws_iam_user.reports.arn }
-output "document_user_name" { value = aws_iam_user.document.name }
-output "document_user_arn" { value = aws_iam_user.document.arn }
-output "analytics_role_name" { value = aws_iam_role.analytics.name }
-output "analytics_role_arn" { value = aws_iam_role.analytics.arn }
-output "lambda_role_name" { value = aws_iam_role.lambda.name }
-output "lambda_role_arn" { value = aws_iam_role.lambda.arn }
-output "operator_user_name" { value = aws_iam_user.operator.name }
+output "project_number" {
+  value = data.google_project.lab.number
+}
 
-output "sensitive_bucket_name" { value = aws_s3_bucket.sensitive.id }
-output "sensitive_bucket_arn" { value = aws_s3_bucket.sensitive.arn }
-output "report_bucket_name" { value = aws_s3_bucket.reports.id }
-output "report_bucket_arn" { value = aws_s3_bucket.reports.arn }
-output "cloudtrail_bucket_name" { value = aws_s3_bucket.trail.id }
+output "region" {
+  value = var.region
+}
 
-output "dynamodb_table_name" { value = aws_dynamodb_table.customers.name }
-output "dynamodb_table_arn" { value = aws_dynamodb_table.customers.arn }
-output "lambda_function_name" { value = aws_lambda_function.document.function_name }
-output "lambda_function_arn" { value = aws_lambda_function.document.arn }
+output "controller_service_account" {
+  value = google_service_account.controller.email
+}
 
-output "sqs_queue_url" { value = var.enable_monitoring ? aws_sqs_queue.events[0].id : "" }
-output "sqs_queue_arn" { value = var.enable_monitoring ? aws_sqs_queue.events[0].arn : "" }
-output "cloudtrail_name" { value = var.enable_monitoring ? aws_cloudtrail.lab[0].name : "" }
-output "eventbridge_rules" { value = [for r in local.rules : r.name] }
+output "reports_service_account" {
+  value = google_service_account.reports.email
+}
+
+output "document_service_account" {
+  value = google_service_account.document.email
+}
+
+output "analytics_service_account" {
+  value = google_service_account.analytics.email
+}
+
+output "document_caller_service_account" {
+  value = google_service_account.document_caller.email
+}
+
+output "sensitive_bucket" {
+  value = google_storage_bucket.sensitive.name
+}
+
+output "report_bucket" {
+  value = google_storage_bucket.report.name
+}
+
+output "firestore_database" {
+  value = google_firestore_database.default.name
+}
+
+output "artifact_registry_repository" {
+  value = "${var.region}-docker.pkg.dev/${var.project_id}/${google_artifact_registry_repository.lab_repo.repository_id}"
+}
+
+output "document_service" {
+  value = "${var.resource_prefix}-document-service"
+}
+
+output "document_service_url" {
+  value = var.deploy_cloud_run ? google_cloud_run_v2_service.document_service[0].uri : ""
+}
+
+output "logging_sink" {
+  value = google_logging_project_sink.audit_sink.name
+}
+
+output "pubsub_topic" {
+  value = google_pubsub_topic.audit_events.name
+}
+
+output "pubsub_subscription" {
+  value = google_pubsub_subscription.audit_pull.name
+}

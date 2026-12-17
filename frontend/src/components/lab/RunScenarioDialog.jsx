@@ -5,8 +5,8 @@ import { useApp } from '../../context/AppContext'
 import { healthLabel, healthTone } from '../../lib/outcomes'
 import { ChangeList, ConfirmDialog, Notice, SkeletonRows, StatusDot } from '../ui'
 
-// Global (header-launched) Live AWS run dialog: server-side preview -> explicit operator authorization -> start.
-// Fixture mode starts directly (no AWS change, no dialog). The preview is persisted server-side; nothing here is a
+// Global (header-launched) Live GCP run dialog: server-side preview -> explicit operator authorization -> start.
+// Fixture mode starts directly (no GCP change, no dialog). The preview is persisted server-side; nothing here is a
 // token the browser keeps.
 export default function RunScenarioDialog() {
   const { runDialog, setRunDialog, startScenario, busyAction, scenarios, operatorSession, setSignInOpen } = useApp()
@@ -20,7 +20,7 @@ export default function RunScenarioDialog() {
     if (!sid) return undefined
     if (!operatorSession?.authenticated) { setRunDialog(null); setSignInOpen(true); return undefined }
     let live = true
-    api.workflowPreview(sid, { reactivate_keys: true }).then((p) => { if (live) setPreview(p) }).catch((e) => { if (live) setError(e) })
+    api.workflowPreview(sid, { reenable_service_accounts: true }).then((p) => { if (live) setPreview(p) }).catch((e) => { if (live) setError(e) })
     return () => { live = false }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sid])
@@ -34,11 +34,11 @@ export default function RunScenarioDialog() {
   return (
     <ConfirmDialog open={!!sid} onCancel={() => setRunDialog(null)} onConfirm={confirm} danger width={780} icon={Play}
       busy={busyAction === 'start'} blocked={!preview || !preview.eligible}
-      title={`Run scenario ${sc?.number ?? ''} · ${sc?.title || sid || ''} in Live AWS`} confirmLabel="Authorize and start">
+      title={`Run scenario ${sc?.number ?? ''} · ${sc?.title || sid || ''} in Live GCP`} confirmLabel="Authorize and start">
       {error && <Notice tone="bad" title="Preview failed.">{error.message}</Notice>}
       {!preview && !error && <SkeletonRows rows={5} />}
       {preview && <>
-        <Notice tone="bad" title="Live AWS execution.">Restores the verified baseline, archives any active run, activates this scenario in the allowlisted account and runs every stage automatically. It pauses only for genuine evidence waits or a containment outside the envelope you authorize here.</Notice>
+        <Notice tone="bad" title="Live GCP execution.">Restores the verified baseline, archives any active run, activates this scenario in the configured lab project and runs every stage automatically. It may pause for live evidence or fresh authorization when the plan or containment scope changes.</Notice>
         {preview.blockers?.length > 0 && <Notice tone="bad" title="Blocked — nothing will be changed.">
           <ul className="list-disc pl-4">{preview.blockers.map((b, i) => <li key={i}><span className="mono">{b.code}</span>: {b.detail}</li>)}</ul></Notice>}
         {preview.disruption_disclosure && <Notice tone="warn" title="Expected legitimate-service disruption.">{preview.disruption_disclosure.summary}</Notice>}
@@ -46,7 +46,7 @@ export default function RunScenarioDialog() {
         {preview.preconditions?.length > 0 && <ul className="space-y-1">{preview.preconditions.map((c) => <li key={c.check} className="text-xs"><StatusDot tone={healthTone(c)}>{healthLabel(c)} · {c.detail || c.check}</StatusDot></li>)}</ul>}
         <div><div className="t-label mb-1.5">Baseline restoration</div><ChangeList changes={preview.baseline_restoration} /></div>
         <div><div className="t-label mb-1.5">Scenario setup</div><ChangeList changes={preview.scenario_setup} /></div>
-        {preview.known_sessions?.length > 0 && <Notice tone="warn" title="Known controlled sessions.">{preview.known_sessions.length} role session(s) from earlier runs are still valid; restoration keeps them contained until they expire.</Notice>}
+        {preview.known_sessions?.length > 0 && <Notice tone="warn" title="Known impersonation sessions.">{preview.known_sessions.length} temporary credential session(s) from earlier runs are still valid; restoration keeps them contained until they expire.</Notice>}
         <fieldset className="text-xs space-y-1.5 border border-line-subtle rounded-md p-3">
           <legend className="t-label px-1">Containment authorization envelope</legend>
           <label className="flex items-center gap-2"><input type="radio" name="scope" checked={scopeMode === 'activation_and_containment'} onChange={() => setScopeMode('activation_and_containment')} />

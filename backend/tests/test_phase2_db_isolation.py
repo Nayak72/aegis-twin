@@ -21,7 +21,7 @@ def test_canonical_modes_and_isolated_default_databases(monkeypatch, tmp_path):
     assert s_fix.mode == "fixture"
     assert s_fix.mode_label == "Fixture"
     assert s_fix.environment_id == "fixture:local"
-    assert s_fix.database_url.endswith("/aegistwin_fixture.db")
+    assert s_fix.database_url.endswith("/aegistwin_fixture_gcp.db")
 
     # Reject unknown mode (rehearsal / dry_run / aws_live)
     with pytest.raises(ConfigError):
@@ -29,30 +29,22 @@ def test_canonical_modes_and_isolated_default_databases(monkeypatch, tmp_path):
     with pytest.raises(ConfigError):
         Settings(mode="aws_live").validate()
 
-    # AWS mode with legacy default DATABASE_URL resolves to aegistwin_aws.db
-    monkeypatch.setenv("AEGIS_MODE", "aws")
+    # Live GCP uses its own database and immutable project identity.
+    monkeypatch.setenv("AEGIS_MODE", "gcp")
     monkeypatch.setenv("DATABASE_URL", "sqlite:///./aegistwin.db")
-    monkeypatch.setenv("AEGIS_ALLOWED_ACCOUNT_ID", "111122223333")
-    monkeypatch.setenv("AWS_REGION", "ap-southeast-2")
-    monkeypatch.setenv("OPERATOR_USER_NAME", "op-user")
-    monkeypatch.setenv("SQS_QUEUE_URL", "https://sqs.ap-southeast-2.amazonaws.com/111122223333/q")
-    for var in (
-        "REPORTS_USER_NAME",
-        "DOCUMENT_USER_NAME",
-        "ANALYTICS_ROLE_NAME",
-        "LAMBDA_ROLE_NAME",
-        "SENSITIVE_BUCKET_NAME",
-        "REPORT_BUCKET_NAME",
-        "CLOUDTRAIL_BUCKET_NAME",
-        "DYNAMODB_TABLE_NAME",
-        "LAMBDA_FUNCTION_NAME",
-    ):
-        monkeypatch.setenv(var, f"val-{var.lower()}")
-    s_aws = load_settings(tmp_path / "missing.env")
-    assert s_aws.mode == "aws"
-    assert s_aws.mode_label == "Live AWS"
-    assert s_aws.environment_id == "aws:111122223333:ap-southeast-2"
-    assert s_aws.database_url.endswith("/aegistwin_aws.db")
+    monkeypatch.setenv("GCP_PROJECT_ID", "aegistwin-test")
+    monkeypatch.setenv("GCP_PROJECT_NUMBER", "111122223333")
+    monkeypatch.setenv("GCP_REGION", "us-central1")
+    for name in ("CONTROLLER", "REPORTS", "DOCUMENT", "ANALYTICS", "DOCUMENT_CALLER"):
+        monkeypatch.setenv(f"GCP_{name}_SERVICE_ACCOUNT", f"{name.lower()}@aegistwin-test.iam.gserviceaccount.com")
+    for var in ("GCP_SENSITIVE_BUCKET", "GCP_REPORT_BUCKET", "GCP_DOCUMENT_SERVICE", "GCP_PUBSUB_SUBSCRIPTION"):
+        monkeypatch.setenv(var, "test-resource")
+    monkeypatch.setenv("GCP_DOCUMENT_SERVICE_URL", "https://example.test")
+    s_gcp = load_settings(tmp_path / "missing.env")
+    assert s_gcp.mode == "gcp"
+    assert s_gcp.mode_label == "Live GCP"
+    assert s_gcp.environment_id == "gcp:aegistwin-test:111122223333:us-central1"
+    assert s_gcp.database_url.endswith("/aegistwin_gcp.db")
 
 
 def test_db_constraints_enforce_single_active_run_and_env_scoped_idempotency(tmp_path):

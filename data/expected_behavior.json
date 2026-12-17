@@ -1,90 +1,64 @@
 {
-  "description": "Planning stage of the threat-intelligence lifecycle: expected API operations per lab identity. Patterns use shell-style wildcards against logical resource ids. expected_source_cidrs lists the networks each identity normally operates from (empty or missing = not checked).",
+  "description": "Expected GCP API / Cloud Audit Log behavior profile per logical laboratory service account. Patterns match normalized GCP serviceName + operation + logical resource IDs.",
   "identities": {
-    "lab-reports-user": {
+    "reports": {
       "expected_operations": [
         {
-          "event_source": "s3.amazonaws.com",
-          "event_name": "GetObject",
-          "resources": [
-            "aegis-report-assets"
-          ]
-        },
-        {
-          "event_source": "s3.amazonaws.com",
-          "event_name": "ListObjects*",
-          "resources": [
-            "aegis-report-assets"
-          ]
-        },
-        {
-          "event_source": "sts.amazonaws.com",
-          "event_name": "GetCallerIdentity",
-          "resources": [
-            "*"
-          ]
+          "service_name": "storage.googleapis.com",
+          "operations": ["storage.objects.get", "storage.objects.list"],
+          "resources": ["report-bucket"]
         }
       ],
       "max_operations_per_window": 6,
-      "expected_source_cidrs": [
-        "10.20.0.0/16"
-      ]
+      "expected_source_cidrs": ["10.20.0.0/16"]
     },
-    "lab-document-user": {
+    "document-caller": {
       "expected_operations": [
         {
-          "event_source": "lambda.amazonaws.com",
-          "event_name": "Invoke",
-          "resources": [
-            "aegis-document-service"
-          ]
+          "service_name": "run.googleapis.com",
+          "operations": ["run.routes.invoke", "document_service.process"],
+          "resources": ["document-service"]
         },
         {
-          "event_source": "sts.amazonaws.com",
-          "event_name": "GetCallerIdentity",
-          "resources": [
-            "*"
-          ]
+          "service_name": "document_service",
+          "operations": ["document_service.process", "run.routes.invoke"],
+          "resources": ["document-service"]
         }
       ],
       "max_operations_per_window": 5,
-      "expected_source_cidrs": [
-        "10.20.0.0/16"
-      ]
+      "expected_source_cidrs": ["10.20.0.0/16"]
     },
-    "lab-analytics-role": {
+    "analytics": {
       "expected_operations": [],
       "max_operations_per_window": 5,
-      "expected_source_cidrs": [
-        "10.20.0.0/16"
-      ]
+      "expected_source_cidrs": ["10.20.0.0/16"]
     },
-    "lab-lambda-role": {
+    "document": {
       "expected_operations": [
         {
-          "event_source": "s3.amazonaws.com",
-          "event_name": "GetObject",
-          "resources": [
-            "aegis-sensitive-data"
-          ]
+          "service_name": "storage.googleapis.com",
+          "operations": ["storage.objects.get"],
+          "resources": ["sensitive-bucket"]
         },
         {
-          "event_source": "dynamodb.amazonaws.com",
-          "event_name": "GetItem",
-          "resources": [
-            "aegis-customers"
-          ]
-        },
-        {
-          "event_source": "logs.amazonaws.com",
-          "event_name": "*",
-          "resources": [
-            "*"
-          ]
+          "service_name": "firestore.googleapis.com",
+          "operations": ["google.firestore.v1.Firestore.GetDocument", "datastore.entities.get"],
+          "resources": ["firestore-db"]
         }
       ],
       "max_operations_per_window": null,
-      "service_role": true
+      "service_account": true
+    },
+    "controller": {
+      "expected_operations": [
+        {
+          "service_name": "*",
+          "operations": ["*"],
+          "resources": ["*"]
+        }
+      ],
+      "max_operations_per_window": null,
+      "service_account": true
     }
   },
   "authorized_operators": [

@@ -34,7 +34,7 @@ def _env_payload(env):
 
 @router.get("/monitoring/health")
 def monitoring_health(detailed: bool = Query(False)):
-    """Read-only check of the event pipeline (trail logging, rules enabled, queue backlog) in AWS mode."""
+    """Read-only check of the event pipeline (Cloud Logging sink, Data Access audit logs, Pub/Sub backlog) in Live GCP mode."""
     import inspect
 
     rt = get_runtime()
@@ -45,8 +45,8 @@ def monitoring_health(detailed: bool = Query(False)):
         out = dict(out)
         out["listener_runtime"] = {
             "event_poll_enabled": bool(rt.settings.event_poll_enabled),
-            "sqs_consumer_active": rt.consumer is not None,
-            "cloudtrail_log_poller_active": getattr(rt, "log_poller", None) is not None,
+            "pubsub_consumer_active": rt.consumer is not None,
+            "cloud_logging_poller_active": getattr(rt, "log_poller", None) is not None,
             **dict(rt.monitor),
         }
     return out
@@ -54,11 +54,11 @@ def monitoring_health(detailed: bool = Query(False)):
 
 @router.post("/monitoring/guardrail-sweep")
 def guardrail_sweep():
-    """AWS mode: cross-check every lab permission with AWS's IAM policy simulator; learns organization SCP denials."""
+    """Live GCP mode: cross-check lab permissions with GCP Policy Troubleshooter and organization constraints."""
     rt = get_runtime()
     out = inc.guardrail_sweep(rt, rt.environment(fresh=True))
-    if any(r.get("allowed_by_org") is False for r in out.get("results", [])):
-        rt.environment(fresh=True)  # re-apply learned guardrails to the cached environment
+    if any(r.get("allowed_by_org") is False or r.get("oracle_decision") == "DENY" for r in out.get("results", [])):
+        rt.environment(fresh=True)  # re-apply learned constraints to the cached environment
     return out
 
 

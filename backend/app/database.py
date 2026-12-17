@@ -24,6 +24,7 @@ _engine = None
 _SessionLocal = None
 LAST_MIGRATION: dict | None = None
 _ARN_ACCOUNT_RE = re.compile(r"arn:aws:[^:]*:[^:]*:(\d{12}):")
+_GCP_PROJECT_RE = re.compile(r"projects/([a-z][a-z0-9-]{4,28}[a-z0-9])/")
 
 
 def _sqlite_path(url: str) -> Path | None:
@@ -402,7 +403,7 @@ def migrate(
         conn.execute(
             text(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at, notes) VALUES "
-                "('v2_schema_isolation', :ts, :notes)"
+                "('v3_gcp_schema_isolation', :ts, :notes)"
             ),
             {"ts": datetime.now(timezone.utc).isoformat(), "notes": f"added={len(missing)},rebuilt={len(rebuild_tables)}"},
         )
@@ -416,6 +417,24 @@ def migrate(
         )
     if existing:
         out["provenance"] = _migrate_legacy_provenance(engine, default_region=region)
+        if mode == "gcp" and environment_id:
+            with engine.begin() as conn:
+                tables = set(inspect(conn).get_table_names())
+                # Quarantine any legacy AWS events lacking GCP provider marker so they can never satisfy GCP gates.
+                if "events" in tables:
+                    conn.execute(
+                        text(
+                            "UPDATE events SET provider = 'aws' "
+                            "WHERE (environment_id LIKE 'aws:%' OR data_source IN ('sqs','cloudtrail','s3','eventbridge'))"
+                        )
+                    )
+                    conn.execute(
+                        text(
+                            "INSERT OR IGNORE INTO schema_migrations (version, applied_at, notes) "
+                            "VALUES ('v3_gcp_provider_isolation', :ts, :notes)"
+                        ),
+                        {"ts": datetime.now(timezone.utc).isoformat(), "notes": f"env={environment_id}"},
+                    )
 
     global LAST_MIGRATION
     LAST_MIGRATION = out

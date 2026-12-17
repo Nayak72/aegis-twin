@@ -1,48 +1,40 @@
 {
-  "id": "excessive_s3_access",
+  "id": "excessive_storage_access",
   "number": 1,
-  "title": "Compromised credential and excessive S3 access",
-  "description": "The reporting identity is treated as potentially compromised. A controlled excessive-permission policy allows it to read dummy sensitive S3 documents beyond its reporting responsibilities.",
-  "affected_identity": "lab-reports-user",
+  "title": "Excessive Cloud Storage access",
+  "description": "A bounded IAM deviation grants the reporting service account storage.objectViewer on the sensitive Cloud Storage bucket beyond its reporting duties.",
+  "affected_identity": "reports",
   "critical_targets": [
-    "aegis-sensitive-data"
+    "sensitive-bucket"
   ],
-  "expected_result": "Further access to the sensitive bucket is blocked; Reporting Service stays functional with targeted restoration.",
+  "expected_result": "Unauthorized sensitive bucket access is removed; Reporting Service stays functional with 0% disruption.",
   "setup_operations": [
     {
-      "op": "put_inline_policy",
-      "target": "lab-reports-user",
-      "policy_name": "aegistwin-scenario-excessive-s3",
-      "document": {
-        "Version": "2012-10-17",
-        "Statement": [
-          {
-            "Sid": "ScenarioExcessiveS3",
-            "Effect": "Allow",
-            "Action": [
-              "s3:GetObject",
-              "s3:ListBucket"
-            ],
-            "Resource": [
-              "arn:aws:s3:::${sensitive_bucket}",
-              "arn:aws:s3:::${sensitive_bucket}/*"
-            ]
-          }
-        ]
-      },
-      "description": "Controlled scenario deviation (lab only)"
+      "op": "add_iam_binding_member",
+      "target": "sensitive-bucket",
+      "target_type": "bucket",
+      "resource_name": "//storage.googleapis.com/projects/_/buckets/${sensitive_bucket}",
+      "role": "roles/storage.objectViewer",
+      "member": "serviceAccount:${reports_sa_email}",
+      "description": "Controlled scenario deviation granting sensitive-bucket read to reports SA"
     }
   ],
   "events_file": "scenario_1_events.json",
-  "aws_activity": [
+  "controlled_activity": [
     {
       "identity": "reports",
-      "call": "s3_get_object",
-      "resource": "aegis-sensitive-data",
+      "call": "gcs_get_object",
+      "resource": "sensitive-bucket",
       "keys": [
         "documents/customer001.json",
         "documents/customer002.json"
       ]
     }
-  ]
+  ],
+  "expected_evidence_categories": [
+    "policy_deviation",
+    "unexpected_resource_access",
+    "critical_data_access"
+  ],
+  "reset_requirements": "Restore approved bucket IAM bindings and confirm sensitive objects are denied to reports SA."
 }

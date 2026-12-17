@@ -59,7 +59,7 @@ def rollback(incident_id: int, req: RollbackRequest, request: Request):
 
 @router.post("/lab/reset/preview")
 def reset_preview(req: ResetPreviewRequest | None = None):
-    return lab_reset.preview(get_runtime(), (req or ResetPreviewRequest()).reactivate_keys)
+    return lab_reset.preview(get_runtime(), (req or ResetPreviewRequest()).reenable_service_accounts)
 
 
 @router.post("/lab/reset")

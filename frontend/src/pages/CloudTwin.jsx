@@ -16,7 +16,7 @@ const POST_REMEDIATION = new Set(['REMEDIATED', 'VERIFIED', 'PARTIALLY_CONTAINED
 
 export function defaultStage(workspace) {
   const st = workspace?.active ? workspace?.status : workspace?.last_completed_status || workspace?.status
-  if (!workspace?.run) return 'attack'
+  if (!workspace?.run) return 'baseline'
   // After a Lab Reset the run's latest state is the verified baseline captured at reset (not the old attack graph).
   if (!workspace.active && workspace.run?.status === 'RESET') return workspace.available_stages?.includes('reset') ? 'reset' : 'baseline'
   if (st === 'ROLLED_BACK') return 'rolled_back'

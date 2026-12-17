@@ -1,65 +1,27 @@
-# Demo Guide
+# AegisTwin GCP demo
 
-## Before the demo
-- `python scripts/setup_local.py`, then start the backend and `npm --prefix frontend run dev`; open http://localhost:5173.
-- Optional: `python scripts/run_evaluation.py` so the Reports page shows evaluation results.
-- Each mode has its own database (`backend/aegistwin_fixture.db`, `backend/aegistwin_aws.db`). A migration backs the
-  database up first (`*.bak-<timestamp>`, WAL-safe).
+For a repeatable offline demonstration, use **Fixture mode**. Fixture data and simulated IAM behavior are synthetic; they are not live GCP evidence. Live GCP setup and validation are separate and currently unverified; consult [migration status](GCP_MIGRATION_STATUS.md) and the [GCP runbook](GCP_RUNBOOK.md). The [AWS-era demo](archive/aws/DEMO_GUIDE.md) is retained for historical reference.
 
-## Choose a mode (`.env`)
-- `AEGIS_MODE=fixture` — offline, deterministic, no AWS. Safest for a time-boxed demo.
-- `AEGIS_MODE=aws` — the real lab in ap-southeast-2. Requires `AEGIS_OPERATOR_SECRET` (operator sign-in), readable
-  Organizations guardrails (see `AWS_SETUP.md`) and `AEGIS_DRY_RUN=false`. With `AEGIS_DRY_RUN=true` every live
-  mutation is refused (a fail-closed guard, not a preview mode).
+## Start the Fixture demo
 
-## Before the audience arrives
-1. Header: mode indicator, lab health (**Baseline verified**), monitoring; in Live AWS, **Sign in** as the operator.
-2. If the header shows **Recovery required** or **Baseline unverified**, use the red banner: *Reverify baseline*
-   (read-only) or *Lab Reset…*. New scenarios stay blocked until it is resolved.
+1. Configure `AEGIS_MODE=fixture` with the [Fixture template](../.env.fixture.example). Start the backend and frontend using the commands in [README](../README.md); open the frontend address printed by Vite. Fixture mode uses local synthetic resources and requires no GCP credentials.
+2. Check lab health. If recovery is required or the baseline is unverified, inspect the recovery information and use the appropriate baseline reverify or Lab Reset before beginning another exercise.
+3. Select a scenario and start the shared workflow. Follow its timeline through report generation; navigating pages does not require rerunning the scenario.
 
-## One action per scenario
-Pick a scenario (header selector or Overview) and press **Run scenario**. Fixture starts immediately. Live AWS opens a
-preview: exact baseline restoration and scenario setup, blockers, Scenario 4 disruption disclosure, and the containment
-envelope you pre-authorize (max disruption, allowed targets). The global timeline under the header then shows every
-real backend stage and progress. Move freely between the seven pages: they all follow the same workflow and run. Nothing
-needs to be run again.
+## What to show
 
-The workflow pauses only for:
-- **Waiting for evidence** (Live AWS): real CloudTrail delivery; the run and its evidence survive refresh, tab close and
-  a backend restart.
-- **Review & authorize** (Live AWS): the selected containment is outside the authorized envelope (e.g. Scenario 4's
-  80% Document Service disruption with a 0.25 envelope). Authorizing returns to *Revalidate containment* before any
-  change.
+| View | Demonstration |
+| --- | --- |
+| Overview | Selected scenario, workflow stage and lab health. |
+| Cloud Twin | Baseline, attack, predicted and actual graph views for the selected run. |
+| Threat Intelligence and Analysis | GCP audit evidence, detections and reachable resources. |
+| Containment Simulator and Remediation | Candidate strategies, predicted disruption, execution and security versus service availability verification. |
+| Reports | The run's report and execution history; historical browsing is read-only. |
 
-| Page | What to show |
-|---|---|
-| Overview | Lab running scenario N; health checks |
-| Cloud Twin | Baseline → attack → predicted → actual/reset graph for the run (stable layout across polls) |
-| Threat Intelligence | Evidence timeline, rules R01–R06, MITRE mapping |
-| Attack Analysis | Attack paths and blast radius from the attack snapshot |
-| Containment Simulator | Strategies with R, D, S; the recommendation the workflow selected |
-| Remediation | Containment stages, executed strategy, verification (security vs availability), Rollback / Lab Reset |
-| Reports | The workflow's immutable report revision (JSON/HTML with the same digest); executions list per scenario |
+The four scenarios model excessive Cloud Storage access, service-account impersonation and Firestore access, unauthorized Cloud Run invocation, and abnormal use by the legitimate document caller. Scenario 2 demonstrates that removing a Token Creator binding does not invalidate an already-issued credential. Scenario 4 can require disrupting the legitimate Document Service caller; show security and availability outcomes separately. The detailed baseline and ownership rules are in [GCP IAM model](GCP_IAM_MODEL.md).
 
-## Scenario notes
-- **Scenario 1** – direct S3 exposure; restoring the approved policy contains it with 0% disruption.
-- **Scenario 2** – a role session was already issued: only the combined plan (contain caller + revoke sessions)
-  fully contains; after Lab Reset the unexpired session stays contained (*Baseline · sessions contained*).
-- **Scenario 3** – Lambda-mediated path to two critical assets.
-- **Scenario 4** – legitimate path abused: containment disrupts the Document Service; the outcome is reported as
-  *Contained with disruption* (security PASS, availability FAIL), never as plain success.
+## Reset and history
 
-## Recovery and history
-- **Lab Reset** (sidebar or recovery banner) restores and verifies the baseline and archives the active run. During an
-  evidence or authorization wait it cancels that workflow first (run and report preserved).
-- **Rollback** (Remediation) restores the pre-containment snapshot of the run; it is distinct from Reset.
-- **Reports → Executions → Open in workspace** opens a historical run read-only; **Return to Active Run** goes back.
+Review Lab Reset before authorizing it. Reset restores and checks the approved managed baseline and archives the run when successful; a failure or `RESTORED_UNVERIFIED` result must not be shown as a verified baseline. Temporary protection can remain while a known Scenario 2 credential has not expired. Rollback restores a pre-containment state and is distinct from Lab Reset. Use Reports to open historical executions and return to the active run.
 
-## Common errors
-| Code | Meaning |
-|---|---|
-| `workflow_in_progress` | Another workflow/reset/rollback owns the lab (also across tabs) |
-| `recovery_required` / `baseline_unverified` | Resolve with Reverify baseline or Lab Reset first |
-| `operator_session_required` | Sign in (Live AWS) |
-| `dry_run_blocked` | `AEGIS_DRY_RUN=true` in Live AWS mode |
-| `authorization_guardrails_unknown` | Organizations SCP/RCP hierarchy unreadable: Live AWS execution is blocked |
+Live GCP mode additionally requires operator sign-in, reviewed authorization, scoped changes and live evidence. Review-only previews do not authorize a mutation. Do not demonstrate real changes until the dedicated project, preflight, reviewed plans and explicit live validation are ready; follow the [runbook](GCP_RUNBOOK.md).

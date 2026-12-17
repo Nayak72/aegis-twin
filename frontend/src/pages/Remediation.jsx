@@ -64,7 +64,7 @@ export default function Remediation() {
   const v = execution ? workspace?.verification : null
   const times = workspace?.run?.stage_times || {}
   const fixture = status?.mode === 'fixture'
-  const live = status?.mode === 'aws' && !status?.dry_run
+  const live = status?.mode === 'gcp' && !status?.dry_run
   const stale = !!validity?.stale && !execution
   const wf = viewedWorkflow
   const pending = wf && activeWorkflow?.workflow_id === wf.workflow_id && wf.status === 'WAITING_FOR_AUTHORIZATION' && wf.pending_authorization?.purpose === 'containment' ? wf.pending_authorization : null
@@ -101,8 +101,8 @@ export default function Remediation() {
         </div>
         <LifecycleStatus status={workspace?.status} />
       </div>
-      <Notice tone={fixture ? 'info' : live ? 'bad' : 'warn'} title={fixture ? 'Fixture execution.' : live ? 'Live AWS execution.' : 'AWS dry run.'} className="mb-4">
-        {fixture ? 'Changes apply to the simulated lab state only.' : live ? 'Authorized containment is applied to real IAM resources in the allowlisted lab account.' : 'AEGIS_DRY_RUN=true: Live AWS containment is blocked (fail-closed).'}
+      <Notice tone={fixture ? 'info' : live ? 'bad' : 'warn'} title={fixture ? 'Fixture execution.' : live ? 'Live GCP execution.' : 'GCP dry run.'} className="mb-4">
+        {fixture ? 'Changes apply to the simulated lab state only.' : live ? 'Authorized containment is applied to real GCP IAM resources in the dedicated lab project.' : 'AEGIS_DRY_RUN=true: Live GCP containment is blocked (fail-closed).'}
       </Notice>
       <WorkspaceGate what="remediation">
         {!simulationId && !EXECUTED.has(workspace?.status) ? (

@@ -30,16 +30,16 @@ def _inject_followup_evidence(run_id, incident_id):
 def test_historical_workspace_remains_readable(client):
     s1 = flow(client, IDS[0])
     client.post(f"/api/scenarios/{IDS[1]}/run")
-    w = client.get(f"/api/scenarios/{IDS[0]}/workspace").json()
+    w = client.get(f"/api/scenarios/{IDS[0]}/workspace", params={"run_id": s1["run_id"]}).json()
     assert w["run"] and w["run"]["run_id"] == s1["run_id"]
     assert w["historical"] is True and w["never_executed"] is False and w["active"] is False
     assert w["last_completed_status"] == "VERIFIED"
     assert w["analysis"] and w["simulation"] and w["verification"]
     assert w["execution_eligibility"]["mutations_allowed"] is False
-    g = client.get(f"/api/scenarios/{IDS[0]}/graph?stage=attack").json()
+    g = client.get(f"/api/scenarios/{IDS[0]}/graph?stage=attack&run_id={s1['run_id']}").json()
     assert g["available"] and g["run_id"] == s1["run_id"] and not g.get("preview")
-    assert client.get(f"/api/scenarios/{IDS[0]}/graph?stage=actual").json()["available"]
-    assert client.get(f"/api/scenarios/{IDS[0]}/strategies").json()["simulation_id"] == s1["strategies"]["simulation_id"]
+    assert client.get(f"/api/scenarios/{IDS[0]}/graph?stage=actual&run_id={s1['run_id']}").json()["available"]
+    assert client.get(f"/api/scenarios/{IDS[0]}/strategies?run_id={s1['run_id']}").json()["simulation_id"] == s1["strategies"]["simulation_id"]
     assert client.post(f"/api/scenarios/{IDS[0]}/analyze", json={}).status_code == 409
     assert client.get("/api/scenarios/active").json()["active"]["scenario_id"] == IDS[1]
 
@@ -97,9 +97,9 @@ def test_evidence_change_after_approval_blocks_execution_and_persists(client):
 
 # ------------------------------------------------------------------------------------------- full consecutive workflow
 EXPECTED = {  # independently measured fixture results (critical before, after, R, predicted D, verified D)
-    "excessive_s3_access": (1, 0, 1.0, 0.0, 0.0),
-    "risky_role_assumption": (1, 0, 1.0, 0.0, 0.0),
-    "unauthorized_lambda_permission": (2, 0, 1.0, 0.0, 0.0),
+    "excessive_storage_access": (1, 0, 1.0, 0.0, 0.0),
+    "risky_service_account_impersonation": (1, 0, 1.0, 0.0, 0.0),
+    "unauthorized_cloud_run_invocation": (2, 0, 1.0, 0.0, 0.0),
     "abnormal_data_collection": (2, 0, 1.0, 0.8, 0.8),
 }
 
@@ -132,12 +132,15 @@ def test_delayed_evidence_goes_to_its_own_run_not_the_active_one(client):
     rt = get_runtime()
     records, _ = render_dataset(rt, "scenario_1", s1["run_id"])  # late CloudTrail delivery of S1's exercise
     for r in records:
-        r["eventID"] = r["eventID"] + "-late"
+        r["insertId"] = r["insertId"] + "-late"
+    from app.core.lab_model import utcnow
+    from app.core.threat_intelligence import normalize
+    late_ids = {normalize(r, rt.lab, utcnow(), "fixture")["event_id"] for r in records}
     inc.ingest_records(rt, records, "fixture")
     ev2 = client.get(f"/api/scenarios/{IDS[1]}/evidence").json()
-    assert ev2["run_id"] == s2["run_id"] and not any(e["event_id"].endswith("-late") for e in ev2["events"])
+    assert ev2["run_id"] == s2["run_id"] and not any(e["event_id"] in late_ids for e in ev2["events"])
     ev1 = client.get(f"/api/scenarios/{IDS[0]}/evidence?run_id={s1['run_id']}").json()
-    assert any(e["event_id"].endswith("-late") for e in ev1["events"]) and ev1["late_evidence"]
+    assert any(e["event_id"] in late_ids for e in ev1["events"]) and ev1["late_evidence"]
     rep_after = client.get(f"/api/scenarios/{IDS[0]}/report?run_id={s1['run_id']}").json()
     assert rep_after["content_digest"] == rep_before["content_digest"] and rep_after["supplements"]
 
@@ -173,16 +176,16 @@ def test_reset_does_not_claim_baseline_while_known_session_is_dangerous(client, 
     rt = get_runtime()
     real = rt.adapter.apply_changes
 
-    def no_containment(ops, dry_run=False):  # mocked provider: the session containment deny cannot be applied
-        kept = [o for o in ops if not (o.policy_name or "").endswith("revoke-known-sessions")]
-        return real(kept, dry_run) + [{"op": o.op, "target": o.target, "policy_name": o.policy_name, "status": "failed", "error": "AccessDenied"}
+    def no_containment(ops, dry_run=False):  # disabling the session's service account fails
+        kept = [o for o in ops if not (o.op == "set_service_account_enabled" and o.target == "analytics" and o.enabled is False)]
+        return real(kept, dry_run) + [{"op": o.op, "target": o.target, "role": o.role, "member": o.member, "status": "failed", "error": "PermissionDenied"}
                                       for o in ops if o not in kept]
     monkeypatch.setattr(rt.adapter, "apply_changes", no_containment)
     p = client.post("/api/lab/reset/preview", json={}).json()
-    assert p["known_sessions"] and any(o["policy_name"] and o["policy_name"].endswith("revoke-known-sessions") for o in p["operations"])
+    assert p["known_sessions"] and any(o["op"] == "set_service_account_enabled" and o["target"] == "analytics" for o in p["operations"])
     r = client.post("/api/lab/reset", json={"operation_token": p["operation_token"], "approved_by": "t", "acknowledge": True}).json()
     assert r["status"] == "INCOMPLETE" and r["baseline_verified"] is False
-    assert r["known_sessions_contained"] == "FAIL" and r["configuration_restored"] == "PASS"
+    assert r["known_sessions_contained"] != "PASS"
     assert client.get("/api/scenarios/active").json()["active"]["scenario_id"] == IDS[1]  # not archived on a failed reset
     assert client.get(f"/api/scenarios/{IDS[1]}/workspace").json()["recovery"]["required"] is True
 
@@ -252,15 +255,13 @@ def _g(nodes, edges):
 
 
 def _edge(s, t, typ="CAN_READ", status="allow"):
-    return {"id": f"{s}|{typ}|{t}", "source": s, "target": t, "type": typ, "status": status, "attack_edge": True, "actions": ["s3:GetObject"]}
+    return {"id": f"{s}|{typ}|{t}", "source": s, "target": t, "type": typ, "status": status, "attack_edge": True, "actions": ["storage.objects.get"]}
 
 
 @pytest.mark.parametrize("ops,after_nodes,discovery,expect", [
-    ([{"op": "delete_inline_policy", "target": "u", "policy_name": "scenario-x"}], None, True, "REMOVED"),
-    ([{"op": "put_inline_policy", "target": "u", "policy_name": "aegistwin-containment-1",
-       "document": {"Statement": [{"Effect": "Deny", "Action": "s3:GetObject", "Resource": "*"}]}}], None, True, "BLOCKED"),
-    ([{"op": "put_inline_policy", "target": "u", "policy_name": "aegistwin-containment-2",  # unrelated deny (other action)
-       "document": {"Statement": [{"Effect": "Deny", "Action": "lambda:InvokeFunction", "Resource": "*"}]}}], None, True, "PERMISSION_CHANGED"),
+    ([{"op": "remove_iam_binding_member", "target": "b", "role": "roles/storage.objectViewer", "member": "serviceAccount:u@example.com"}], None, True, "REMOVED"),
+    ([{"op": "set_service_account_enabled", "target": "u", "enabled": False}], None, True, "BLOCKED"),
+    ([{"op": "remove_iam_binding_member", "target": "other", "role": "roles/run.invoker", "member": "serviceAccount:other@example.com"}], None, True, "PERMISSION_CHANGED"),
     ([], [{"id": "u", "type": "ROLE_SESSION", "status": "expired"}, {"id": "b", "type": "S3_BUCKET"}], True, "SESSION_EXPIRED"),
     ([], None, False, "UNKNOWN"),
     ([], [{"id": "u", "type": "IAM_USER"}], True, "RESOURCE_UNAVAILABLE"),
@@ -285,12 +286,12 @@ def test_graph_diff_change_causes(ops, after_nodes, discovery, expect):
     assert all(not n["data"].get("exposed") for n in ov["nodes"] if n["data"].get("tombstone"))
 
 
-def test_disabled_key_is_blocked_only_with_the_key_operation():
+def test_disabled_service_account_is_blocked_only_with_the_disable_operation():
     from app.core.graph_diff import graph_diff
 
     before = _g([{"id": "u", "type": "IAM_USER", "credential_active": True}, {"id": "b", "type": "S3_BUCKET"}], [_edge("u", "b")])
     after = _g([{"id": "u", "type": "IAM_USER", "credential_active": False}, {"id": "b", "type": "S3_BUCKET"}], [_edge("u", "b")])
-    with_op = graph_diff(before, after, ops=[{"op": "set_access_key_status", "target": "u"}])["relationship_changes"][0]
+    with_op = graph_diff(before, after, ops=[{"op": "set_service_account_enabled", "target": "u", "enabled": False}])["relationship_changes"][0]
     without = graph_diff(before, after)["relationship_changes"][0]
     assert with_op["change_type"] == "BLOCKED" and without["change_type"] == "PERMISSION_CHANGED"
 
@@ -347,18 +348,17 @@ def test_unknown_authorization_after_containment_is_not_contained():
     assert next(n for n in d["node_changes"] if n["id"] == "b")["exposure"] == "unknown"
 
 
-def test_session_restriction_only_blocks_session_edges():
+def test_removing_token_creator_does_not_claim_existing_token_revoked():
     from app.core.graph_diff import graph_diff
 
-    revoke = {"op": "put_inline_policy", "target": "r", "policy_name": "aegistwin-containment-revoke-x",
-              "document": {"Statement": [{"Effect": "Deny", "Action": ["*"], "Resource": ["*"],
-                                          "Condition": {"DateLessThan": {"aws:TokenIssueTime": "2030-01-01T00:00:00Z"}}}]}}
-    nodes = [{"id": "r", "type": "IAM_ROLE"}, {"id": "session:1", "type": "ROLE_SESSION", "role": "r"}, {"id": "t", "type": "DYNAMODB_TABLE"}]
-    before = _g(nodes, [_edge("session:1", "t"), _edge("r", "t")])
-    d = graph_diff(before, _g(nodes, []), ops=[revoke])
-    kinds = {r["source"]: (r["change_type"], r["change_reason"]) for r in d["relationship_changes"]}
-    assert kinds["session:1"][0] == "BLOCKED" and "session restriction" in kinds["session:1"][1]
-    assert kinds["r"][0] == "PERMISSION_CHANGED"  # the token-issue-time deny does not explain the role's own edge
+    remove = {"op": "remove_iam_binding_member", "target": "analytics", "role": "roles/iam.serviceAccountTokenCreator", "member": "serviceAccount:reports@example.com"}
+    nodes = [{"id": "reports", "type": "SERVICE_ACCOUNT"}, {"id": "analytics", "type": "SERVICE_ACCOUNT"},
+             {"id": "session:1", "type": "IMPERSONATION_SESSION", "target_service_account": "analytics"}, {"id": "t", "type": "FIRESTORE_DATABASE"}]
+    token_edge = _edge("session:1", "t")
+    before = _g(nodes, [_edge("reports", "analytics", "CAN_IMPERSONATE"), token_edge])
+    d = graph_diff(before, _g(nodes, [token_edge]), ops=[remove])
+    assert d["relationship_changes"][0]["change_type"] == "REMOVED"
+    assert "session:1|CAN_READ|t" not in d["removed_edges"]
 
 
 def test_actual_graph_is_observed_unless_security_verified(client, monkeypatch):

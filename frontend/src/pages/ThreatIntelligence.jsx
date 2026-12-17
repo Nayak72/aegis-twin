@@ -19,7 +19,7 @@ export default function ThreatIntelligence() {
   const ev = useApi((s) => api.evidence(scenarioId, runId, s), [scenarioId, runId], 6000, { enabled: !!scenarioId })
   const liveEvidence = useApi((s) => api.liveEvidenceReadiness(scenarioId, ev.data.run_id, s),
     [scenarioId, ev.data?.run_id], 6000,
-    { enabled: status?.mode === 'aws' && !!ev.data?.run_id && !ev.data.historical })
+    { enabled: status?.mode === 'gcp' && !!ev.data?.run_id && !ev.data.historical })
   const rules = useApi((s) => api.threatRules(s), ['rules'])
   const health = useApi((s) => api.monitoringHealth(s), ['health'], 20000)
   const [tab, setTab] = useState('evidence')
@@ -47,12 +47,12 @@ export default function ThreatIntelligence() {
         <LifecycleStatus status={workspace?.status} />
       </div>
       <ErrorState error={ev.error} title="Evidence request failed" stale={!!ev.data} />
-      {status?.mode === 'aws' && ev.data?.run_id && !ev.data.historical && <LiveEvidenceReadiness result={liveEvidence.data} error={liveEvidence.error} stale={liveEvidence.stale} />}
-      {status?.mode === 'aws' && status?.dry_run === false && ev.data?.run_id && !ev.data.historical && <LiveEvidenceObservation key={`${scenarioId}:${ev.data.run_id}`} scenarioId={scenarioId} runId={ev.data.run_id} />}
+      {status?.mode === 'gcp' && ev.data?.run_id && !ev.data.historical && <LiveEvidenceReadiness result={liveEvidence.data} error={liveEvidence.error} stale={liveEvidence.stale} />}
+      {status?.mode === 'gcp' && status?.dry_run === false && ev.data?.run_id && !ev.data.historical && <LiveEvidenceObservation key={`${scenarioId}:${ev.data.run_id}`} scenarioId={scenarioId} runId={ev.data.run_id} />}
       <WorkspaceGate what="detection evidence">
         {ev.loading && !ev.data ? <SkeletonRows rows={5} /> : !inc ? (
           <EmptyState title="No threat evidence has been received">
-            Nothing is attributed to run <span className="mono">{runId}</span> yet. {status?.mode === 'aws' ? 'Live events arrive through CloudTrail → EventBridge → SQS, usually within minutes.' : 'Fixture runs replay their recorded events immediately.'}
+            Nothing is attributed to run <span className="mono">{runId}</span> yet. {status?.mode === 'gcp' ? 'Live events arrive through Cloud Audit Logs → Logging Sink → Pub/Sub, usually within minutes.' : 'Fixture runs replay their recorded events immediately.'}
           </EmptyState>
         ) : (
           <>
@@ -147,7 +147,7 @@ export default function ThreatIntelligence() {
           <dl className="text-xs divide-y divide-line-subtle border-y border-line-subtle">
             {[
               ['Source', mon ? <StatusDot tone={mon.connected ? 'ok' : 'warn'}>{mon.source}</StatusDot> : '—'],
-              ['Delivery', status?.mode === 'fixture' ? <DataSource source="fixture" /> : 'CloudTrail → EventBridge → SQS'],
+              ['Delivery', status?.mode === 'fixture' ? <DataSource source="fixture" /> : 'Cloud Audit Logs → Logging Sink → Pub/Sub'],
               ['Last event', mon?.last_event_time ? <span className="mono">{fmtTime(mon.last_event_time)}</span> : 'None'],
               ['Last processed', mon?.last_received_at ? <span className="mono">{fmtTime(mon.last_received_at)}</span> : 'None'],
               ['Events ingested', <span key="n" className="num">{mon?.events_ingested ?? 0}</span>],

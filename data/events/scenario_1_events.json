@@ -1,210 +1,244 @@
 {
   "dataset": "scenario_1",
-  "description": "Reporting identity with excessive S3 permission reads synthetic sensitive documents.",
+  "provider": "gcp",
+  "description": "Reporting service account reads sensitive GCS objects after excessive role grant.",
   "labels": {
     "expect_incident": true,
-    "scenario_id": "excessive_s3_access"
+    "scenario_id": "excessive_storage_access"
   },
-  "note": "Synthetic CloudTrail-format records. ${...} placeholders and OFFSET+n times are rendered at replay.",
+  "note": "Synthetic GCP Cloud Audit Log / Cloud Run records. ${...} placeholders rendered per active LabMap.",
   "records": [
     {
-      "eventVersion": "1.09",
       "_offset_seconds": 0,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREOPERATOR",
-        "arn": "arn:aws:iam::${account}:user/aegistwin-lab-operator",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREOPERATOR1",
-        "userName": "aegistwin-lab-operator"
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Factivity",
+      "insertId": "fx-scenario_1-0000-52efd910",
+      "timestamp": "OFFSET+0",
+      "resource": {
+        "type": "gcs_bucket",
+        "labels": {
+          "project_id": "${project_id}",
+          "bucket_name": "${sensitive_bucket}"
+        }
       },
-      "eventTime": "OFFSET+0",
-      "eventSource": "iam.amazonaws.com",
-      "eventName": "PutUserPolicy",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "10.20.0.15",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "userName": "${reports_user}",
-        "policyName": "aegistwin-scenario-excessive-s3",
-        "policyDocument": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Sid\": \"ScenarioExcessiveS3\", \"Effect\": \"Allow\", \"Action\": [\"s3:GetObject\", \"s3:ListBucket\"], \"Resource\": [\"arn:aws:s3:::${sensitive_bucket}\", \"arn:aws:s3:::${sensitive_bucket}/*\"]}]}"
-      },
-      "responseElements": null,
-      "eventID": "8031bc1d-e17a-5269-8aff-4b15cfc6498c",
-      "readOnly": false,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Management",
-      "recipientAccountId": "${account}",
-      "resources": []
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "storage.googleapis.com",
+        "methodName": "SetIamPolicy",
+        "resourceName": "//storage.googleapis.com/projects/_/buckets/${sensitive_bucket}",
+        "authenticationInfo": {
+          "principalEmail": "${controller_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "//storage.googleapis.com/projects/_/buckets/${sensitive_bucket}",
+            "permission": "resourcemanager.projects.setIamPolicy",
+            "granted": true
+          }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
+        },
+        "serviceData": {
+          "policyDelta": {
+            "bindingDeltas": [
+              {
+                "action": "ADD",
+                "role": "roles/storage.objectViewer",
+                "member": "serviceAccount:${reports_sa_email}"
+              }
+            ]
+          }
+        }
+      }
     },
     {
-      "eventVersion": "1.09",
-      "_offset_seconds": 30,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREREPORTS",
-        "arn": "arn:aws:iam::${account}:user/${reports_user}",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREREPORTS01",
-        "userName": "${reports_user}"
-      },
-      "eventTime": "OFFSET+30",
-      "eventSource": "s3.amazonaws.com",
-      "eventName": "GetObject",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "10.20.0.15",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "bucketName": "${report_bucket}",
-        "key": "reports/report-2026-01.csv"
-      },
-      "responseElements": null,
-      "eventID": "ad945ddd-f5df-5e5b-b219-a47dd9ce6915",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::S3::Object",
-          "ARN": "arn:aws:s3:::${report_bucket}/reports/report-2026-01.csv"
+      "_offset_seconds": 20,
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_1-0001-98ab4eed",
+      "timestamp": "OFFSET+20",
+      "resource": {
+        "type": "gcs_bucket",
+        "labels": {
+          "project_id": "${project_id}",
+          "bucket_name": "${report_bucket}",
+          "location": "${region}"
         }
-      ]
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "storage.googleapis.com",
+        "methodName": "storage.objects.get",
+        "resourceName": "projects/_/buckets/${report_bucket}/objects/reports/report-2026-01.csv",
+        "authenticationInfo": {
+          "principalEmail": "${reports_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/_/buckets/${report_bucket}/objects/reports/report-2026-01.csv",
+            "permission": "storage.objects.get",
+            "granted": true
+          }
+        ],
+        "requestMetadata": {
+          "callerIp": "10.20.0.15",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
+        }
+      }
     },
     {
-      "eventVersion": "1.09",
-      "_offset_seconds": 60,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREREPORTS",
-        "arn": "arn:aws:iam::${account}:user/${reports_user}",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREREPORTS01",
-        "userName": "${reports_user}"
-      },
-      "eventTime": "OFFSET+60",
-      "eventSource": "s3.amazonaws.com",
-      "eventName": "ListObjects",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "203.0.113.45",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "bucketName": "${sensitive_bucket}"
-      },
-      "responseElements": null,
-      "eventID": "3ca3a5a8-854a-5a4a-b008-05a9746f9ddd",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::S3::Bucket",
-          "ARN": "arn:aws:s3:::${sensitive_bucket}"
+      "_offset_seconds": 40,
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_1-0002-3203121c",
+      "timestamp": "OFFSET+40",
+      "resource": {
+        "type": "gcs_bucket",
+        "labels": {
+          "project_id": "${project_id}",
+          "bucket_name": "${sensitive_bucket}",
+          "location": "${region}"
         }
-      ]
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "storage.googleapis.com",
+        "methodName": "storage.objects.list",
+        "resourceName": "projects/_/buckets/${sensitive_bucket}",
+        "authenticationInfo": {
+          "principalEmail": "${reports_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/_/buckets/${sensitive_bucket}",
+            "permission": "storage.objects.list",
+            "granted": true
+          }
+        ],
+        "requestMetadata": {
+          "callerIp": "203.0.113.45",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
+        }
+      }
     },
     {
-      "eventVersion": "1.09",
-      "_offset_seconds": 65,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREREPORTS",
-        "arn": "arn:aws:iam::${account}:user/${reports_user}",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREREPORTS01",
-        "userName": "${reports_user}"
-      },
-      "eventTime": "OFFSET+65",
-      "eventSource": "s3.amazonaws.com",
-      "eventName": "GetObject",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "203.0.113.45",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "bucketName": "${sensitive_bucket}",
-        "key": "documents/customer001.json"
-      },
-      "responseElements": null,
-      "eventID": "54a09464-1e17-5d2e-9ad9-ce8c4f32744b",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::S3::Object",
-          "ARN": "arn:aws:s3:::${sensitive_bucket}/documents/customer001.json"
+      "_offset_seconds": 48,
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_1-0003-b7815238",
+      "timestamp": "OFFSET+48",
+      "resource": {
+        "type": "gcs_bucket",
+        "labels": {
+          "project_id": "${project_id}",
+          "bucket_name": "${sensitive_bucket}",
+          "location": "${region}"
         }
-      ]
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "storage.googleapis.com",
+        "methodName": "storage.objects.get",
+        "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
+        "authenticationInfo": {
+          "principalEmail": "${reports_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer001.json",
+            "permission": "storage.objects.get",
+            "granted": true
+          }
+        ],
+        "requestMetadata": {
+          "callerIp": "203.0.113.45",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
+        }
+      }
     },
     {
-      "eventVersion": "1.09",
-      "_offset_seconds": 68,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREREPORTS",
-        "arn": "arn:aws:iam::${account}:user/${reports_user}",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREREPORTS01",
-        "userName": "${reports_user}"
-      },
-      "eventTime": "OFFSET+68",
-      "eventSource": "s3.amazonaws.com",
-      "eventName": "GetObject",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "203.0.113.45",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "bucketName": "${sensitive_bucket}",
-        "key": "documents/customer002.json"
-      },
-      "responseElements": null,
-      "eventID": "751a7a18-8dd0-58db-a37a-44a1a2183273",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::S3::Object",
-          "ARN": "arn:aws:s3:::${sensitive_bucket}/documents/customer002.json"
+      "_offset_seconds": 51,
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_1-0004-26effc0a",
+      "timestamp": "OFFSET+51",
+      "resource": {
+        "type": "gcs_bucket",
+        "labels": {
+          "project_id": "${project_id}",
+          "bucket_name": "${sensitive_bucket}",
+          "location": "${region}"
         }
-      ]
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "storage.googleapis.com",
+        "methodName": "storage.objects.get",
+        "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer002.json",
+        "authenticationInfo": {
+          "principalEmail": "${reports_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer002.json",
+            "permission": "storage.objects.get",
+            "granted": true
+          }
+        ],
+        "requestMetadata": {
+          "callerIp": "203.0.113.45",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
+        }
+      }
     },
     {
-      "eventVersion": "1.09",
-      "_offset_seconds": 71,
-      "userIdentity": {
-        "type": "IAMUser",
-        "principalId": "AIDAFIXTUREREPORTS",
-        "arn": "arn:aws:iam::${account}:user/${reports_user}",
-        "accountId": "${account}",
-        "accessKeyId": "AKIAFIXTUREREPORTS01",
-        "userName": "${reports_user}"
-      },
-      "eventTime": "OFFSET+71",
-      "eventSource": "s3.amazonaws.com",
-      "eventName": "GetObject",
-      "awsRegion": "${region}",
-      "sourceIPAddress": "203.0.113.45",
-      "userAgent": "aegistwin-lab-client/1.0",
-      "requestParameters": {
-        "bucketName": "${sensitive_bucket}",
-        "key": "documents/customer003.json"
-      },
-      "responseElements": null,
-      "eventID": "3eea0c56-9787-59c0-b406-5aee4c869128",
-      "readOnly": true,
-      "eventType": "AwsApiCall",
-      "eventCategory": "Data",
-      "recipientAccountId": "${account}",
-      "resources": [
-        {
-          "type": "AWS::S3::Object",
-          "ARN": "arn:aws:s3:::${sensitive_bucket}/documents/customer003.json"
+      "_offset_seconds": 54,
+      "logName": "projects/${project_id}/logs/cloudaudit.googleapis.com%2Fdata_access",
+      "insertId": "fx-scenario_1-0005-a237710e",
+      "timestamp": "OFFSET+54",
+      "resource": {
+        "type": "gcs_bucket",
+        "labels": {
+          "project_id": "${project_id}",
+          "bucket_name": "${sensitive_bucket}",
+          "location": "${region}"
         }
-      ]
+      },
+      "protoPayload": {
+        "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+        "serviceName": "storage.googleapis.com",
+        "methodName": "storage.objects.get",
+        "resourceName": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer003.json",
+        "authenticationInfo": {
+          "principalEmail": "${reports_sa_email}"
+        },
+        "authorizationInfo": [
+          {
+            "resource": "projects/_/buckets/${sensitive_bucket}/objects/documents/customer003.json",
+            "permission": "storage.objects.get",
+            "granted": true
+          }
+        ],
+        "requestMetadata": {
+          "callerIp": "203.0.113.45",
+          "callerSuppliedUserAgent": "aegistwin-gcp-client/2.0"
+        },
+        "status": {
+          "code": 0
+        }
+      }
     }
   ]
 }

@@ -26,31 +26,33 @@ export function healthLabel(c) {
   return c?.status || (c?.ok === true ? 'PASS' : c?.ok === false ? 'FAIL' : 'UNKNOWN')
 }
 
-// The one execution-mode value the UI shows: fixture | aws_dry_run | aws_live | aws_disconnected.
+// The one execution-mode value the UI shows: fixture | gcp_dry_run | gcp_live | gcp_disconnected.
 export function executionMode(status) {
-  if (!status) return { id: 'unknown', label: '—', short: '—', tone: 'neutral', changesAws: false, detail: '' }
+  if (!status) return { id: 'unknown', label: '—', short: '—', tone: 'neutral', changesGcp: false, changesAws: false, detail: '' }
   const m = status.execution_mode
-  const id = m?.id || (status.mode === 'fixture' ? 'fixture' : status.aws_connection === 'disconnected' ? 'aws_disconnected'
-    : status.dry_run ? 'aws_dry_run' : 'aws_live')
+  const conn = status.cloud_connection
+  const id = m?.id || (status.mode === 'fixture' ? 'fixture' : conn === 'disconnected' ? 'gcp_disconnected'
+    : status.dry_run ? 'gcp_dry_run' : 'gcp_live')
   const base = {
     fixture: { label: 'Fixture mode', short: 'Fixture', tone: 'info' },
-    aws_dry_run: { label: 'AWS connected · dry-run guard (mutations blocked)', short: 'Guarded', tone: 'warn' },
-    aws_live: { label: 'AWS connected · live execution', short: 'LIVE', tone: 'bad' },
-    aws_disconnected: { label: 'AWS disconnected', short: 'AWS down', tone: 'bad' },
+    gcp_dry_run: { label: 'GCP connected · dry-run guard (mutations blocked)', short: 'Guarded', tone: 'warn' },
+    gcp_live: { label: 'GCP connected · live execution', short: 'LIVE', tone: 'bad' },
+    gcp_disconnected: { label: 'GCP disconnected', short: 'GCP down', tone: 'bad' },
   }[id] || { label: id, short: id, tone: 'warn' }
-  return { id, ...base, label: m?.label || base.label, changesAws: id === 'aws_live', detail: m?.detail || status.execution || '' }
+  const live = id === 'gcp_live'
+  return { id, ...base, label: m?.label || base.label, changesGcp: live, changesAws: live, detail: m?.detail || status.execution || '' }
 }
 
 // Notification for a scenario activation response.
 export function runFeedback(r) {
   if (!r) return { kind: 'error', message: 'No response from the backend.' }
-  if (r.status === 'DRY_RUN') return { kind: 'info', message: 'Dry-run preview only: no AWS changes were made, no activity ran and no scenario run was activated.' }
+  if (r.status === 'DRY_RUN') return { kind: 'info', message: 'Dry-run preview only: no GCP changes were made, no activity ran and no scenario run was activated.' }
   if (r.status === 'ACTIVITY_FAILED') return { kind: 'error', message: `Scenario NOT executed (run ${r.run_id}): setup applied but no controlled activity step succeeded (${(r.activity_problems || []).map((p) => p.outcome).join(', ') || 'see the workspace'}). Reset the lab, fix the cause, run again.` }
   if (r.status === 'ACTIVITY_PARTIAL') return { kind: 'warn', message: `Scenario configured (run ${r.run_id}) but some activity steps failed (${(r.activity_problems || []).map((p) => p.outcome).join(', ')}); evidence may be incomplete.` }
   if (r.status === 'SETUP_FAILED') return { kind: 'error', message: `Scenario setup failed (run ${r.run_id}); the lab may be partially configured — reset it.` }
   const st = r.run?.status
   if (st === 'FAILED') return { kind: 'error', message: `Scenario run ${r.run_id} failed.` }
-  if (st === 'WAITING_FOR_EVIDENCE') return { kind: 'info', message: `Scenario configured (run ${r.run_id}); waiting for CloudTrail evidence.` }
+  if (st === 'WAITING_FOR_EVIDENCE') return { kind: 'info', message: `Scenario configured (run ${r.run_id}); waiting for Cloud Audit Logs evidence.` }
   if (st === 'DETECTED') return { kind: 'success', message: `Scenario started · run ${r.run_id} · evidence detected` }
   return { kind: 'warn', message: `Scenario run ${r.run_id || '?'} returned an unexpected status (${st || r.status || 'none'}); check the workspace.` }
 }
@@ -86,7 +88,7 @@ export function resetFeedback(r) {
   if (r?.outcome === 'RESTORED_UNVERIFIED') return { kind: 'warn', message: 'Configuration restored, but live verification could not be confirmed — not a verified baseline. Run Reverify baseline or Reset again.' }
   if (r?.outcome === 'RESET_INCOMPLETE' || r?.outcome === 'RESET_FAILED') return { kind: 'error', message: `Reset ${r.outcome === 'RESET_FAILED' ? 'failed' : 'incomplete'} — recovery required. ${(r.warnings || [])[0] || ''}` }
   if (r?.status === 'SUCCEEDED') return { kind: 'success', message: `Lab reset verified${r.archived_run ? ` · run ${r.archived_run.archived_run} archived` : ''}.` }
-  if (r?.status === 'DRY_RUN') return { kind: 'info', message: 'Reset dry-run preview only: no AWS changes were made; the active run was not archived.' }
+  if (r?.status === 'DRY_RUN') return { kind: 'info', message: 'Reset dry-run preview only: no GCP changes were made; the active run was not archived.' }
   if (r?.status === 'RESTORED_UNVERIFIED') return { kind: 'warn', message: 'Configuration restored per the model, but live verification was unavailable — not a verified baseline.' }
   if (r?.status !== 'INCOMPLETE') return { kind: 'warn', message: `Reset returned an unexpected status (${r?.status || 'none'}).` }
   return { kind: 'warn', message: `Reset INCOMPLETE — configuration ${r?.configuration_restored}, sessions ${r?.known_sessions_contained}, live services ${r?.actual_service_availability ?? r?.legitimate_services_verified}.` }
