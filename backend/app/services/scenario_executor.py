@@ -271,6 +271,25 @@ def _update_workflow_fields(env_id: str, workflow_id: str, **updates) -> None:
         lab_controller.bump_context_revision(db, env_id)
 
 
+def _check_containment_code(rt) -> None:
+    changed = getattr(rt.adapter, "containment_code_changed", None)
+    if not rt.settings.is_fixture and changed and changed():
+        raise conflict(
+            "backend_restart_required",
+            "Firebase containment code changed or is unavailable. Restart the backend after any active "
+            "workflow finishes, then review the scenario again.",
+        )
+
+
+def _workflow_budget(rt, sc, plan):
+    if rt.settings.is_fixture or not hasattr(rt.adapter, "workflow_budget"):
+        return None
+    changes = len(plan.get("restore", [])) + len(plan.get("setup", sc["setup_operations"]))
+    return rt.adapter.workflow_budget(
+        scenario_service.expected_activity_specs(sc), changes, plan.get("session_count", len(plan.get("sessions", [])))
+    )
+
+
 def preview(
     rt,
     scenario_id: str,
@@ -278,7 +297,8 @@ def preview(
     operator_ctx: auth_service.OperatorContext | None = None,
     reenable_service_accounts: bool = True,
 ) -> dict:
-    """Build redacted, server-persisted activation + containment envelope preview without mutating GCP."""
+    """Build a persisted activation and containment preview without changing Firebase."""
+    _check_containment_code(rt)
     sc = ws._scenario(rt, scenario_id)
     env_id = rt.settings.environment_id
     env = rt.environment(fresh=True)
@@ -302,6 +322,14 @@ def preview(
     op_check = rt.adapter.validate_operator() if hasattr(rt.adapter, "validate_operator") else {"status": "NOT_APPLICABLE", "caller_principal": None}
 
     blockers: list[dict] = []
+    budget = _workflow_budget(rt, sc, plan)
+    if budget and budget["remaining_ops"] < budget["estimated_ops"]:
+        blockers.append({
+            "code": "spark_quota_exceeded",
+            "detail": f"This workflow needs an estimated {budget['estimated_ops']} local Firestore operations. "
+                      f"Only {budget['remaining_ops']} remain outside the {budget['reset_reserve_ops']}-operation "
+                      "recovery reserve. Retry after the daily budget resets.",
+        })
     if not rt.settings.is_fixture:
         if rt.settings.dry_run:
             blockers.append({"code": "dry_run_blocked", "detail": "AEGIS_DRY_RUN=true fails closed in Live GCP mode; set AEGIS_DRY_RUN=false to authorize real mutations."})
@@ -359,6 +387,7 @@ def preview(
         "region": rt.lab.region,
         "environment_revision": env_rev,
         "session_revision": sess_rev,
+        "session_count": len(plan["sessions"]),
         "previous_run": plan["previous_run"],
         "activation_digest": digest,
         "restore": [o.model_dump(mode="json") for o in plan["restore"]],
@@ -394,6 +423,7 @@ def preview(
         "expires_at": expires.isoformat(),
         "eligible": len(blockers) == 0,
         "blockers": blockers,
+        "workflow_budget": budget,
         "lab_health": health,
         "dry_run_blocked": (not rt.settings.is_fixture and rt.settings.dry_run),
         "requires_authorization": not rt.settings.is_fixture,
@@ -450,7 +480,7 @@ def start(
     reenable_service_accounts: bool = True,
 ) -> dict:
     """Reserve exclusive lab workflow ownership atomically and start background execution (HTTP 202)."""
-    ws._scenario(rt, scenario_id)
+    sc = ws._scenario(rt, scenario_id)
     env_id = rt.settings.environment_id
 
     if not rt.settings.is_fixture:
@@ -500,6 +530,7 @@ def start(
                 )
             return lab_controller.serialize_workflow(keyed)
 
+        _check_containment_code(rt)
         lab_controller.assert_operation_eligible(db, env_id, rt, "workflow_start")
         fencing_token = lab_controller.acquire_workflow_reservation(
             db, env_id, "workflow", wf_id, scenario_id=scenario_id, holder_id="scenario-executor",
@@ -538,6 +569,7 @@ def start(
         report_service.create_pending_revision(db, rt, wf_row)
 
         # In Live Firebase mode, if preview + explicit operator confirmation provided up front, store bounded server-side auth
+        pjson = {}
         if not rt.settings.is_fixture and acknowledge and approved_by and preview_id:
             prv = db.get(WorkflowPreviewRow, preview_id)
             if prv is None or prv.environment_id != env_id or prv.scenario_id != scenario_id or as_utc(prv.expires_at) <= now:
@@ -605,7 +637,9 @@ def start(
                 )
 
         if not rt.settings.is_fixture and hasattr(rt.adapter, "record_cloud_ops"):
-            allowed, reason = rt.adapter.record_cloud_ops("run", 1)
+            budget = _workflow_budget(rt, sc, pjson)
+            options = {"estimated_ops": budget["estimated_ops"]} if budget else {}
+            allowed, reason = rt.adapter.record_cloud_ops("run", 1, **options)
             if not allowed:
                 raise ServiceError(429, "spark_quota_exceeded", reason)
         view = lab_controller.serialize_workflow(wf_row)
@@ -1694,6 +1728,7 @@ def _execute_containment_ops(
 
     # Apply each change under write-ahead OperationIntentRow journaling!
     results = []
+    uncertain_error = None
     op_digest = operation_digest(ops)
     for idx, op in enumerate(ops):
         intent_id = lab_controller.begin_operation_intent(
@@ -1703,15 +1738,19 @@ def _execute_containment_ops(
         try:
             step_res = rt.adapter.apply_changes([op], dry_run=False)
             item = step_res[0] if step_res else {"op": op.op, "target": op.target, "status": "failed"}
-            results.append(item)
             lab_controller.finish_operation_intent(
                 intent_id, "APPLIED" if item.get("status") == "applied" else "FAILED", item
             )
+            results.append(item)
             if item.get("status") != "applied":
                 break
         except Exception as exc:  # noqa: BLE001
             lab_controller.finish_operation_intent(intent_id, "UNCERTAIN", {"error": str(exc)[:300]})
-            raise
+            # Persist the failed action and invalidate its approval before the workflow
+            # freezes its report. Never retry or advance to verification on uncertainty.
+            uncertain_error = exc
+            results.append({"op": op.op, "target": op.target, "status": "uncertain", "intent_id": intent_id})
+            break
 
     if ops and results_match_operations(ops, results):
         exec_status = "SUCCEEDED"
@@ -1752,6 +1791,11 @@ def _execute_containment_ops(
         d["approval"]["valid"] = False
         ws._set_details(row, d)
         ws._move(row, "REMEDIATED" if exec_status == "SUCCEEDED" else "FAILED")
+    if uncertain_error is not None:
+        ws.mark_recovery("containment", "An external containment operation has an unknown outcome. Lab Reset is required.",
+                         env_id, workflow_id=workflow_id, run_id=run_id)
+        _update_workflow_fields(env_id, workflow_id, recovery_required=True)
+        raise uncertain_error
     rt.environment(fresh=True)
     return exec_payload
 

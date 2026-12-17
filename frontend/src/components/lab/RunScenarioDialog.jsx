@@ -38,6 +38,11 @@ export default function RunScenarioDialog() {
       {!preview && !error && <SkeletonRows rows={5} />}
       {preview && <>
         <Notice tone="bad" title="Live Firebase Spark execution.">Restores the verified baseline, archives any active run, activates this scenario in the configured Firebase Spark project and runs every stage automatically. It may pause when containment requires separate authorization.</Notice>
+        {preview.workflow_budget && <p className="text-xs text-fg2">
+          This run needs about {preview.workflow_budget.estimated_ops} Firestore operations.
+          {' '}{preview.workflow_budget.remaining_ops} remain in today’s local budget,
+          excluding {preview.workflow_budget.reset_reserve_ops} reserved for recovery.
+        </p>}
         {preview.blockers?.length > 0 && <Notice tone="bad" title="Blocked — nothing will be changed.">
           <ul className="list-disc pl-4">{preview.blockers.map((b, i) => <li key={i}><span className="mono">{b.code}</span>: {b.detail}</li>)}</ul></Notice>}
         {preview.disruption_disclosure && <Notice tone="warn" title="Expected legitimate-service disruption.">{preview.disruption_disclosure.summary}</Notice>}

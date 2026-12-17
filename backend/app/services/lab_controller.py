@@ -804,9 +804,15 @@ def derive_lab_health(db, env_id: str, rt, active_run: ScenarioRunRow | None = N
     ).first()
 
     if (rec is not None and rec.required) or uncertain or (active_run is not None and active_run.recovery_required):
+        # A verified reset keeps its audit record. It does not describe a later failure.
+        if rec is not None and not rec.required:
+            rec = None
+        reason = rec.reason if rec else None
+        if not reason and uncertain:
+            reason = "A previous external operation has an uncertain outcome; verify and reset the laboratory."
         return "RECOVERY_REQUIRED", {
             "required": True,
-            "reason": (rec.reason if rec else None) or "Unresolved mutation recovery is required.",
+            "reason": reason or "Unresolved mutation recovery is required.",
             "failed_operation": rec.failed_operation if rec else None,
             "uncertain_intents": list(uncertain),
             "workflow_id": rec.workflow_id if rec else None,

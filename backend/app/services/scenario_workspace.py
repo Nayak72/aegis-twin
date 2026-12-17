@@ -47,7 +47,7 @@ TRANSITIONS = {
     "ANALYZED": {"ANALYZED", "SIMULATED", "RESET"},
     "SIMULATED": _REWORK | {"APPROVED"},
     "APPROVED": _REWORK | {"APPROVED", "REMEDIATING"},
-    "REMEDIATING": {"REMEDIATED", "FAILED", "APPROVED", "SIMULATED"},
+    "REMEDIATING": {"REMEDIATED", "FAILED", "APPROVED", "SIMULATED", "RESET"},
     "REMEDIATED": {"VERIFIED", "PARTIALLY_CONTAINED", "FAILED", "ROLLED_BACK", "RESET"},
     "VERIFIED": {"VERIFIED", "PARTIALLY_CONTAINED", "FAILED", "ROLLED_BACK", "RESET"},
     "PARTIALLY_CONTAINED": _REWORK | {"VERIFIED", "PARTIALLY_CONTAINED", "FAILED", "ROLLED_BACK"},
@@ -550,6 +550,9 @@ def reconcile_unfinished(rt: Runtime) -> list[str]:
         for row in db.scalars(
             select(ScenarioRunRow).where(
                 ScenarioRunRow.environment_id == env_id,
+                # Legacy reset archives can still carry a pre-reset REMEDIATING status.
+                # The independent intent journal is reconciled by lab_controller.
+                ScenarioRunRow.active.is_(True),
                 ScenarioRunRow.status.in_(["SETTING_UP", "REMEDIATING"]),
             )
         ).all():

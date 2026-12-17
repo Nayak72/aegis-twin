@@ -168,6 +168,12 @@ class Runtime:
             return self._env
         try:
             seq, env = self._discover()
+        except ServiceError as exc:
+            # A local quota refusal happens before contacting Firebase. Keep the
+            # last connection state, but never return a cached result as fresh.
+            if exc.code != "spark_quota_exceeded":
+                self.last_discovery_error = exc.message[:400]
+            raise
         except Exception as exc:  # noqa: BLE001
             self.last_discovery_error = f"{type(exc).__name__}: {exc}"[:400]
             log.warning("discovery failed: %s", self.last_discovery_error)

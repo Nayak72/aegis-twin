@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import date
 from contextlib import contextmanager
 from contextvars import ContextVar
+import hashlib
 import json
 from pathlib import Path
 import threading
@@ -19,6 +20,7 @@ from ..config import REPO_ROOT, Settings
 from ..core.changes import environment_revision
 from ..core.lab_model import IDENTITY_IDS, LabMap, approved_security_rules, firebase_lab_map, utcnow
 from ..core.threat_intelligence import credential_ref
+from ..errors import ServiceError
 from ..schemas import ChangeOp, Environment
 from .firebase_auth import (
     FIREBASERULES_BASE,
@@ -46,7 +48,47 @@ from .fixture import ProbeResult
 
 _QUOTA_LOCK = threading.Lock()
 _RESET_RESERVE_OPS = 100
+_DISCOVERY_OPS = 12
 _RECOVERY_QUOTA = ContextVar("firebase_recovery_quota", default=False)
+_SOURCE = Path(__file__)
+_LOADED_DIGEST = hashlib.sha256(_SOURCE.read_bytes()).digest()
+
+
+def _validate_expected_previous(op: ChangeOp, ident) -> None:
+    """Compare the approved operation's typed prior state to fresh discovery."""
+    expected = op.expected_previous
+    if expected is None:
+        return
+    if ident is None:
+        raise RuntimeError(f"Cannot verify the previous state for {op.op}: identity is missing.")
+
+    if op.op == "restore_firebase_claims":
+        matches = isinstance(expected, dict) and expected == dict(ident.custom_claims or {})
+    elif op.op in ("grant_firebase_claim", "revoke_firebase_claim"):
+        matches = bool(op.claim_key) and ident.custom_claims.get(op.claim_key) == expected
+    elif op.op in ("grant_collection_entitlement", "revoke_collection_entitlement"):
+        matches = isinstance(expected, list) and sorted(expected) == sorted(ident.allowed_collections or [])
+    elif op.op in ("grant_document_service_access", "revoke_document_service_access"):
+        matches = isinstance(expected, bool) and ident.document_service_invoke == expected
+    elif op.op == "set_firebase_user_enabled":
+        # The simulator records the stored disabled flag, not the requested enabled value.
+        matches = isinstance(expected, bool) and ident.disabled == expected
+    elif isinstance(expected, dict):
+        actual = {
+            "allowed_collections": sorted(ident.allowed_collections or []),
+            "document_service_invoke": ident.document_service_invoke,
+            "disabled": ident.disabled,
+            "session_min_auth_time": ident.session_min_auth_time,
+            "block_elevated_claims": ident.block_elevated_claims,
+        }
+        expected = dict(expected)
+        if isinstance(expected.get("allowed_collections"), list):
+            expected["allowed_collections"] = sorted(expected["allowed_collections"])
+        matches = all(key in actual and actual[key] == value for key, value in expected.items())
+    else:
+        matches = False
+    if not matches:
+        raise RuntimeError(f"Environment drift or invalid previous-state contract for {op.op} on {ident.id}; rediscover and reauthorize.")
 
 
 def _get_doc_raw_admin(sess, project_id: str, db: str, collection: str, doc_id: str) -> tuple[dict[str, Any] | None, str | None]:
@@ -125,6 +167,14 @@ class FirebaseLab:
     def allowed_project(self) -> str:
         return self.settings.firebase_project_id
 
+    @staticmethod
+    def containment_code_changed() -> bool:
+        # Never hot-reload a worker that owns live session tokens or an active mutation.
+        try:
+            return hashlib.sha256(_SOURCE.read_bytes()).digest() != _LOADED_DIGEST
+        except OSError:
+            return True
+
     @contextmanager
     def recovery_quota(self):
         token = _RECOVERY_QUOTA.set(True)
@@ -167,10 +217,28 @@ class FirebaseLab:
                 "ops_today": int(day.get("ops", 0)),
                 "max_firestore_ops_per_day": self.settings.max_firestore_ops_per_day,
                 "reset_reserve_ops": _RESET_RESERVE_OPS,
+                "workflow_ops_remaining": max(0, self.settings.max_firestore_ops_per_day - _RESET_RESERVE_OPS - int(day["ops"])),
                 "runs_today": int(day.get("runs", 0)),
                 "max_runs_per_day": self.settings.max_runs_per_day,
                 "probes_today": int(day.get("probes", 0)),
             }
+
+    def workflow_budget(self, activity: list[dict], changes: int, sessions: int) -> dict:
+        """Estimate a normal run. Retries and drift still go through the per-call guard."""
+        # Validation + activation gates, baseline, setup and snapshots, analysis and
+        # simulation, containment validation/execution and outcome verification.
+        discoveries = 14
+        # Each journalled change rediscovers. Allow for two containment changes.
+        change_cost = (changes + 2) * (_DISCOVERY_OPS + 1)
+        activity_cost = sum(7 if step["service_name"] == "document_service" else 2 for step in activity)
+        confirmations = 2 if self.settings.verification_retries else 1
+        # Both baseline and outcome check Reporting + Document Service, plus
+        # retained sessions and a separate containment probe.
+        probes = confirmations * (2 * (2 + 7) + sessions + 7)
+        needed = discoveries * _DISCOVERY_OPS + change_cost + activity_cost + probes
+        quota = self.quota_status()
+        return {"estimated_ops": needed, "remaining_ops": quota["workflow_ops_remaining"],
+                "reset_reserve_ops": _RESET_RESERVE_OPS}
 
     def record_cloud_ops(self, kind: str, count: int = 1, *, run_id: str | None = None, estimated_ops: int | None = None) -> tuple[bool, str]:
         today = date.today().isoformat()
@@ -184,13 +252,19 @@ class FirebaseLab:
             if kind == "run" and day["runs"] + count > self.settings.max_runs_per_day:
                 return False, f"Daily Spark safety cap reached ({day['runs']}/{self.settings.max_runs_per_day} scenario runs today)."
             effective_cap = self.settings.max_firestore_ops_per_day
-            if kind not in ("reset", "recovery"):
-                effective_cap = max(1, effective_cap - _RESET_RESERVE_OPS)
+            # Baseline probes are shared by reset and ordinary activation. Only an
+            # explicit recovery scope may spend the reserve.
+            if not (_RECOVERY_QUOTA.get() and kind in ("reset", "recovery")):
+                effective_cap = max(0, effective_cap - _RESET_RESERVE_OPS)
             cost = max(count, estimated_ops or count)
-            if day["ops"] + (0 if kind == "run" else cost) > effective_cap:
+            # Check the estimate under the same lock as the run counter. Charge
+            # the individual calls only, never the estimate itself.
+            if day["ops"] + cost > effective_cap:
                 return (
                     False,
-                    f"Daily Spark Firestore safety budget reached for '{kind}' ({day['ops']}/{effective_cap} usable ops today; {_RESET_RESERVE_OPS} reserved for reset/recovery).",
+                    f"Local Firestore budget insufficient for {kind}. Need {cost} estimated operations, "
+                    f"{max(0, effective_cap - day['ops'])} remain ({day['ops']}/{effective_cap} used). "
+                    "Retry after the daily budget resets.",
                 )
             if kind in ("probe", "reset"):
                 day["probes"] += count
@@ -212,9 +286,9 @@ class FirebaseLab:
 
     # ---- Discovery & verification
     def discover(self) -> Environment:
-        allowed_q, quota_msg = self.record_cloud_ops("recovery" if _RECOVERY_QUOTA.get() else "discovery", 12)
+        allowed_q, quota_msg = self.record_cloud_ops("recovery" if _RECOVERY_QUOTA.get() else "discovery", _DISCOVERY_OPS)
         if not allowed_q:
-            raise RuntimeError(quota_msg)
+            raise ServiceError(429, "spark_quota_exceeded", quota_msg)
         op_check = self.validate_operator()
         env = discover_environment(self.settings, self.lab, operator_check=op_check)
         # Ensure LabMap holds discovered UIDs for all adapters/services
@@ -381,11 +455,7 @@ class FirebaseLab:
 
         for op in ops:
             ident = env.identity(op.target)
-            if op.expected_previous is not None and ident is not None:
-                if "allowed_collections" in op.expected_previous and sorted(ident.allowed_collections) != sorted(op.expected_previous.get("allowed_collections") or []):
-                    raise RuntimeError(f"Environment drift on {ident.id}.allowed_collections before {op.op}")
-                if "document_service_invoke" in op.expected_previous and bool(ident.document_service_invoke) != bool(op.expected_previous.get("document_service_invoke")):
-                    raise RuntimeError(f"Environment drift on {ident.id}.document_service_invoke before {op.op}")
+            _validate_expected_previous(op, ident)
             now_iso = utcnow().isoformat()
 
             if op.op in (
