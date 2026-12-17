@@ -5,6 +5,12 @@ import { useApi } from '../hooks/usePolling'
 const AppContext = createContext(null)
 
 // Legacy keys from earlier UIs; removed on load so a stale incident/strategy/rehearsal view can never be restored.
+const VALID_SCENARIO_IDS = new Set([
+  'excessive_firestore_access',
+  'risky_privileged_session',
+  'unauthorized_document_invocation',
+  'abnormal_data_collection',
+])
 export const LEGACY_KEYS = ['aegis.incident', 'aegis.strategy', 'aegis.workspaceView']
 export const SCENARIO_KEY = 'aegis.scenario'
 const STRATEGY_KEY = 'aegis.strategySelection'
@@ -48,7 +54,12 @@ export function AppProvider({ children }) {
   const [lab, setLab] = useState(null)
   const [scenarioId, setScenarioIdState] = useState(() => {
     LEGACY_KEYS.forEach((k) => { localStorage.removeItem(k); sessionStorage.removeItem(k) })
-    return localStorage.getItem(SCENARIO_KEY) || null
+    const saved = localStorage.getItem(SCENARIO_KEY)
+    if (saved && !VALID_SCENARIO_IDS.has(saved)) {
+      localStorage.removeItem(SCENARIO_KEY)
+      return null
+    }
+    return saved || null
   })
   const [view, setViewState] = useState(() => readJson(sessionStorage, VIEW_KEY, { mode: 'active', scenarioId: null, runId: null }))
   const [strategies, setStrategies] = useState(() => readJson(sessionStorage, STRATEGY_KEY, {}))
@@ -129,8 +140,9 @@ export function AppProvider({ children }) {
   const historicalView = view.mode === 'historical' && view.scenarioId === scenarioId && !!view.runId
   const activeBindingRunId = !historicalView && activeScenarioId === scenarioId ? activeRunId : null
   const viewedRunId = historicalView ? view.runId : activeBindingRunId
-  const ws = useApi((s) => (scenarioId ? api.workspace(scenarioId, viewedRunId, s) : Promise.resolve(null)),
-    ['workspace', scenarioId, viewedRunId], 8000, { enabled: !!scenarioId, refreshKey: contextRevision })
+  const scenarioValid = !!scenarioId && scenarios.some((s) => s.id === scenarioId)
+  const ws = useApi((s) => (scenarioValid ? api.workspace(scenarioId, viewedRunId, s) : Promise.resolve(null)),
+    ['workspace', scenarioId, viewedRunId], 8000, { enabled: scenarioValid, refreshKey: contextRevision })
   const workspace = ws.data && ws.data.scenario?.id === scenarioId ? ws.data : null
   const runId = workspace?.run?.run_id || null
   const simulationId = workspace?.simulation?.simulation_id || null

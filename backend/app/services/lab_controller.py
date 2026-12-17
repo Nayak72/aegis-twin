@@ -711,6 +711,65 @@ def ensure_fixture_baseline_verified(rt) -> None:
         )
 
 
+def ensure_startup_baseline_verified(rt) -> None:
+    """Read-only Live Firebase baseline check when cloud matches approved baseline and HTTP Document Service is live."""
+    if rt.settings.is_fixture:
+        return
+    import requests
+    from ..core.changes import restore_baseline_ops
+    from . import lab_reset
+
+    env_id = rt.settings.environment_id
+    env = rt._env
+    if env is None or env.guardrail_visibility not in ("complete", "standalone_no_org"):
+        return
+    cur_rev = environment_revision(env)
+    with session_scope() as db:
+        rec = db.get(LabRecoveryRow, env_id)
+        if rec is not None and rec.required:
+            return
+        baseline = db.get(LabBaselineRow, env_id)
+        if baseline is not None and baseline.verified and baseline.baseline_revision == cur_rev:
+            return
+
+    sessions = lab_reset.known_sessions(environment_id=env_id)
+    ops = restore_baseline_ops(env, rt.lab, preserve_session_protection=True)
+    if ops:
+        return  # Cloud drifted from approved baseline -> keep BASELINE_UNVERIFIED cleanly
+
+    # Wait briefly for uvicorn to bind the local HTTP Document Service port before firing real HTTP probes
+    base_url = (rt.settings.local_document_service_url or "").rstrip("/")
+    if base_url:
+        ready = False
+        for _ in range(10):
+            try:
+                r = requests.get(f"{base_url}/healthz", timeout=1.5)
+                if r.status_code == 200:
+                    ready = True
+                    break
+            except requests.RequestException:
+                time.sleep(0.5)
+        if not ready:
+            return  # Non-HTTP TestClient or server not listening yet -> leave BASELINE_UNVERIFIED cleanly
+
+    actual = lab_reset.actual_verification(rt, env, sessions)
+    check = lab_reset.verify_reset(env, rt.lab, True, sessions, actual=actual, fixture=False)
+    ok = bool(check["baseline_verified"])
+    temp_prot = bool(check.get("temporary_protection"))
+    status = ("BASELINE_WITH_SESSION_PROTECTION" if temp_prot else "BASELINE_VERIFIED") if ok else "BASELINE_UNVERIFIED"
+    with session_scope() as db:
+        set_baseline_state(
+            db,
+            env_id,
+            verified=ok,
+            status=status,
+            baseline_revision=cur_rev if ok else None,
+            temporary_protection=temp_prot,
+            details={"startup_live_readonly_check": True, "warnings": check.get("warnings", [])},
+        )
+        bump_context_revision(db, env_id)
+
+
 def derive_lab_health(db, env_id: str, rt, active_run: ScenarioRunRow | None = None) -> tuple[str, dict]:
     """Compute canonical server-side LabHealth and recovery metadata inside the read snapshot."""
     if not rt.settings.is_fixture and rt.last_discovery_error:
@@ -765,6 +824,25 @@ def derive_lab_health(db, env_id: str, rt, active_run: ScenarioRunRow | None = N
         return "BASELINE_WITH_SESSION_PROTECTION", {"required": False, "uncertain_intents": []}
 
     if baseline is not None and baseline.verified:
+        cached_env = getattr(rt, "_env", None)
+        if cached_env is not None:
+            cur_rev = environment_revision(cached_env)
+            if cached_env.guardrail_visibility not in ("complete", "standalone_no_org") or cached_env.discovery_status == "failed":
+                return "BASELINE_UNVERIFIED", {
+                    "required": False,
+                    "reason": "Security Rules or environment visibility degraded since last baseline verification; reverify or reset.",
+                    "baseline_revision": baseline.baseline_revision,
+                    "current_revision": cur_rev,
+                    "uncertain_intents": [],
+                }
+            if baseline.baseline_revision and cur_rev != baseline.baseline_revision:
+                return "BASELINE_UNVERIFIED", {
+                    "required": False,
+                    "reason": "Cloud environment revision drifted since last baseline verification; run Baseline Reverify or Lab Reset.",
+                    "baseline_revision": baseline.baseline_revision,
+                    "current_revision": cur_rev,
+                    "uncertain_intents": [],
+                }
         return baseline.status, {"required": False, "uncertain_intents": [], "baseline_revision": baseline.baseline_revision}
 
     return "BASELINE_UNVERIFIED", {
@@ -801,7 +879,7 @@ def assert_operation_eligible(db, env_id: str, rt, operation: str) -> str:
     ).first()
     health, rec_info = derive_lab_health(db, env_id, rt, active_run)
     if health == "ENVIRONMENT_UNAVAILABLE" and operation in ("workflow_start", "containment", "reset", "rollback"):
-        raise ServiceError(503, "environment_unavailable", rec_info.get("reason") or "GCP environment unavailable.")
+        raise ServiceError(503, "environment_unavailable", rec_info.get("reason") or "Firebase Spark environment unavailable.")
     if health in ("RECOVERY_REQUIRED", "BASELINE_UNVERIFIED"):
         if operation in ("workflow_start", "containment"):
             raise ServiceError(
@@ -833,7 +911,7 @@ def eligibility(db, env_id: str, rt, operator_authenticated: bool) -> dict:
     dry_block = not rt.settings.is_fixture and rt.settings.dry_run
     for op in out:
         if out[op]["allowed"] and dry_block:
-            out[op] = {"allowed": False, "code": "dry_run_blocked", "message": "AEGIS_DRY_RUN=true blocks Live GCP mutations."}
+            out[op] = {"allowed": False, "code": "dry_run_blocked", "message": "AEGIS_DRY_RUN=true blocks Live Firebase mutations."}
         elif out[op]["allowed"] and needs_login:
             out[op] = {"allowed": False, "code": "operator_session_required", "message": "Sign in as an operator first."}
     return out
@@ -942,7 +1020,7 @@ def get_context(rt, request: Request | None = None, viewed_run_id: str | None = 
         return {
             "context_revision": ctx_rev,
             "environment_id": env_id,
-            "provider": "gcp",
+            "provider": "firebase",
             "mode": rt.settings.mode,
             "mode_label": rt.settings.mode_label,
             "lab_health": lab_health,

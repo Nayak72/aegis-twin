@@ -493,6 +493,21 @@ class ReportSupplementRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class TelemetryInboxRow(Base):
+    """Durable transactional SQLite inbox for Firebase instrumentation & local Document Service events."""
+    __tablename__ = "telemetry_inbox"
+    __table_args__ = (UniqueConstraint("environment_id", "event_id", name="uq_inbox_env_ev"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    environment_id: Mapped[str] = mapped_column(String(64), index=True)
+    event_id: Mapped[str] = mapped_column(String(128), index=True)
+    payload_json: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(24), default="PENDING", index=True)  # PENDING | PROCESSED | FAILED
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class SchemaMigrationRow(Base):
     """Versioned migration audit trail."""
     __tablename__ = "schema_migrations"

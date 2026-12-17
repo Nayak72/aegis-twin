@@ -34,9 +34,30 @@ def main() -> int:
         return 1
 
     vals = dict(dotenv_values(local_cfg))
+    # Normalize legacy env aliases non-destructively when writing active .env
+    alias_pairs = (
+        ("FIREBASE_WEB_API_KEY", "FIREBASE_API_KEY"),
+        ("FIREBASE_FIRESTORE_DATABASE", "FIREBASE_DATABASE_ID"),
+        ("FIREBASE_CONTROLLER_PASSWORD", "FIREBASE_SYNTHETIC_CONTROLLER_PASSWORD"),
+        ("FIREBASE_REPORTS_PASSWORD", "FIREBASE_SYNTHETIC_REPORTS_PASSWORD"),
+        ("FIREBASE_DOCUMENT_PASSWORD", "FIREBASE_SYNTHETIC_DOCUMENT_PASSWORD"),
+        ("FIREBASE_ANALYTICS_PASSWORD", "FIREBASE_SYNTHETIC_ANALYTICS_PASSWORD"),
+        ("FIREBASE_DOCUMENT_CALLER_PASSWORD", "FIREBASE_SYNTHETIC_DOCUMENT_CALLER_PASSWORD"),
+    )
+    for canonical, legacy in alias_pairs:
+        c_val = (vals.get(canonical) or "").strip()
+        l_val = (vals.get(legacy) or "").strip()
+        if c_val and l_val and c_val != l_val:
+            print(f"ERROR: Conflicting {canonical} and {legacy} in .env.firebase.local.")
+            return 1
+        if not c_val and l_val:
+            vals[canonical] = l_val
+        vals.pop(legacy, None)
+    if not vals.get("LOCAL_DOCUMENT_SERVICE_URL") or vals.get("LOCAL_DOCUMENT_SERVICE_URL") == "http://127.0.0.1:8010":
+        vals["LOCAL_DOCUMENT_SERVICE_URL"] = "http://127.0.0.1:8000/document-service"
     vals["AEGIS_MODE"] = "firebase"
     vals["AEGIS_DRY_RUN"] = "true" if args.dry_run else "false"
-    lines = ["# Active AegisTwin Firebase Spark configuration (copy from .env.firebase.local)."]
+    lines = ["# Active AegisTwin Firebase Spark configuration (normalized from .env.firebase.local)."]
     for k, v in vals.items():
         if v is not None:
             lines.append(f"{k}={v}")

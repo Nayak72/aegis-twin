@@ -116,6 +116,11 @@ def init_engine(
     legacy_database_path: Path | None = None,
 ):
     global _engine, _SessionLocal
+    if _engine is not None:
+        try:
+            _engine.dispose()
+        except Exception:
+            pass
     _engine = create_engine(url, connect_args={"check_same_thread": False, "timeout": 30})
 
     @event.listens_for(_engine, "connect")

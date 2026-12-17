@@ -155,7 +155,7 @@ def run_probe(adapter, spec: dict, retries: int, backoff: float, settle_on: str 
         res = adapter.probe(spec)
         settled = (res.outcome in CONTAINED_OUTCOMES) if settle_on == "contained" else (res.outcome in ALLOWED_OUTCOMES)
         streak = streak + 1 if settled else 0
-        retryable = res.outcome in {"THROTTLED", "NETWORK_ERROR", "ALLOWED", "ACCESS_DENIED"}
+        retryable = res.outcome in {"THROTTLED", "NETWORK_ERROR", "ALLOWED", "ACCESS_DENIED"} and res.source != "spark-quota-guard"
         if streak >= confirmations or not retryable or attempts > retries:
             break
         if backoff:
@@ -250,7 +250,9 @@ def verify(
     return {
         "mode": mode,
         "security_objective": sec_obj,
+        "security_status": sec_obj,
         "service_objective": svc_obj,
+        "availability_status": svc_obj,
         "overall": "PASS" if (sec_obj == "PASS" and svc_obj == "PASS") else ("FAIL" if sec_obj == "FAIL" else sec_obj),
         "critical_assets_still_reachable": actual_after,
         "unknown_critical_assets": after["unknown_critical"],

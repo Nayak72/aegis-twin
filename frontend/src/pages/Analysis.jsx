@@ -129,7 +129,7 @@ export default function Analysis() {
               <SectionTitle meta={oracle?.scope}><span id="iam-title">Policy Troubleshooter checks</span></SectionTitle>
               {!oracle ? <p className="text-xs text-muted">No checks recorded.</p> : !oracle.available ? <p className="text-xs text-muted">Not available — {oracle.reason}</p> : (
                 <div className="overflow-x-auto"><table className="w-full text-xs">
-                  <thead className="text-muted border-b border-line text-left"><tr>{['Principal', 'Permission', 'Resource', 'AegisTwin', 'GCP Oracle', 'Agreement'].map((h) => <th key={h} scope="col" className="py-2 pr-4 font-medium">{h}</th>)}</tr></thead>
+                  <thead className="text-muted border-b border-line text-left"><tr>{['Principal', 'Permission', 'Resource', 'AegisTwin', 'Firebase Rules Check', 'Agreement'].map((h) => <th key={h} scope="col" className="py-2 pr-4 font-medium">{h}</th>)}</tr></thead>
                   <tbody>{(oracle.results || []).map((r, i) => (
                     <tr key={i} className="border-b border-line-subtle"><td className="py-1.5 pr-4 mono">{r.principal}</td><td className="pr-4 mono">{r.permission || r.action}</td><td className="pr-4 mono text-muted max-w-[280px] truncate">{r.resource_name || r.resource_arn}</td>
                       <td className="pr-4">{r.aegis}</td><td className="pr-4">{r.oracle_decision || 'UNKNOWN'}</td>

@@ -60,7 +60,7 @@ class Settings:
     firebase_web_api_key: str = ""
     firebase_auth_domain: str = ""
     firestore_database: str = "(default)"
-    local_document_service_url: str = "http://127.0.0.1:8010"
+    local_document_service_url: str = "http://127.0.0.1:8000/document-service"
     firebase_names: dict[str, str] = field(default_factory=dict)
 
     controller_email: str = "aegistwin-controller@aegistwin.local"
@@ -102,8 +102,9 @@ class Settings:
     # Conservative Spark-plan operational limits (application-enforced in SQLite).
     max_runs_per_day: int = 10
     max_probe_calls_per_run: int = 25
-    max_firestore_ops_per_day: int = 500
+    max_firestore_ops_per_day: int = 1000
     max_synthetic_dataset_mb: int = 5
+    spark_billing_confirmed: bool = False
 
     fixture_dir: Path = DATA_DIR / "fixtures"
     snapshot_dir: Path = REPO_ROOT / "snapshots"
@@ -197,9 +198,8 @@ class Settings:
             if self.local_document_service_url and not (
                 self.local_document_service_url.startswith("http://127.0.0.1")
                 or self.local_document_service_url.startswith("http://localhost")
-                or self.local_document_service_url.startswith("https://")
             ):
-                missing.append("LOCAL_DOCUMENT_SERVICE_URL (must be local http://127.0.0.1|localhost or https://)")
+                missing.append("LOCAL_DOCUMENT_SERVICE_URL (must target local http://127.0.0.1 or http://localhost)")
             if missing:
                 raise ConfigError("Live Firebase mode configuration incomplete: " + ", ".join(missing))
 
@@ -240,24 +240,39 @@ def _var_to_logical(var: str) -> str:
     return var
 
 
-def load_settings(env_file: Path | None = None) -> Settings:
-    load_dotenv(env_file or REPO_ROOT / ".env", override=False)
-    e = os.environ.get
-    mode = (e("AEGIS_MODE", "fixture") or "fixture").strip().lower()
-    raw_db_url = (e("DATABASE_URL", "") or "").strip()
-    if not raw_db_url or raw_db_url in {
+def resolve_database_url(raw_db_url: str, mode: str) -> str:
+    raw = (raw_db_url or "").strip()
+    if not raw or raw in {
         "sqlite:///./aegistwin.db",
         "sqlite:///./aegistwin_fixture.db",
         "sqlite:///./aegistwin_aws.db",
         "sqlite:///./aegistwin_gcp.db",
         "sqlite:///./aegistwin_fixture_gcp.db",
     }:
-        db_name = "aegistwin_fixture_firebase.db" if mode == "fixture" else "aegistwin_firebase.db"
+        db_name = "aegistwin_fixture_firebase.db" if mode == "fixture" else "aegistwin_live_firebase.db"
         db_url = f"sqlite:///./{db_name}"
     else:
-        db_url = raw_db_url
+        db_url = raw
     if db_url.startswith("sqlite:///./"):
         db_url = "sqlite:///" + str((REPO_ROOT / "backend" / db_url[len("sqlite:///./"):]).resolve()).replace("\\", "/")
+    return db_url
+
+
+def _resolve_alias(env_get, primary: str, alias: str, default: str = "") -> str:
+    p_val = (env_get(primary) or "").strip()
+    a_val = (env_get(alias) or "").strip()
+    if p_val and a_val and p_val != a_val:
+        raise ConfigError(
+            f"Conflicting configuration values for {primary} and alias {alias}; set only one or matching values."
+        )
+    return p_val or a_val or default
+
+
+def load_settings(env_file: Path | None = None) -> Settings:
+    load_dotenv(env_file or REPO_ROOT / ".env", override=False)
+    e = os.environ.get
+    mode = (e("AEGIS_MODE", "fixture") or "fixture").strip().lower()
+    db_url = resolve_database_url(e("DATABASE_URL", "") or "", mode)
 
     raw_cookie_sec = e("AEGIS_COOKIE_SECURE")
     cookie_sec = None if (raw_cookie_sec is None or raw_cookie_sec == "") else _bool(raw_cookie_sec, False)
@@ -268,32 +283,35 @@ def load_settings(env_file: Path | None = None) -> Settings:
         "analytics": "aegistwin-analytics@aegistwin.local",
         "document-caller": "aegistwin-document-caller@aegistwin.local",
         "firestore-db": "(default)",
-        "document-service-url": "http://127.0.0.1:8010",
+        "document-service-url": "http://127.0.0.1:8000/document-service",
     }
     fb_names = {
         logical: (e(var, defaults.get(logical, "")) or defaults.get(logical, "")).strip()
         for logical, var in FIREBASE_RESOURCE_VARS.items()
     }
+    fb_names["firestore-db"] = _resolve_alias(e, "FIREBASE_FIRESTORE_DATABASE", "FIREBASE_DATABASE_ID", "(default)")
     per_user_pw = {}
-    for lid, env_pw in (
-        ("reports", "FIREBASE_REPORTS_PASSWORD"),
-        ("document", "FIREBASE_DOCUMENT_PASSWORD"),
-        ("analytics", "FIREBASE_ANALYTICS_PASSWORD"),
-        ("document-caller", "FIREBASE_DOCUMENT_CALLER_PASSWORD"),
+    for lid, key in (
+        ("controller", "CONTROLLER"),
+        ("reports", "REPORTS"),
+        ("document", "DOCUMENT"),
+        ("analytics", "ANALYTICS"),
+        ("document-caller", "DOCUMENT_CALLER"),
     ):
-        val = (e(env_pw, "") or "").strip()
+        val = _resolve_alias(e, f"FIREBASE_{key}_PASSWORD", f"FIREBASE_SYNTHETIC_{key}_PASSWORD", "")
         if val:
             per_user_pw[lid] = val
 
+    api_key = _resolve_alias(e, "FIREBASE_WEB_API_KEY", "FIREBASE_API_KEY", "")
     s = Settings(
         app_name=e("APP_NAME", "AegisTwin"),
         mode=mode,
-        firebase_project_id=(e("FIREBASE_PROJECT_ID", "") or "").strip(),
-        firebase_project_number=(e("FIREBASE_PROJECT_NUMBER", "") or "").strip(),
-        firebase_web_api_key=(e("FIREBASE_WEB_API_KEY", "") or "").strip(),
-        firebase_auth_domain=(e("FIREBASE_AUTH_DOMAIN", "") or "").strip(),
+        firebase_project_id="" if mode == "fixture" else (e("FIREBASE_PROJECT_ID", "") or "").strip(),
+        firebase_project_number="" if mode == "fixture" else (e("FIREBASE_PROJECT_NUMBER", "") or "").strip(),
+        firebase_web_api_key="" if mode == "fixture" else api_key,
+        firebase_auth_domain="" if mode == "fixture" else (e("FIREBASE_AUTH_DOMAIN", "") or "").strip(),
         firestore_database=fb_names.get("firestore-db", "(default)"),
-        local_document_service_url=fb_names.get("document-service-url", "http://127.0.0.1:8010"),
+        local_document_service_url=fb_names.get("document-service-url", "http://127.0.0.1:8000/document-service"),
         firebase_names=fb_names,
         controller_email=fb_names["controller"],
         reports_email=fb_names["reports"],
@@ -330,8 +348,9 @@ def load_settings(env_file: Path | None = None) -> Settings:
         ],
         max_runs_per_day=int(e("AEGIS_MAX_RUNS_PER_DAY", "10")),
         max_probe_calls_per_run=int(e("AEGIS_MAX_PROBE_CALLS_PER_RUN", "25")),
-        max_firestore_ops_per_day=int(e("AEGIS_MAX_FIRESTORE_OPS_PER_DAY", "500")),
+        max_firestore_ops_per_day=int(e("AEGIS_MAX_FIRESTORE_OPS_PER_DAY", "1000")),
         max_synthetic_dataset_mb=int(e("AEGIS_MAX_SYNTHETIC_DATASET_MB", "5")),
+        spark_billing_confirmed=_bool(e("FIREBASE_SPARK_BILLING_CONFIRMED"), False),
         fixture_dir=_path(e("FIXTURE_DIRECTORY"), "./data/fixtures"),
         snapshot_dir=_path(e("SNAPSHOT_DIRECTORY"), "./snapshots"),
         report_dir=_path(e("REPORT_DIRECTORY"), "./reports"),
@@ -347,3 +366,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
 @lru_cache
 def get_settings() -> Settings:
     return load_settings()
+
+
+def reset_settings_cache() -> None:
+    get_settings.cache_clear()

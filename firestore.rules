@@ -6,8 +6,8 @@ service cloud.firestore {
   match /databases/{database}/documents {
     function isSignedIn() {
       return request.auth != null
-        && request.auth.token.email_verified == true
-        && request.auth.token.aegistwin_lab == true;
+        && request.auth.token.get('email_verified', false) == true
+        && request.auth.token.get('aegistwin_lab', false) == true;
     }
 
     function hasSessionControl() {
@@ -20,13 +20,15 @@ service cloud.firestore {
 
     function isSessionAllowed() {
       return !hasSessionControl() || (
-        sessionControl().disabled != true
+        sessionControl().get('disabled', false) != true
         && (
-          sessionControl().min_auth_time == null
-          || request.auth.token.auth_time >= sessionControl().min_auth_time
+          !('min_auth_time' in sessionControl())
+          || sessionControl().min_auth_time == null
+          || request.auth.token.get('auth_time', 0) >= sessionControl().min_auth_time
         )
         && (
-          sessionControl().block_elevated_claims != true
+          sessionControl().get('block_elevated_claims', false) != true
+          || !('elevated_role' in request.auth.token)
           || request.auth.token.elevated_role == null
         )
       );
@@ -42,14 +44,15 @@ service cloud.firestore {
 
     function entitlementAllows(collectionKey) {
       return hasEntitlementDoc()
-        && entitlementDoc().disabled != true
-        && entitlementDoc().allowed_collections != null
+        && entitlementDoc().get('disabled', false) != true
+        && ('allowed_collections' in entitlementDoc())
+        && entitlementDoc().allowed_collections is list
         && collectionKey in entitlementDoc().allowed_collections;
     }
 
     function hasClaimRole(roleName) {
-      return request.auth.token.role == roleName
-        || request.auth.token.elevated_role == roleName;
+      return request.auth.token.get('role', '') == roleName
+        || request.auth.token.get('elevated_role', '') == roleName;
     }
 
     // Administrative control & user-state collections: never client-readable or client-writable.

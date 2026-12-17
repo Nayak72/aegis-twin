@@ -10,7 +10,7 @@ import re
 from typing import Any
 
 from ..schemas import AuthSession
-from .lab_model import IDENTITY_IDS, LabMap, approved_identities_baseline, principal_email
+from .lab_model import IDENTITY_IDS, LabMap, approved_identities_baseline, knowledge, principal_email
 
 SERVICE_SHORT = {
     "identitytoolkit.googleapis.com": "Firebase Auth",
@@ -192,20 +192,37 @@ def in_scope(ev: dict, lab: LabMap) -> bool:
     )
 
 
-@dataclass
 class DetectionContext:
-    lab: LabMap
-    rules: dict
-    expected: dict
-    mitre: dict
-    ioc: dict
-    expected_cidrs: list[str]
-    known_operations: list[dict] = field(default_factory=list)
-    boundaries: list[tuple[str, str]] = field(default_factory=list)
-    burst_seconds: int = 60
-    unexpected_threshold: int = 10
-    denied_threshold: int = 5
-    merge_seconds: int = 900
+    def __init__(
+        self,
+        lab: LabMap,
+        rules: dict | None = None,
+        expected: dict | None = None,
+        mitre: dict | None = None,
+        ioc: dict | None = None,
+        expected_cidrs: list[str] | None = None,
+        *,
+        known_operations: list[dict] | None = None,
+        operations: list[dict] | None = None,
+        boundaries: list[tuple[str, str]] | None = None,
+        source_cidrs_override: list[str] | None = None,
+        burst_seconds: int = 60,
+        unexpected_threshold: int = 10,
+        denied_threshold: int = 5,
+        merge_seconds: int = 900,
+    ) -> None:
+        self.lab = lab
+        self.rules = rules if rules is not None else knowledge("threat_rules.json")
+        self.expected = expected if expected is not None else knowledge("expected_behavior.json")
+        self.mitre = mitre if mitre is not None else knowledge("mitre_mapping.json")
+        self.ioc = ioc if ioc is not None else knowledge("ioc.json")
+        self.expected_cidrs = list(source_cidrs_override if source_cidrs_override is not None else (expected_cidrs or []))
+        self.known_operations = list(known_operations if known_operations is not None else (operations or []))
+        self.boundaries = list(boundaries or [])
+        self.burst_seconds = burst_seconds
+        self.unexpected_threshold = unexpected_threshold
+        self.denied_threshold = denied_threshold
+        self.merge_seconds = merge_seconds
 
 
 def _recorded(ev: dict) -> bool:
@@ -223,7 +240,7 @@ def _match_operation(ev: dict, ctx: DetectionContext) -> dict | None:
 def _expected(ev: dict, profile_id: str | None, ctx: DetectionContext) -> bool:
     if ev.get("delegation_context"):
         return False
-    if ev.get("credential_ref") and not (ev.get("claims_snapshot") or {}).get("elevated_role") is None:
+    if ev.get("credential_ref") and (ev.get("claims_snapshot") or {}).get("elevated_role") is not None:
         return False
     prof = ctx.expected["identities"].get(profile_id or "", {})
     if not prof:

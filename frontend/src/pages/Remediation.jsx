@@ -101,8 +101,8 @@ export default function Remediation() {
         </div>
         <LifecycleStatus status={workspace?.status} />
       </div>
-      <Notice tone={fixture ? 'info' : live ? 'bad' : 'warn'} title={fixture ? 'Fixture execution.' : live ? 'Live GCP execution.' : 'GCP dry run.'} className="mb-4">
-        {fixture ? 'Changes apply to the simulated lab state only.' : live ? 'Authorized containment is applied to real GCP IAM resources in the dedicated lab project.' : 'AEGIS_DRY_RUN=true: Live GCP containment is blocked (fail-closed).'}
+      <Notice tone={fixture ? 'info' : live ? 'bad' : 'warn'} title={fixture ? 'Fixture execution.' : live ? 'Live Firebase execution.' : 'Firebase dry run.'} className="mb-4">
+        {fixture ? 'Changes apply to the simulated lab state only.' : live ? 'Authorized containment is applied to real Firebase Authentication & Firestore control documents in the dedicated Spark project.' : 'AEGIS_DRY_RUN=true: Live Firebase containment is blocked (fail-closed).'}
       </Notice>
       <WorkspaceGate what="remediation">
         {!simulationId && !EXECUTED.has(workspace?.status) ? (

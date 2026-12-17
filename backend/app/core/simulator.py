@@ -298,7 +298,22 @@ def generate_strategies(env: Environment, ctx: IncidentContext, lab: LabMap, bef
             stop_clients=True,
         )
     )
-    return strategies
+    # Deduplicate applicable strategies carrying an identical normalized operation sequence
+    seen_ops: set[tuple] = set()
+    deduped: list[Strategy] = []
+    for st in strategies:
+        if not st.applicable or st.simulation_only:
+            deduped.append(st)
+            continue
+        sig = tuple(
+            (o.op, o.target, o.collection or "", o.claim_key or "", o.enabled, bool(o.block_elevated_claims))
+            for o in st.ops
+        )
+        if sig in seen_ops:
+            continue
+        seen_ops.add(sig)
+        deduped.append(st)
+    return deduped
 
 
 def simulate_strategy(
@@ -319,6 +334,7 @@ def simulate_strategy(
         "simulation_only": strategy.simulation_only,
         "planned_changes": [describe_op(o, env) for o in strategy.ops],
         "ops": [o.model_dump(mode="json") for o in strategy.ops],
+        "targets": list(strategy.targets),
         "critical_before": before["reachable_critical"],
         "unknown_critical_before": before["unknown_critical"],
     }
@@ -434,7 +450,7 @@ def rank(results: list[dict], a0: int) -> dict:
         r for r in results if r["applicable"] and not r.get("simulation_only") and not r.get("unsafe") and r.get("score") is not None
     ]
     full = [r for r in candidates if r["complete_containment"]]
-    pool = full or [r for r in candidates if not r.get("unknown_outcome")]
+    pool = full or [r for r in candidates if not r.get("unknown_outcome") and (r.get("risk_reduction") or 0) > 0]
     if not pool:
         return {"strategy_id": None, "kind": "none", "explanation": "No applicable, safe strategy with a known outcome was found."}
 
@@ -472,8 +488,10 @@ def run_simulation(env: Environment, ctx: IncidentContext, lab: LabMap) -> dict:
     results = [simulate_strategy(env, ctx, st, before, before_services) for st in strategies]
     recommendation = rank(results, len(before["reachable_critical"]))
     return {
+        "environment_revision": environment_revision(env),
         "before_analysis": before,
         "before_services": before_services,
+        "services_before": before_services,
         "strategies": results,
         "recommendation": recommendation,
     }

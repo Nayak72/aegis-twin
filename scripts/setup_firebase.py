@@ -33,9 +33,9 @@ from app.adapters.firebase_auth import (
     ensure_synthetic_user,
     validate_operator,
 )
-from app.adapters.firebase_discovery import encode_firestore_value
+from app.adapters.firebase_discovery import encode_firestore_value, list_firestore_docs_map_admin
 from app.adapters.firebase_remediation import _deploy_ruleset_from_file, _patch_firestore_doc
-from app.config import Settings, load_settings
+from app.config import Settings, load_settings, resolve_database_url
 from app.core.lab_model import IDENTITY_IDS, approved_identities_baseline, firebase_lab_map, sample_data
 from app.database import init_engine
 
@@ -81,13 +81,25 @@ def main() -> int:
     # Seed settings object for discovery/API access
     base_settings = load_settings()
     pid = args.project_id or base_settings.firebase_project_id or "aegistwin-firebase-lab"
+    api_key_candidate = (
+        existing_local.get("FIREBASE_WEB_API_KEY")
+        or existing_local.get("FIREBASE_API_KEY")
+        or base_settings.firebase_web_api_key
+    )
+    db_candidate = (
+        existing_local.get("FIREBASE_FIRESTORE_DATABASE")
+        or existing_local.get("FIREBASE_DATABASE_ID")
+        or base_settings.firestore_database
+        or "(default)"
+    )
     tmp_settings = Settings(
         mode="firebase",
         firebase_project_id=pid,
         firebase_project_number=base_settings.firebase_project_number or "501620472082",
-        firebase_web_api_key=existing_local.get("FIREBASE_API_KEY") or existing_local.get("FIREBASE_WEB_API_KEY") or base_settings.firebase_web_api_key,
+        firebase_web_api_key=api_key_candidate,
         firebase_auth_domain=f"{pid}.firebaseapp.com",
-        firestore_database=base_settings.firestore_database or "(default)",
+        firestore_database=db_candidate,
+        spark_billing_confirmed=str(existing_local.get("FIREBASE_SPARK_BILLING_CONFIRMED") or "").lower() in {"1", "true", "yes"},
     )
     sess = admin_session(tmp_settings)
     api_key = _resolve_web_api_key(sess, pid, tmp_settings.firebase_web_api_key)
@@ -111,7 +123,7 @@ def main() -> int:
 
     print("\n=== AegisTwin Firebase Spark Provisioning Scope ===")
     print(f"Project ID       : {pid} (#{check.get('project_number')})")
-    print(f"Plan / Billing   : {check.get('plan', 'spark').upper()} (billing_enabled={check.get('billing_enabled')})")
+    print(f"Plan / Billing   : {check.get('plan', 'spark').upper()} (billing_status={check.get('billing_status')}, billing_enabled={check.get('billing_enabled')})")
     print(f"Firestore DB     : {tmp_settings.firestore_database} ({check.get('database_edition')}, freeTier={check.get('free_tier')}, location={check.get('location')})")
     print(f"ADC Operator     : {check.get('principal')}")
     print(f"Synthetic Users  : {', '.join(lab.identity_email(i) for i in IDENTITY_IDS)}")
@@ -128,15 +140,15 @@ def main() -> int:
 
     # Generate or reuse unique strong local passwords for each synthetic user
     pw_vars = {
-        "controller": "FIREBASE_SYNTHETIC_CONTROLLER_PASSWORD",
-        "reports": "FIREBASE_SYNTHETIC_REPORTS_PASSWORD",
-        "document": "FIREBASE_SYNTHETIC_DOCUMENT_PASSWORD",
-        "analytics": "FIREBASE_SYNTHETIC_ANALYTICS_PASSWORD",
-        "document-caller": "FIREBASE_SYNTHETIC_DOCUMENT_CALLER_PASSWORD",
+        "controller": ("FIREBASE_CONTROLLER_PASSWORD", "FIREBASE_SYNTHETIC_CONTROLLER_PASSWORD"),
+        "reports": ("FIREBASE_REPORTS_PASSWORD", "FIREBASE_SYNTHETIC_REPORTS_PASSWORD"),
+        "document": ("FIREBASE_DOCUMENT_PASSWORD", "FIREBASE_SYNTHETIC_DOCUMENT_PASSWORD"),
+        "analytics": ("FIREBASE_ANALYTICS_PASSWORD", "FIREBASE_SYNTHETIC_ANALYTICS_PASSWORD"),
+        "document-caller": ("FIREBASE_DOCUMENT_CALLER_PASSWORD", "FIREBASE_SYNTHETIC_DOCUMENT_CALLER_PASSWORD"),
     }
     passwords: dict[str, str] = {}
-    for lid, env_var in pw_vars.items():
-        pw = str(existing_local.get(env_var) or "").strip()
+    for lid, (primary_var, legacy_var) in pw_vars.items():
+        pw = str(existing_local.get(primary_var) or existing_local.get(legacy_var) or "").strip()
         if not pw:
             pw = "Ag!" + secrets.token_urlsafe(18)
         passwords[lid] = pw
@@ -152,6 +164,12 @@ def main() -> int:
     db = tmp_settings.firestore_database
     now_iso = datetime.now(timezone.utc).isoformat()
     provisioned_uids: dict[str, str] = {}
+    existing_lab_users = list_firestore_docs_map_admin(sess, pid, db, "lab_users", page_size=25)
+    uid_by_lid = {
+        str(doc.get("logical_id")): doc_uid
+        for doc_uid, doc in existing_lab_users.items()
+        if isinstance(doc, dict) and doc.get("logical_id")
+    }
 
     for lid in IDENTITY_IDS:
         info = lab.identities[lid]
@@ -163,6 +181,7 @@ def main() -> int:
             display_name=info["name"],
             custom_claims=base["custom_claims"],
             disabled=bool(base["disabled"]),
+            expected_lab_uid=uid_by_lid.get(lid),
         )
         uid = user["uid"]
         provisioned_uids[lid] = uid
@@ -250,7 +269,7 @@ def main() -> int:
         _patch_firestore_doc(sess, pid, db, "reporting_assets", doc_id, dict(payload))
     print(f"[3/4] Seeded synthetic Firestore documents ({len(customers)} customers, {len(sens_docs)} sensitive docs, {len(rep_docs)} reports).")
 
-    # 4. Write `.env.firebase.local` and initialize SQLite database
+    # 4. Write `.env.firebase.local` using canonical variable names and initialize SQLite database
     env_map = {
         "APP_NAME": "AegisTwin",
         "AEGIS_MODE": "firebase",
@@ -258,21 +277,22 @@ def main() -> int:
         "REQUIRE_HUMAN_APPROVAL": "true",
         "FIREBASE_PROJECT_ID": pid,
         "FIREBASE_PROJECT_NUMBER": str(check.get("project_number") or "501620472082"),
-        "FIREBASE_API_KEY": api_key,
+        "FIREBASE_WEB_API_KEY": api_key,
         "FIREBASE_AUTH_DOMAIN": f"{pid}.firebaseapp.com",
-        "FIREBASE_DATABASE_ID": db,
+        "FIREBASE_FIRESTORE_DATABASE": db,
         "FIREBASE_REGION": str(check.get("location") or "us-central1"),
         "FIREBASE_PRICING_PLAN": "spark",
+        "FIREBASE_SPARK_BILLING_CONFIRMED": "true" if (check.get("billing_status") == "disabled" or tmp_settings.spark_billing_confirmed or check.get("free_tier")) else "false",
         "FIREBASE_CONTROLLER_EMAIL": lab.identity_email("controller"),
         "FIREBASE_REPORTS_EMAIL": lab.identity_email("reports"),
         "FIREBASE_DOCUMENT_EMAIL": lab.identity_email("document"),
         "FIREBASE_ANALYTICS_EMAIL": lab.identity_email("analytics"),
         "FIREBASE_DOCUMENT_CALLER_EMAIL": lab.identity_email("document-caller"),
-        "FIREBASE_SYNTHETIC_CONTROLLER_PASSWORD": passwords["controller"],
-        "FIREBASE_SYNTHETIC_REPORTS_PASSWORD": passwords["reports"],
-        "FIREBASE_SYNTHETIC_DOCUMENT_PASSWORD": passwords["document"],
-        "FIREBASE_SYNTHETIC_ANALYTICS_PASSWORD": passwords["analytics"],
-        "FIREBASE_SYNTHETIC_DOCUMENT_CALLER_PASSWORD": passwords["document-caller"],
+        "FIREBASE_CONTROLLER_PASSWORD": passwords["controller"],
+        "FIREBASE_REPORTS_PASSWORD": passwords["reports"],
+        "FIREBASE_DOCUMENT_PASSWORD": passwords["document"],
+        "FIREBASE_ANALYTICS_PASSWORD": passwords["analytics"],
+        "FIREBASE_DOCUMENT_CALLER_PASSWORD": passwords["document-caller"],
         "AEGIS_OPERATOR_SECRET": operator_secret,
         "DATABASE_URL": "sqlite:///./aegistwin_live_firebase.db",
         "BACKEND_HOST": "127.0.0.1",
@@ -283,7 +303,7 @@ def main() -> int:
     _write_env_file(local_env_path, env_map)
 
     init_engine(
-        env_map["DATABASE_URL"],
+        resolve_database_url(env_map["DATABASE_URL"], "firebase"),
         environment_id=f"firebase:{pid}",
         mode="firebase",
         region=env_map["FIREBASE_REGION"],

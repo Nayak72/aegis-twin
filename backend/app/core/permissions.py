@@ -66,6 +66,7 @@ class Decision:
     unsupported_conditions: list[str] = field(default_factory=list)
     uncertainty_reasons: list[str] = field(default_factory=list)
     reasoning: list[str] = field(default_factory=list)
+    evaluation_basis: str = "actual"  # actual | counterfactual
 
     @property
     def allowed(self) -> bool:
@@ -86,6 +87,7 @@ class Decision:
             "unsupported_conditions": self.unsupported_conditions,
             "uncertainty_reasons": self.uncertainty_reasons,
             "reasoning": self.reasoning,
+            "evaluation_basis": self.evaluation_basis,
         }
 
 
@@ -166,7 +168,9 @@ def _evaluate_rule(
                 return DENY, f"Query missing required constraint {k} == {expected!r}."
 
     if rule.query_limit_max is not None and op == "list":
-        if query_limit is not None and query_limit > rule.query_limit_max:
+        if query_limit is None:
+            return DENY, f"Rule {rule.id} requires explicit query limit <= {rule.query_limit_max} for list."
+        if query_limit > rule.query_limit_max:
             return DENY, f"Query limit {query_limit} exceeds rule {rule.id} maximum {rule.query_limit_max}."
 
     if rule.allowed_uids and ident.uid in rule.allowed_uids:
@@ -179,15 +183,13 @@ def _evaluate_rule(
         rule.allowed_roles
         and (role_val in rule.allowed_roles or elevated_val in rule.allowed_roles)
     )
-    scopes = claims.get("scopes") or []
-    scope_match = bool(rule.allowed_scopes and any(s in scopes for s in rule.allowed_scopes))
 
-    # Mirror deployed `firestore.rules` semantics accurately:
+    # Mirror deployed `firestore.rules` semantics accurately (no local token scope grants on Firestore collections):
     # - `customer_records` permits EITHER `entitlementAllows('customer_records')` OR `hasClaimRole('analytics')`.
     # - `reporting_assets` and `sensitive_documents` strictly require the Firestore entitlement document (`entitlementAllows(...)`).
     if rule.collection == "customer_records":
-        if ent_match or role_match or scope_match:
-            basis = "entitlement" if ent_match else ("claim role" if role_match else "scope")
+        if ent_match or role_match:
+            basis = "entitlement" if ent_match else "claim role"
             return ALLOW, f"Rule {rule.id} grants customer_records access via {basis}."
         return DENY, f"Rule {rule.id} denied: neither customer_records entitlement nor analytics claim present."
 
@@ -196,7 +198,7 @@ def _evaluate_rule(
             return ALLOW, f"Rule {rule.id} grants {rule.collection} access via lab_entitlements[{rule.allowed_entitlement!r}]."
         return DENY, f"Rule {rule.id} requires '{rule.allowed_entitlement}' in lab_entitlements."
 
-    if role_match or scope_match:
+    if role_match:
         return ALLOW, f"Rule {rule.id} grants {rule.collection} access via token claims."
 
     return DENY, f"Rule {rule.id} requirements not satisfied."
@@ -219,8 +221,10 @@ def authorize(
     query_where: dict[str, Any] | None = None,
     document_data: dict[str, Any] | None = None,
     session: AuthSession | None = None,
+    counterfactual: bool = False,
 ) -> Decision:
     """Evaluate a Firebase Spark authorization query with tri-state output: ALLOW | DENY | UNKNOWN."""
+    basis = "counterfactual" if counterfactual else "actual"
     now_dt = _as_utc(now) or datetime.now(timezone.utc)
     ident = env.identity(principal_id) or env.identity_by_email(principal_id) or env.identity_by_uid(principal_id)
     if ident is None:
@@ -232,6 +236,7 @@ def authorize(
             resource=target_identity_id or resource_id or "",
             uncertainty_reasons=[f"Principal {principal_id!r} was not discovered in Firebase Auth lab inventory."],
             reasoning=[f"Principal {principal_id!r} is absent from the digital twin."],
+            evaluation_basis=basis,
         )
 
     target_identity = env.identity(target_identity_id) if target_identity_id else None
@@ -244,7 +249,7 @@ def authorize(
         if target_identity
         else (target_resource.id if target_resource else (col_name or resource_id or env.project_id))
     )
-    dec = Decision(principal=ident.id, permission=permission, resource=target_label)
+    dec = Decision(principal=ident.id, permission=permission, resource=target_label, evaluation_basis=basis)
 
     # Global discovery / ruleset uncertainty
     if env.guardrail_visibility == "unavailable" or env.discovery_status == "failed":

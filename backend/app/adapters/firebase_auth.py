@@ -24,6 +24,7 @@ FIREBASE_SCOPES = [
 ]
 
 IDENTITY_TOOLKIT_BASE = "https://identitytoolkit.googleapis.com/v1"
+IDENTITY_TOOLKIT_ADMIN_BASE = "https://identitytoolkit.googleapis.com/admin/v2"
 FIREBASE_MGMT_BASE = "https://firebase.googleapis.com/v1beta1"
 FIRESTORE_BASE = "https://firestore.googleapis.com/v1"
 FIREBASERULES_BASE = "https://firebaserules.googleapis.com/v1"
@@ -32,6 +33,10 @@ CLOUDBILLING_BASE = "https://cloudbilling.googleapis.com/v1"
 
 class FirebaseAuthError(RuntimeError):
     """Raised when Firebase Auth or operator validation fails."""
+
+    def __init__(self, message: str, *, error_code: str = "FIREBASE_AUTH_ERROR"):
+        super().__init__(message)
+        self.error_code = error_code
 
 
 _TOKEN_CACHE_LOCK = threading.Lock()
@@ -89,15 +94,36 @@ def _decode_jwt_unverified_payload(token: str) -> dict[str, Any]:
         return {}
 
 
+_ADMIN_CACHE_LOCK = threading.Lock()
+_ADMIN_CREDS_BY_PROJECT: dict[str, Any] = {}
+_THREAD_SESSIONS = threading.local()
+_OPERATOR_EMAIL_CACHE: dict[str, str] = {}
+_VERIFIED_PROJECT_BINDINGS: dict[tuple[str, str], dict[str, Any]] = {}
+
+
 def admin_credentials(settings: Settings):
-    creds, _proj = google.auth.default(scopes=FIREBASE_SCOPES)
-    if settings.firebase_project_id and hasattr(creds, "with_quota_project"):
-        creds = creds.with_quota_project(settings.firebase_project_id)
+    pid = settings.firebase_project_id or ""
+    with _ADMIN_CACHE_LOCK:
+        creds = _ADMIN_CREDS_BY_PROJECT.get(pid)
+        if creds is None:
+            creds, _proj = google.auth.default(scopes=FIREBASE_SCOPES)
+            if pid and hasattr(creds, "with_quota_project"):
+                creds = creds.with_quota_project(pid)
+            _ADMIN_CREDS_BY_PROJECT[pid] = creds
     return creds
 
 
 def admin_session(settings: Settings) -> AuthorizedSession:
-    return AuthorizedSession(admin_credentials(settings))
+    pid = settings.firebase_project_id or ""
+    sessions = getattr(_THREAD_SESSIONS, "by_pid", None)
+    if sessions is None:
+        sessions = {}
+        _THREAD_SESSIONS.by_pid = sessions
+    sess = sessions.get(pid)
+    if sess is None:
+        sess = AuthorizedSession(admin_credentials(settings))
+        sessions[pid] = sess
+    return sess
 
 
 def _operator_principal(creds) -> str:
@@ -112,23 +138,63 @@ def _operator_principal(creds) -> str:
         except Exception:  # noqa: BLE001
             tok = None
     if tok:
+        with _ADMIN_CACHE_LOCK:
+            cached = _OPERATOR_EMAIL_CACHE.get(tok[:24])
+        if cached:
+            return cached
         try:
             resp = requests.get(
                 "https://www.googleapis.com/oauth2/v3/tokeninfo",
                 params={"access_token": tok},
-                timeout=8,
+                timeout=6,
             )
             if resp.ok:
                 email = resp.json().get("email")
                 if email:
+                    with _ADMIN_CACHE_LOCK:
+                        _OPERATOR_EMAIL_CACHE[tok[:24]] = str(email)
                     return str(email)
         except Exception:  # noqa: BLE001
             pass
     return "adc-authorized-operator"
 
 
+def _verify_project_bindings(sess: AuthorizedSession, pid: str, api_key: str) -> tuple[bool, str, dict[str, Any]]:
+    """Validate Identity Toolkit (Firebase Auth) availability and Web API key ownership for `pid`."""
+    cache_key = (pid, api_key[:16])
+    with _ADMIN_CACHE_LOCK:
+        cached = _VERIFIED_PROJECT_BINDINGS.get(cache_key)
+    if cached is not None:
+        return True, "", cached
+
+    auth_cfg_resp = sess.get(f"{IDENTITY_TOOLKIT_ADMIN_BASE}/projects/{pid}/config", timeout=10)
+    if auth_cfg_resp.status_code != 200:
+        return False, f"Firebase Authentication is not initialized or inaccessible on '{pid}' (HTTP {auth_cfg_resp.status_code}).", {}
+
+    apps_resp = sess.get(f"{FIREBASE_MGMT_BASE}/projects/{pid}/webApps", timeout=10)
+    if apps_resp.status_code != 200:
+        return False, f"Could not verify registered Firebase Web Apps on '{pid}' (HTTP {apps_resp.status_code}).", {}
+    apps = apps_resp.json().get("apps") or []
+    matched_app: str | None = None
+    for app in apps:
+        app_name = app.get("name")
+        if not app_name:
+            continue
+        cfg_resp = sess.get(f"{FIREBASE_MGMT_BASE}/{app_name}/config", timeout=10)
+        if cfg_resp.status_code == 200 and str(cfg_resp.json().get("apiKey") or "") == api_key:
+            matched_app = str(app.get("appId") or app_name)
+            break
+    if apps and matched_app is None:
+        return False, f"Configured FIREBASE_WEB_API_KEY does not match any registered Web App on project '{pid}'.", {}
+
+    info = {"auth_enabled": True, "matched_web_app": matched_app or "unregistered"}
+    with _ADMIN_CACHE_LOCK:
+        _VERIFIED_PROJECT_BINDINGS[cache_key] = info
+    return True, "", info
+
+
 def validate_operator(settings: Settings, lab: LabMap) -> dict[str, Any]:
-    """Verify ADC access to the target Firebase Spark project and confirm billing is NOT required/enabled."""
+    """Verify ADC access, Auth & Web API key binding, Firestore Standard tier, and Spark billing status."""
     pid = settings.firebase_project_id
     if not pid:
         return {"status": "FAIL", "detail": "FIREBASE_PROJECT_ID is not configured."}
@@ -139,12 +205,14 @@ def validate_operator(settings: Settings, lab: LabMap) -> dict[str, Any]:
         sess = admin_session(settings)
         proj_resp = sess.get(f"{FIREBASE_MGMT_BASE}/projects/{pid}", timeout=10)
     except Exception as exc:  # noqa: BLE001
-        return {"status": "FAIL", "detail": f"Cannot reach Firebase Management API via ADC: {type(exc).__name__}"}
+        return {"status": "FAIL", "detail": f"Cannot reach Firebase Management API via ADC (expired or missing credentials?): {type(exc).__name__}"}
 
+    if proj_resp.status_code == 401:
+        return {"status": "FAIL", "detail": "Google ADC credentials rejected (HTTP 401); re-run `gcloud auth application-default login`."}
     if proj_resp.status_code != 200:
         return {
             "status": "FAIL",
-            "detail": f"Firebase project '{pid}' lookup failed (HTTP {proj_resp.status_code}). Check ADC authentication.",
+            "detail": f"Firebase project '{pid}' lookup failed (HTTP {proj_resp.status_code}). Check ADC permissions.",
         }
     proj_data = proj_resp.json()
     actual_number = str(proj_data.get("projectNumber") or "")
@@ -153,6 +221,11 @@ def validate_operator(settings: Settings, lab: LabMap) -> dict[str, Any]:
             "status": "FAIL",
             "detail": f"Project number mismatch: expected {settings.firebase_project_number}, got {actual_number}.",
         }
+
+    # Verify Firebase Auth (Identity Toolkit) and Web API key binding to this project
+    bind_ok, bind_err, bind_info = _verify_project_bindings(sess, pid, settings.firebase_web_api_key)
+    if not bind_ok:
+        return {"status": "FAIL", "detail": bind_err}
 
     # Check Firestore database edition / freeTier
     db_id = settings.firestore_database or "(default)"
@@ -166,32 +239,66 @@ def validate_operator(settings: Settings, lab: LabMap) -> dict[str, Any]:
     free_tier = db_data.get("freeTier")
     edition = db_data.get("databaseEdition") or "STANDARD"
 
-    # Confirm billing is not enabled (best-effort check: disabled Cloud Billing API returns 403 SERVICE_DISABLED -> Spark)
-    billing_enabled = False
+    # Explicit three-state billing evaluation: disabled | enabled | unknown
+    billing_status = "unknown"
+    billing_enabled: bool | None = None
+    billing_detail = ""
     try:
         b_resp = sess.get(f"{CLOUDBILLING_BASE}/projects/{pid}/billingInfo", timeout=6)
         if b_resp.status_code == 200:
-            billing_enabled = bool(b_resp.json().get("billingEnabled", False))
-    except Exception:  # noqa: BLE001
-        billing_enabled = False
+            is_enabled = bool(b_resp.json().get("billingEnabled", False))
+            billing_enabled = is_enabled
+            billing_status = "enabled" if is_enabled else "disabled"
+            billing_detail = "Cloud Billing API confirmed billingEnabled=false" if not is_enabled else "Cloud Billing API confirmed billingEnabled=true"
+        elif b_resp.status_code in (403, 404):
+            billing_detail = f"Cloud Billing API returned HTTP {b_resp.status_code}; billing status cannot be proven from Billing API alone"
+        else:
+            billing_detail = f"Cloud Billing API returned HTTP {b_resp.status_code}"
+    except Exception as exc:  # noqa: BLE001
+        billing_detail = f"Cloud Billing API check error: {type(exc).__name__}"
 
-    if billing_enabled:
+    if billing_status == "enabled":
         return {
             "status": "FAIL",
+            "billing_status": "enabled",
+            "billing_enabled": True,
             "detail": f"Project '{pid}' unexpectedly reports billingEnabled=true; Spark free-tier policy requires billing disabled.",
         }
+
+    if billing_status == "unknown":
+        if settings.spark_billing_confirmed:
+            billing_detail += "; operator console confirmation recorded (FIREBASE_SPARK_BILLING_CONFIRMED=true)"
+        elif free_tier is True:
+            billing_detail += "; Firestore reports freeTier=true (Spark-compatible), set FIREBASE_SPARK_BILLING_CONFIRMED=true after verifying in Firebase Console"
+        else:
+            return {
+                "status": "FAIL",
+                "billing_status": "unknown",
+                "billing_enabled": None,
+                "detail": (
+                    f"Cannot verify Spark plan for '{pid}': {billing_detail} and Firestore freeTier={free_tier!r}. "
+                    "Confirm Spark plan in Firebase Console and set FIREBASE_SPARK_BILLING_CONFIRMED=true."
+                ),
+            }
 
     principal = _operator_principal(sess.credentials)
     return {
         "status": "PASS",
-        "detail": f"Firebase Spark project {pid} verified (Firestore {edition}, freeTier={free_tier}, billing disabled).",
+        "detail": (
+            f"Firebase Spark project {pid} verified (Firestore {edition}, freeTier={free_tier}, "
+            f"billing_status={billing_status}: {billing_detail})."
+        ),
         "principal": principal,
         "project_id": pid,
         "project_number": actual_number or settings.firebase_project_number,
         "location": db_data.get("locationId") or settings.region,
         "database_edition": edition,
-        "free_tier": bool(free_tier) if free_tier is not None else True,
-        "billing_enabled": False,
+        "free_tier": bool(free_tier) if free_tier is not None else False,
+        "billing_status": billing_status,
+        "billing_enabled": billing_enabled,
+        "billing_detail": billing_detail,
+        "auth_enabled": bool(bind_info.get("auth_enabled")),
+        "matched_web_app": bind_info.get("matched_web_app"),
         "plan": "spark",
     }
 
@@ -228,6 +335,29 @@ def lookup_users_by_email(settings: Settings, emails: list[str]) -> dict[str, di
     return out
 
 
+def verify_synthetic_password(settings: Settings, email: str, password: str) -> bool:
+    """Return True if `email` + `password` authenticate cleanly against Identity Toolkit (ignoring disabled check separately)."""
+    api_key = settings.firebase_web_api_key
+    if not api_key or not email or not password:
+        return False
+    resp = requests.post(
+        f"{IDENTITY_TOOLKIT_BASE}/accounts:signInWithPassword",
+        params={"key": api_key},
+        json={"email": email, "password": password, "returnSecureToken": False},
+        timeout=10,
+    )
+    if resp.status_code == 200:
+        return True
+    try:
+        err = str(resp.json().get("error", {}).get("message") or "")
+    except Exception:  # noqa: BLE001
+        err = ""
+    if "API_KEY_INVALID" in err or "INVALID_API_KEY" in err:
+        raise FirebaseAuthError("Configured FIREBASE_WEB_API_KEY is invalid.", error_code="INVALID_API_KEY")
+    # USER_DISABLED means the password verified, the account is just disabled
+    return "USER_DISABLED" in err
+
+
 def ensure_synthetic_user(
     settings: Settings,
     *,
@@ -236,8 +366,9 @@ def ensure_synthetic_user(
     display_name: str,
     custom_claims: dict[str, Any],
     disabled: bool = False,
+    expected_lab_uid: str | None = None,
 ) -> dict[str, Any]:
-    """Create or update a designated synthetic Firebase Auth user without touching unrelated accounts."""
+    """Idempotently provision or reconcile a designated synthetic Firebase Auth user without hijacking unrelated users."""
     sess = admin_session(settings)
     existing = lookup_users_by_email(settings, [email]).get(email.lower())
     base_url = f"{IDENTITY_TOOLKIT_BASE}/projects/{settings.firebase_project_id}"
@@ -257,25 +388,51 @@ def ensure_synthetic_user(
         if resp.status_code != 200:
             raise FirebaseAuthError(f"Failed creating synthetic Firebase user {email}: HTTP {resp.status_code}")
         uid = str(resp.json().get("localId") or "")
-    else:
-        uid = existing["uid"]
+        upd = sess.post(
+            f"{base_url}/accounts:update",
+            json={"localId": uid, "customAttributes": json.dumps(custom_claims)},
+            timeout=12,
+        )
+        if upd.status_code != 200:
+            raise FirebaseAuthError(f"Failed setting claims for synthetic user {email}: HTTP {upd.status_code}")
+        return {"uid": uid, "email": email.lower(), "disabled": disabled, "custom_claims": dict(custom_claims), "password_updated": True}
 
-    upd = sess.post(
-        f"{base_url}/accounts:update",
-        json={
-            "localId": uid,
-            "password": password,
-            "displayName": display_name,
-            "emailVerified": True,
-            "disableUser": disabled,
-            "customAttributes": json.dumps(custom_claims),
-        },
-        timeout=12,
-    )
-    if upd.status_code != 200:
-        raise FirebaseAuthError(f"Failed updating synthetic Firebase user {email}: HTTP {upd.status_code}")
+    uid = existing["uid"]
+    claims = existing.get("custom_claims") or {}
+    owns_lab = bool(claims.get("aegistwin_lab")) or (expected_lab_uid is not None and expected_lab_uid == uid)
+    if not owns_lab:
+        raise FirebaseAuthError(
+            f"Refusing to adopt pre-existing Firebase user {email} (uid={uid}) without aegistwin_lab ownership.",
+            error_code="UNOWNED_USER_CONFLICT",
+        )
 
-    return {"uid": uid, "email": email.lower(), "disabled": disabled, "custom_claims": dict(custom_claims)}
+    patch: dict[str, Any] = {"localId": uid}
+    needs_update = False
+    if existing.get("display_name") != display_name:
+        patch["displayName"] = display_name
+        needs_update = True
+    if not existing.get("email_verified", False):
+        patch["emailVerified"] = True
+        needs_update = True
+    if bool(existing.get("disabled", False)) != bool(disabled):
+        patch["disableUser"] = bool(disabled)
+        needs_update = True
+    if claims != custom_claims:
+        patch["customAttributes"] = json.dumps(custom_claims)
+        needs_update = True
+
+    password_updated = False
+    if not verify_synthetic_password(settings, email, password):
+        patch["password"] = password
+        needs_update = True
+        password_updated = True
+
+    if needs_update:
+        upd = sess.post(f"{base_url}/accounts:update", json=patch, timeout=12)
+        if upd.status_code != 200:
+            raise FirebaseAuthError(f"Failed updating synthetic Firebase user {email}: HTTP {upd.status_code}")
+
+    return {"uid": uid, "email": email.lower(), "disabled": disabled, "custom_claims": dict(custom_claims), "password_updated": password_updated}
 
 
 def set_custom_user_claims(settings: Settings, uid: str, claims: dict[str, Any]) -> None:
@@ -341,7 +498,16 @@ def sign_in_user(settings: Settings, logical_id: str, email: str | None = None) 
             err_msg = str(resp.json().get("error", {}).get("message") or f"HTTP_{resp.status_code}")
         except Exception:  # noqa: BLE001
             err_msg = f"HTTP_{resp.status_code}"
-        raise FirebaseAuthError(err_msg)
+        code = "FIREBASE_SIGN_IN_FAILED"
+        if "API_KEY_INVALID" in err_msg or "INVALID_API_KEY" in err_msg:
+            code = "INVALID_API_KEY"
+        elif "USER_DISABLED" in err_msg:
+            code = "USER_DISABLED"
+        elif "INVALID_LOGIN_CREDENTIALS" in err_msg or "INVALID_PASSWORD" in err_msg or "EMAIL_NOT_FOUND" in err_msg:
+            code = "INVALID_CREDENTIALS"
+        elif "TOO_MANY_ATTEMPTS" in err_msg:
+            code = "THROTTLED"
+        raise FirebaseAuthError(err_msg, error_code=code)
 
     payload = resp.json()
     raw_jwt = str(payload["idToken"])

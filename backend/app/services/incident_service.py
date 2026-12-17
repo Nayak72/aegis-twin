@@ -315,10 +315,15 @@ def run_detection(rt: Runtime, since: datetime, allow_create: bool = True) -> di
             if r.run_id and r.data_source == "live" and not str(r.run_id).startswith("legacy-"):
                 ev["attributed_exercise"] = f"run-{r.run_id}"
             events.append(ev)
-        ctx = DetectionContext(rt.lab, burst_seconds=s.correlation_window_seconds, unexpected_threshold=s.abnormal_request_threshold,
-                               merge_seconds=s.incident_merge_window_seconds, operations=operation_contexts(db, env_id),
-                               boundaries=exercise_boundaries(db, env_id),
-                               source_cidrs_override=expected_networks(rt))
+        ctx = DetectionContext(
+            rt.lab,
+            burst_seconds=s.correlation_window_seconds,
+            unexpected_threshold=s.abnormal_request_threshold,
+            merge_seconds=s.incident_merge_window_seconds,
+            known_operations=operation_contexts(db, env_id),
+            boundaries=exercise_boundaries(db, env_id),
+            expected_cidrs=expected_networks(rt),
+        )
         drafts, labels = detect(events, ctx)
         for r in rows:  # persist classification labels (setup / verification / observed)
             d = json.loads(r.normalized_data_json)
@@ -1182,7 +1187,7 @@ def metrics(rt: Runtime) -> dict:
                               "security_unknown": len([v for v in verifs if v.security_status == "UNKNOWN"])},
             "evaluation": json.loads(eval_path.read_text(encoding="utf-8")) if eval_path.exists() else None,
             "latency_note": "Processing latency (event received -> incident created) is measured in every mode. Detection latency and "
-                            "delivery delay use event timestamps: in fixture mode replays rebase them, so those are not GCP measurements.",
+                            "delivery delay use event timestamps: in fixture mode replays rebase them, so those are not live cloud measurements.",
         }
 
 

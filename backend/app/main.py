@@ -68,6 +68,24 @@ def create_app(settings: Settings | None = None, adapter=None) -> FastAPI:
             rt.environment(fresh=True)
         except ServiceError:
             pass  # surfaced honestly through /api/status
+        if not settings.is_fixture:
+            import threading
+
+            def _post_bind_baseline_check():
+                try:
+                    from .services.runtime import get_runtime
+                    try:
+                        if get_runtime() is not rt:
+                            return
+                    except RuntimeError:
+                        return
+                    lab_controller.ensure_startup_baseline_verified(rt)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("post-startup baseline check skipped: %s", exc)
+
+            timer = threading.Timer(1.0, _post_bind_baseline_check)
+            timer.daemon = True
+            timer.start()
         if hasattr(rt.adapter, "validate_operator"):
             try:  # read-only Firebase Spark project & ADC identity check; result surfaced via /api/status
                 import time

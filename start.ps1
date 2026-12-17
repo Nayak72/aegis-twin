@@ -43,10 +43,39 @@ $env:WEB_CONCURRENCY = "1"
 $env:PYTHONUNBUFFERED = "1"
 $env:PYTHONPATH = "$Root;$Root\backend"
 
+foreach ($port in @(8000, 5173)) {
+    $busy = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
+    if ($busy) {
+        $pids = ($busy | Select-Object -ExpandProperty OwningProcess -Unique) -join ", "
+        throw "Port $port is already in use (PID $pids). Stop the existing process before running start.ps1."
+    }
+}
+
 Write-Host "Starting AegisTwin FastAPI backend (with local Document Service) on http://127.0.0.1:8000 ..."
 $backendProc = Start-Process -FilePath $Py `
     -ArgumentList "-m", "uvicorn", "backend.app.main:app", "--host", "127.0.0.1", "--port", "8000", "--workers", "1" `
     -WorkingDirectory $Root -NoNewWindow -PassThru
+
+Write-Host "Waiting for backend initialization and Firebase Spark discovery..."
+$ready = $false
+for ($i = 0; $i -lt 90; $i++) {
+    if ($backendProc.HasExited) {
+        throw "Backend process exited unexpectedly with code $($backendProc.ExitCode)."
+    }
+    try {
+        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:8000/api/health" -UseBasicParsing -TimeoutSec 2
+        if ($resp.StatusCode -eq 200) {
+            $ready = $true
+            break
+        }
+    } catch {
+        Start-Sleep -Seconds 1
+    }
+}
+if (-not $ready) {
+    Stop-Process -Id $backendProc.Id -Force -ErrorAction SilentlyContinue
+    throw "Backend did not become ready at http://127.0.0.1:8000/api/health within 90s."
+}
 
 Write-Host "Starting AegisTwin React Obsidian frontend on http://localhost:5173 ..."
 $frontendProc = Start-Process -FilePath "npm.cmd" `

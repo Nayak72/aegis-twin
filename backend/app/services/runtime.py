@@ -174,7 +174,7 @@ class Runtime:
             raise ServiceError(
                 503,
                 "discovery_failed",
-                "GCP environment discovery failed; no result is reported as successful.",
+                "Firebase environment discovery failed; no result is reported as successful.",
                 {"error": self.last_discovery_error},
             ) from exc
         with self.lock:

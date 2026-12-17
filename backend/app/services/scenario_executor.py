@@ -1,9 +1,10 @@
 """Universal mode-independent 18-stage workflow orchestrator driven by LabController.
 
 Supports exactly two execution modes:
-- 'fixture': Offline deterministic GCP model & simulated containment/verification (zero cloud calls).
-- 'gcp': Live GCP discovery, scoped operator + server-side authorization, Cloud Audit Log / Pub/Sub wait,
-  allowlisted GCP containment under write-ahead OperationIntent journaling, and independent verification.
+- 'fixture': Offline deterministic Firebase model & simulated containment/verification (zero cloud calls).
+- 'firebase': Live Firebase Spark discovery, scoped operator + server-side authorization,
+  instrumented Firebase/Document Service evidence wait, allowlisted entitlement containment under
+  write-ahead OperationIntent journaling, and independent non-admin token verification.
 """
 from __future__ import annotations
 
@@ -1135,8 +1136,16 @@ def _perform_stages(
                                        error_code="no_evidence", error_message="No fixture detection was attributed to run.")
                     return False
         else:
+            def _check_with_reconcile(sc_id: str, r_id: str) -> dict:
+                if rt.consumer is not None:
+                    try:
+                        rt.consumer.poll_once()
+                    except Exception:  # noqa: BLE001
+                        pass
+                ws.reconcile_run_evidence(rt, sc_id, r_id)
+                return live_evidence_gate.readiness(sc_id, r_id)
+
             def _progress_cb(res):
-                ws.reconcile_run_evidence(rt, scenario_id, run_id)
                 _update_workflow_fields(env_id, workflow_id, evidence_progress=res)
 
             def _auth_valid_cb():
@@ -1167,6 +1176,7 @@ def _perform_stages(
                 cancelled=lab_controller.cancel_event_for(workflow_id),
                 on_progress=_progress_cb,
                 authorization_check=_auth_valid_cb,
+                _check=_check_with_reconcile,
                 _wait=_wait_or_stop,
             )
             ws.reconcile_run_evidence(rt, scenario_id, run_id)
@@ -1174,13 +1184,13 @@ def _perform_stages(
                 return True
             st = wait_out["status"]
             if st == "CANCELLED":
-                raise ServiceError(409, "workflow_cancelled", "Cancelled while waiting for live GCP evidence.")
+                raise ServiceError(409, "workflow_cancelled", "Cancelled while waiting for Firebase telemetry.")
             if st == "TIMED_OUT":
                 last_chk = wait_out.get("last_check") or {}
                 _finalize_terminal(
                     rt, env_id, workflow_id, status="TIMED_OUT", outcome="TIMED_OUT",
                     error_code="evidence_timeout",
-                    error_message=f"Cloud Audit Log / Pub/Sub evidence wait timed out ({last_chk.get('reason')}: matched {last_chk.get('matched_count', 0)}/{last_chk.get('expected_count', '?')}).",
+                    error_message=f"Firebase instrumentation / local Document Service evidence wait timed out ({last_chk.get('reason')}: matched {last_chk.get('matched_count', 0)}/{last_chk.get('expected_count', '?')}).",
                     evidence_progress=last_chk, recovery_required=True,
                 )
                 return False
@@ -1593,7 +1603,7 @@ def _execute_containment_ops(
                     "title": sim_result["title"],
                     "ops": sim_result["ops"],
                     "described": sim_result["planned_changes"],
-                    "targets": sim_result["targets"],
+                    "targets": sim_result.get("targets") or sim_result.get("affected_identities") or [],
                 },
                 default=str,
             ),

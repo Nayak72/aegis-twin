@@ -1990,7 +1990,10 @@ def report(rt: Runtime, scenario_id: str, run_id: str | None = None) -> dict:
 
 def render_report_html(rep: dict) -> str:
     """Structured, print-friendly report (tables, not JSON dumps). Unavailable data is stated as such, never invented."""
-    from html import escape as e
+    from html import escape as _esc
+
+    def e(v):
+        return _esc("" if v is None else str(v))
 
     S = rep["sections"]
     na = "<p class='na'>Not available for this run.</p>"
@@ -2013,53 +2016,67 @@ def render_report_html(rep: dict) -> str:
     strategies = (S.get("simulation") or {}).get("strategies_compared") or []
     rec = S.get("recommendation") or {}
     threat = det.get("threat_overview") or {}
+    raw_services = (ver or {}).get("services")
+    if isinstance(raw_services, dict):
+        svc_rows = [{"name": k, **(v if isinstance(v, dict) else {"status": str(v)})} for k, v in raw_services.items()]
+    elif isinstance(raw_services, list):
+        svc_rows = raw_services
+    else:
+        svc_rows = []
+    ver_checks = (
+        ((ver or {}).get("security_checks") or (ver or {}).get("security_probes") or [])
+        + ((ver or {}).get("service_checks") or (ver or {}).get("service_probes") or [])
+    )
     sections = [
         ("Executive summary", kv([("Conclusion", e((S.get("limitations_safety") or {}).get("conclusion") or "")),
-                                  ("Lifecycle", e(str(life.get("status")))), ("Severity", e(str(threat.get("severity") or "—"))),
+                                  ("Lifecycle", e(life.get("status"))), ("Severity", e(threat.get("severity") or "—")),
                                   ("Critical exposure", f"{len(blast.get('reachable') or [])} before → "
-                                                        f"{len(ver['critical_assets_still_reachable']) if ver else '—'} verified after"),
-                                  ("Security objective", e(ver["security_objective"]) if ver else "not verified"),
-                                  ("Availability", e(ver["availability_status"]) if ver else "not verified")])),
+                                                        f"{len(ver.get('critical_assets_still_reachable') or []) if ver else '—'} verified after"),
+                                  ("Security objective", e(ver.get("security_objective") or ver.get("security_status")) if ver else "not verified"),
+                                  ("Availability", e(ver.get("availability_status") or ver.get("service_objective")) if ver else "not verified")])),
         ("Scenario details", kv([("Scenario", e(f"{sc.get('number')} · {sc.get('title')}")), ("Description", e(sc.get("description") or "")),
-                                 ("Expected result", e(sc.get("expected_result") or "")), ("Run", f"<code>{e(rep['run_id'])}</code>"),
+                                 ("Expected result", e(sc.get("expected_result") or "")), ("Run", f"<code>{e(rep.get('run_id'))}</code>"),
                                  ("Mode", e(rep.get("report_type", "")))])),
         ("Threat evidence timeline", table(["Time", "Service", "Operation", "Actor", "Targets", "Outcome", "Source"],
-                                           [[f"<code>{e(str(t.get('time')))}</code>", e(str(t.get("service"))), f"<code>{e(str(t.get('event_name')))}</code>",
-                                             f"<code>{e(str(t.get('actor')))}</code>", e(", ".join(t.get("targets") or [])), e(str(t.get("outcome"))),
-                                             e(str(t.get("data_source")))] for t in det.get("timeline") or []])),
-        ("Indicators and ATT&CK mapping", table(["Rule", "Category", "Description"], [[f"<code>{e(i['rule'])}</code>", e(str(i.get("category"))),
-                                                                                        e(str(i.get("description")))] for i in S.get("threat_indicators") or []])
-         + table(["Technique", "Name", "Basis", "Justification"], [[f"<code>{e(m.get('id', ''))}</code>", e(m.get("name", "")), e(str(m.get("basis", ""))),
-                                                                     e(str(m.get("justification", "")))] for m in S.get("mitre_attack") or []])),
-        ("Attack paths", table(["Path", "Status", "Evidence"], [[e(" → ".join(p["path"])), e(p["status"]), e(p["evidence"])] for p in S.get("attack_paths") or []])),
+                                           [[f"<code>{e(t.get('time'))}</code>", e(t.get("service")), f"<code>{e(t.get('event_name'))}</code>",
+                                             f"<code>{e(t.get('actor'))}</code>", e(", ".join(t.get("targets") or [])), e(t.get("outcome")),
+                                             e(t.get("data_source"))] for t in det.get("timeline") or []])),
+        ("Indicators and ATT&CK mapping", table(["Rule", "Category", "Description"], [[f"<code>{e(i.get('rule'))}</code>", e(i.get("category")),
+                                                                                        e(i.get("description"))] for i in S.get("threat_indicators") or []])
+         + table(["Technique", "Name", "Basis", "Justification"], [[f"<code>{e(m.get('id', ''))}</code>", e(m.get("name", "")), e(m.get("basis", "")),
+                                                                     e(m.get("justification", ""))] for m in S.get("mitre_attack") or []])),
+        ("Attack paths", table(["Path", "Status", "Evidence"], [[e(" → ".join(p.get("path") or [])), e(p.get("status")),
+                                                                 e(", ".join(map(str, p.get("evidence") or [])) if isinstance(p.get("evidence"), list) else p.get("evidence"))]
+                                                                for p in S.get("attack_paths") or []])),
         ("Critical exposure before and after", kv([("Before (modelled)", e(", ".join(blast.get("reachable") or []) or "none")),
                                                    ("Unknown", e(", ".join(blast.get("unknown") or []) or "none")),
-                                                   ("After (verified)", e(", ".join(ver["critical_assets_still_reachable"]) or "none") if ver else "not verified")])),
+                                                   ("After (verified)", e(", ".join(ver.get("critical_assets_still_reachable") or []) or "none") if ver else "not verified")])),
         ("Strategy comparison", table(["Strategy", "Applicable", "Risk reduction", "Disruption", "Cost S", "Remaining critical", "Recommended"],
-                                      [[e(x["strategy"]), "yes" if x["applicable"] else "no", pct(x.get("risk_reduction")), pct(x.get("disruption")),
+                                      [[e(x.get("strategy")), "yes" if x.get("applicable") else "no", pct(x.get("risk_reduction")), pct(x.get("disruption")),
                                         "—" if x.get("score") is None else f"{x['score']:.2f}", e(", ".join(x.get("remaining_critical") or []) or "none"),
                                         "★" if x.get("recommended") else ""] for x in strategies])),
         ("Recommendation", f"<p>{e(rec.get('explanation') or '')}</p>" if rec else na),
-        ("Approved operation", kv([("Approved by", e(str((appr.get('human_approval') or {}).get('approved_by') or '—'))),
-                                   ("Strategy", e(str((appr.get("current") or {}).get("strategy_id") or "—"))),
-                                   ("Operation digest", f"<code>{e(str((appr.get('current') or {}).get('op_digest') or '—'))}</code>"),
-                                   ("Environment revision", f"<code>{e(str((appr.get('current') or {}).get('environment_revision') or '—'))}</code>")])),
-        ("Remediation result", kv([("Status", e(str(rem.get("status")))), ("Mode", e(str(rem.get("mode")))),
-                                   ("Completed changes", str(len(rem.get("completed_changes") or []))), ("Snapshot", f"<code>{e(str(rem.get('snapshot_reference')))}</code>"),
-                                   ("Error", e(str(rem.get("error") or "")))]) if rem else na),
-        ("Verification", (kv([("Security objective", e(ver["security_objective"])), ("Availability", e(ver["availability_status"])),
-                              ("Prediction agreement", e(str(ver.get("prediction_matched")))), ("Confidence", e(str(ver.get("verification_confidence"))))])
-                          + table(["Check", "Status", "Detail"], [[e(str(c.get("label"))), e(str(c.get("status"))), e(str(c.get("detail") or ""))]
-                                                                   for c in (ver.get("security_checks") or []) + (ver.get("service_checks") or [])])) if ver else na),
-        ("Service impact", table(["Service", "Status", "Criticality", "Detail"], [[e(str(x.get("name"))), e(str(x.get("status"))), str(x.get("criticality")),
-                                                                                  e(str(x.get("detail") or ""))] for x in (ver or {}).get("services") or []])
+        ("Approved operation", kv([("Approved by", e((appr.get('human_approval') or {}).get('approved_by') or '—')),
+                                   ("Strategy", e((appr.get("current") or {}).get("strategy_id") or "—")),
+                                   ("Operation digest", f"<code>{e((appr.get('current') or {}).get('op_digest') or '—')}</code>"),
+                                   ("Environment revision", f"<code>{e((appr.get('current') or {}).get('environment_revision') or '—')}</code>")])),
+        ("Remediation result", kv([("Status", e(rem.get("status"))), ("Mode", e(rem.get("mode"))),
+                                   ("Completed changes", str(len(rem.get("completed_changes") or []))), ("Snapshot", f"<code>{e(rem.get('snapshot_reference'))}</code>"),
+                                   ("Error", e(rem.get("error") or ""))]) if rem else na),
+        ("Verification", (kv([("Security objective", e(ver.get("security_objective") or ver.get("security_status"))),
+                              ("Availability", e(ver.get("availability_status") or ver.get("service_objective"))),
+                              ("Prediction agreement", e(ver.get("prediction_matched"))), ("Confidence", e(ver.get("verification_confidence")))])
+                          + table(["Check", "Status", "Detail"], [[e(c.get("label")), e(c.get("status")), e(c.get("detail") or "")]
+                                                                   for c in ver_checks])) if ver else na),
+        ("Service impact", table(["Service", "Status", "Criticality", "Detail"], [[e(x.get("name")), e(x.get("status")), e(x.get("criticality", "—")),
+                                                                                  e(x.get("detail") or "")] for x in svc_rows])
          + (f"<p>Disruption: predicted {pct(ver.get('predicted_disruption'))}, actual {pct(ver.get('actual_disruption'))}. {e(ver.get('note') or '')}</p>" if ver else "")),
         ("Residual risk", f"<p>{e(', '.join((S.get('verification') or {}).get('residual_risk') or []) or 'No modelled critical exposure remains.') if ver else 'Not verified.'}</p>"),
-        ("Limitations", "<ul>" + "".join(f"<li>{e(str(x))}</li>" for x in ((S.get("limitations_safety") or {}).get("limitations") or [])) + "</ul>"),
-        ("Audit metadata", kv([("Report digest", f"<code>{e(rep['content_digest'])}</code>"), ("Generated", e(rep["generated_at"])),
+        ("Limitations", "<ul>" + "".join(f"<li>{e(x)}</li>" for x in ((S.get("limitations_safety") or {}).get("limitations") or [])) + "</ul>"),
+        ("Audit metadata", kv([("Report digest", f"<code>{e(rep.get('content_digest'))}</code>"), ("Generated", e(rep.get("generated_at"))),
                                ("Immutable", "yes (frozen at archival)" if rep.get("final") else "no (run still active)"),
                                ("Stage times", e(", ".join(f"{k} {v}" for k, v in (life.get("stage_times") or {}).items()))),
-                               ("Archive reason", e(str((S.get("rollback_reset") or {}).get("archive_reason") or "—")))])),
+                               ("Archive reason", e((S.get("rollback_reset") or {}).get("archive_reason") or "—"))])),
     ]
     css = ("@page{margin:18mm}body{font:13px/1.55 Inter,'Segoe UI',system-ui,sans-serif;color:#15161a;max-width:900px;margin:32px auto;padding:0 24px}"
            "h1{font-size:22px;margin:0 0 4px}h2{font-size:15px;margin:28px 0 8px;padding-bottom:4px;border-bottom:1px solid #d9dae0;break-after:avoid}"

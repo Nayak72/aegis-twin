@@ -12,6 +12,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 import threading
 from typing import Any, Protocol
 
@@ -33,6 +34,14 @@ from backend.app.config import Settings, get_settings
 SAMPLE_DATA_PATH = Path(__file__).resolve().parents[1] / "sample_data.json"
 _RUNTIME_TOKEN_LOCK = threading.Lock()
 _RUNTIME_TOKEN_CACHE: dict[str, Any] = {}
+_SAFE_DOC_ID_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{1,63}$")
+
+
+def _validate_synthetic_id(value: str, label: str = "customer_id") -> str:
+    clean = (value or "").strip()
+    if not _SAFE_DOC_ID_RE.fullmatch(clean) or ".." in clean:
+        raise HTTPException(status_code=400, detail=f"Invalid {label}; must match synthetic identifier pattern.")
+    return clean
 
 
 class ProcessRequest(BaseModel):
@@ -41,8 +50,8 @@ class ProcessRequest(BaseModel):
 
 
 class DocumentDataBackend(Protocol):
-    def get_customer(self, customer_id: str) -> dict[str, Any] | None: ...
-    def get_document(self, doc_id: str) -> dict[str, Any] | None: ...
+    def get_customer(self, customer_id: str, *, correlation_id: str | None = None) -> dict[str, Any] | None: ...
+    def get_document(self, doc_id: str, *, correlation_id: str | None = None) -> dict[str, Any] | None: ...
 
 
 class FixtureDocumentBackend:
@@ -52,10 +61,10 @@ class FixtureDocumentBackend:
     def _data(self) -> dict[str, Any]:
         return json.loads(self.sample_path.read_text(encoding="utf-8"))
 
-    def get_customer(self, customer_id: str) -> dict[str, Any] | None:
+    def get_customer(self, customer_id: str, *, correlation_id: str | None = None) -> dict[str, Any] | None:
         return next((c for c in self._data().get("customers", []) if c["customer_id"] == customer_id), None)
 
-    def get_document(self, doc_id: str) -> dict[str, Any] | None:
+    def get_document(self, doc_id: str, *, correlation_id: str | None = None) -> dict[str, Any] | None:
         docs = self._data().get("sensitive_documents") or {}
         if isinstance(docs, dict):
             return docs.get(doc_id)
@@ -67,39 +76,74 @@ class FirebaseDocumentBackend:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.runtime_uid: str = ""
 
     def _runtime_id_token(self) -> str:
         with _RUNTIME_TOKEN_LOCK:
             cached = _RUNTIME_TOKEN_CACHE.get(self.settings.firebase_project_id)
             now = datetime.now(timezone.utc)
             if cached and cached["expires_at"] > now + timedelta(minutes=5):
+                self.runtime_uid = str(cached.get("localId") or "")
                 return cached["idToken"]
             tok = sign_in_user(self.settings, "document", self.settings.document_email)
             _RUNTIME_TOKEN_CACHE[self.settings.firebase_project_id] = tok
+            self.runtime_uid = str(tok.get("localId") or "")
             return tok["idToken"]
 
-    def _get_doc_as_runtime(self, collection: str, doc_id: str) -> dict[str, Any] | None:
+    def _get_doc_as_runtime(self, collection: str, doc_id: str, *, correlation_id: str | None = None) -> dict[str, Any] | None:
         pid = self.settings.firebase_project_id
         db = self.settings.firestore_database or "(default)"
         id_token = self._runtime_id_token()
         url = f"{FIRESTORE_BASE}/projects/{pid}/databases/{db}/documents/{collection}/{doc_id}"
+        req_ts = datetime.now(timezone.utc).isoformat()
         resp = requests.get(url, headers={"Authorization": f"Bearer {id_token}"}, timeout=12)
+        resp_ts = datetime.now(timezone.utc).isoformat()
+        err_code = None
+        if resp.status_code != 200:
+            try:
+                err_code = str((resp.json().get("error") or {}).get("status") or f"HTTP_{resp.status_code}")
+            except Exception:  # noqa: BLE001
+                err_code = f"HTTP_{resp.status_code}"
+        record_telemetry_event(
+            {
+                "service_name": "firestore.googleapis.com",
+                "operation": "firestore.documents.get",
+                "actor_identity": "document",
+                "actor_uid": self.runtime_uid,
+                "actor_email": self.settings.document_email,
+                "target_resources": [collection.replace("_", "-")],
+                "document_id": doc_id,
+                "http_status": resp.status_code,
+                "outcome": "success" if resp.status_code == 200 else "denied",
+                "firebase_error_code": err_code,
+                "correlation_id": f"{correlation_id}:downstream:{collection}" if correlation_id else None,
+                "request_timestamp": req_ts,
+                "response_timestamp": resp_ts,
+                "source_ip": "127.0.0.1",
+                "evidence_source": "firebase_cloud_response",
+                "environment_id": self.settings.environment_id,
+                "project_id": pid,
+            }
+        )
         if resp.status_code == 404:
             return None
         if resp.status_code in (401, 403):
-            raise HTTPException(status_code=503, detail=f"Runtime identity denied Firestore access on {collection}/{doc_id} (HTTP {resp.status_code})")
+            raise HTTPException(
+                status_code=503,
+                detail=f"Runtime identity denied Firestore access on {collection}/{doc_id} (HTTP {resp.status_code}: {err_code})",
+            )
         if resp.status_code != 200:
             raise HTTPException(status_code=502, detail=f"Firestore read failed (HTTP {resp.status_code})")
         return decode_firestore_doc(resp.json())
 
-    def get_customer(self, customer_id: str) -> dict[str, Any] | None:
-        return self._get_doc_as_runtime("customer_records", customer_id)
+    def get_customer(self, customer_id: str, *, correlation_id: str | None = None) -> dict[str, Any] | None:
+        return self._get_doc_as_runtime("customer_records", customer_id, correlation_id=correlation_id)
 
-    def get_document(self, doc_id: str) -> dict[str, Any] | None:
-        return self._get_doc_as_runtime("sensitive_documents", doc_id)
+    def get_document(self, doc_id: str, *, correlation_id: str | None = None) -> dict[str, Any] | None:
+        return self._get_doc_as_runtime("sensitive_documents", doc_id, correlation_id=correlation_id)
 
 
-def _authorize_caller_live(settings: Settings, authorization: str | None) -> dict[str, Any]:
+def _authorize_caller_live(settings: Settings, authorization: str | None, caller_out: dict[str, Any]) -> dict[str, Any]:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing Bearer Firebase ID token")
     token = authorization.split(" ", 1)[1].strip()
@@ -110,6 +154,7 @@ def _authorize_caller_live(settings: Settings, authorization: str | None) -> dic
 
     uid = str(claims.get("sub") or claims.get("user_id") or "")
     email = str(claims.get("email") or "").lower()
+    caller_out.update({"uid": uid, "email": email})
     if claims.get("aegistwin_lab") is not True or claims.get("email_verified") is not True:
         raise HTTPException(status_code=403, detail="Firebase token lacks required verified aegistwin_lab claim")
 
@@ -119,6 +164,7 @@ def _authorize_caller_live(settings: Settings, authorization: str | None) -> dic
     ent = get_firestore_doc_admin(sess, pid, db, "lab_entitlements", uid) or {}
     ctrl = get_firestore_doc_admin(sess, pid, db, "session_controls", uid) or {}
     ds_cfg = get_firestore_doc_admin(sess, pid, db, "lab_configuration", "document_service_policy") or {}
+    caller_out["logical_id"] = str(ent.get("logical_id") or "")
 
     if ent.get("disabled") is True or ctrl.get("disabled") is True:
         raise HTTPException(status_code=403, detail=f"Caller {email or uid} is disabled")
@@ -137,12 +183,8 @@ def _authorize_caller_live(settings: Settings, authorization: str | None) -> dic
     if not bool(ent.get("document_service_invoke", False)):
         raise HTTPException(status_code=403, detail=f"Caller {email or uid} lacks document_service_invoke entitlement")
 
-    return {
-        "uid": uid,
-        "email": email,
-        "logical_id": str(ent.get("logical_id") or ""),
-        "auth_time": auth_time,
-    }
+    caller_out["auth_time"] = auth_time
+    return caller_out
 
 
 def create_document_service_router(settings: Settings | None = None) -> APIRouter:
@@ -174,13 +216,15 @@ def create_document_service_router(settings: Settings | None = None) -> APIRoute
         authorization: str | None = Header(default=None),
     ):
         cfg = _cfg()
-        now_iso = datetime.now(timezone.utc).isoformat()
-        caller_info = {"uid": "", "email": "", "logical_id": "unknown"}
+        customer_id = _validate_synthetic_id(req.customer_id, "customer_id")
+        req_ts = datetime.now(timezone.utc).isoformat()
+        caller_info: dict[str, Any] = {"uid": "", "email": "", "logical_id": ""}
 
         if not cfg.is_fixture:
             try:
-                caller_info = _authorize_caller_live(cfg, authorization)
+                _authorize_caller_live(cfg, authorization, caller_info)
             except HTTPException as exc:
+                resp_ts = datetime.now(timezone.utc).isoformat()
                 record_telemetry_event(
                     {
                         "service_name": "document_service",
@@ -189,29 +233,60 @@ def create_document_service_router(settings: Settings | None = None) -> APIRoute
                         "actor_uid": caller_info.get("uid", ""),
                         "actor_email": caller_info.get("email", ""),
                         "target_resources": ["document-service"],
-                        "document_id": req.customer_id,
+                        "document_id": customer_id,
                         "http_status": exc.status_code,
                         "outcome": "denied",
-                        "firebase_error_code": "DOCUMENT_SERVICE_DENIED",
+                        "firebase_error_code": "AUTHENTICATION_FAILED" if exc.status_code == 401 else "DOCUMENT_SERVICE_DENIED",
                         "correlation_id": req.correlation_id,
-                        "request_timestamp": now_iso,
-                        "response_timestamp": now_iso,
+                        "request_timestamp": req_ts,
+                        "response_timestamp": resp_ts,
                         "source_ip": request.client.host if request.client else "127.0.0.1",
                         "evidence_source": "local_document_service",
+                        "environment_id": cfg.environment_id,
                         "project_id": cfg.project_id,
                     }
                 )
                 raise
 
         store = _backend(cfg)
-        customer = store.get_customer(req.customer_id)
-        if customer is None:
-            raise HTTPException(status_code=404, detail=f"Customer record '{req.customer_id}' not found")
+        try:
+            customer = store.get_customer(customer_id, correlation_id=req.correlation_id)
+            if customer is None:
+                raise HTTPException(status_code=404, detail=f"Customer record '{customer_id}' not found")
 
-        doc_payload = None
-        if customer.get("document"):
-            doc_payload = store.get_document(str(customer["document"]))
+            doc_key = str(customer.get("document") or "").strip()
+            doc_payload = None
+            if doc_key:
+                doc_key = _validate_synthetic_id(doc_key, "document_key")
+                doc_payload = store.get_document(doc_key, correlation_id=req.correlation_id)
+                if doc_payload is None:
+                    raise HTTPException(status_code=503, detail=f"Referenced protected document '{doc_key}' is unavailable")
+        except HTTPException as exc:
+            resp_ts = datetime.now(timezone.utc).isoformat()
+            record_telemetry_event(
+                {
+                    "service_name": "document_service",
+                    "operation": "document_service.process",
+                    "actor_identity": caller_info.get("logical_id") or "document-caller",
+                    "actor_uid": caller_info.get("uid", ""),
+                    "actor_email": caller_info.get("email", ""),
+                    "target_resources": ["document-service"],
+                    "document_id": customer_id,
+                    "http_status": exc.status_code,
+                    "outcome": "denied" if exc.status_code in (401, 403) else "failed",
+                    "firebase_error_code": f"DOWNSTREAM_HTTP_{exc.status_code}",
+                    "correlation_id": req.correlation_id,
+                    "request_timestamp": req_ts,
+                    "response_timestamp": resp_ts,
+                    "source_ip": request.client.host if request.client else "127.0.0.1",
+                    "evidence_source": "fixture_simulation" if cfg.is_fixture else "local_document_service",
+                    "environment_id": cfg.environment_id,
+                    "project_id": cfg.project_id,
+                }
+            )
+            raise
 
+        resp_ts = datetime.now(timezone.utc).isoformat()
         record_telemetry_event(
             {
                 "service_name": "document_service",
@@ -220,14 +295,15 @@ def create_document_service_router(settings: Settings | None = None) -> APIRoute
                 "actor_uid": caller_info.get("uid", ""),
                 "actor_email": caller_info.get("email", ""),
                 "target_resources": ["document-service"],
-                "document_id": req.customer_id,
+                "document_id": customer_id,
                 "http_status": 200,
                 "outcome": "success",
                 "correlation_id": req.correlation_id,
-                "request_timestamp": now_iso,
-                "response_timestamp": now_iso,
+                "request_timestamp": req_ts,
+                "response_timestamp": resp_ts,
                 "source_ip": request.client.host if request.client else "127.0.0.1",
                 "evidence_source": "fixture_simulation" if cfg.is_fixture else "local_document_service",
+                "environment_id": cfg.environment_id,
                 "project_id": cfg.project_id,
             }
         )
@@ -236,10 +312,11 @@ def create_document_service_router(settings: Settings | None = None) -> APIRoute
             "status": "ok",
             "service": "document-service",
             "hosting": "local-fastapi",
-            "customer_id": req.customer_id,
+            "customer_id": customer_id,
             "record": customer,
-            "document_key": customer.get("document"),
+            "document_key": doc_key or None,
             "document": doc_payload,
+            "downstream_firestore_verified": True,
             "authenticated_caller": caller_info.get("email"),
             "correlation_id": req.correlation_id,
         }

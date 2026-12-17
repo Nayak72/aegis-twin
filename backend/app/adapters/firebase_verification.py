@@ -87,6 +87,50 @@ def _firestore_get_with_user_token(
     return resp.status_code, body, err_code
 
 
+def _classify_http_status(
+    code: int,
+    err_code: str,
+    body: dict[str, Any],
+    *,
+    expect_firestore_doc: bool = False,
+    expect_doc_service_ok: bool = False,
+) -> tuple[str, str, str]:
+    """Return canonical `(probe_outcome, event_outcome, reason_note)` distinguishing auth, authz, quota, and payload errors."""
+    err_upper = (err_code or "").upper()
+    detail_text = str(body.get("detail") or (body.get("error") or {}).get("message") or "")
+    detail_upper = detail_text.upper()
+
+    if code == 200:
+        if expect_firestore_doc and not (isinstance(body, dict) and "name" in body and "fields" in body):
+            return "APPLICATION_ERROR", "failure", "HTTP 200 response did not contain a valid Firestore document payload."
+        if expect_doc_service_ok and not (
+            isinstance(body, dict)
+            and body.get("status") == "ok"
+            and isinstance(body.get("record"), dict)
+            and body.get("downstream_firestore_verified") is True
+        ):
+            return "APPLICATION_ERROR", "failure", "HTTP 200 response did not confirm verified downstream Firestore read."
+        return "ALLOWED", "success", ""
+
+    if code == 401 or "UNAUTHENTICATED" in err_upper:
+        if "EXPIRED" in detail_upper or "TOKEN_EXPIRED" in detail_upper:
+            return "CREDENTIAL_EXPIRED", "denied", f"HTTP {code} Firebase ID token expired ({detail_text or err_code})."
+        return "AUTHENTICATION_FAILED", "denied", f"HTTP {code} authentication failed ({detail_text or err_code or 'UNAUTHENTICATED'})."
+
+    if code == 429 or "RESOURCE_EXHAUSTED" in err_upper or "QUOTA" in detail_upper:
+        return "THROTTLED", "failure", f"HTTP {code} quota/rate limit reached ({err_code or detail_text})."
+
+    if code == 403:
+        if "BILLING" in detail_upper or "SERVICE_DISABLED" in err_upper or "QUOTA" in err_upper:
+            return "APPLICATION_ERROR", "failure", f"HTTP 403 non-authorization failure ({err_code}: {detail_text})."
+        return "ACCESS_DENIED", "denied", f"HTTP 403 {err_code or 'PERMISSION_DENIED'}"
+
+    if code == 404 or "NOT_FOUND" in err_upper:
+        return "MISSING_RESOURCE", "failure", f"HTTP 404 resource not found ({detail_text or err_code})."
+
+    return "APPLICATION_ERROR", "failure", f"HTTP {code} ({err_code or detail_text})."
+
+
 def _invoke_local_doc_service(
     settings: Settings,
     *,
@@ -94,43 +138,26 @@ def _invoke_local_doc_service(
     customer_id: str,
     correlation_id: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Invoke the locally hosted Document Service with a genuine caller Firebase ID token."""
+    """Invoke the locally hosted Document Service over HTTP with a genuine caller Firebase ID token."""
     base = (settings.local_document_service_url or "").rstrip("/")
-    candidate_urls = []
-    if base:
-        candidate_urls.append(f"{base}/process")
-    backend_url = f"http://{settings.backend_host}:{settings.backend_port}/document-service/process"
-    if backend_url not in candidate_urls:
-        candidate_urls.append(backend_url)
+    if not (base.startswith("http://127.0.0.1") or base.startswith("http://localhost")):
+        raise RuntimeError(f"Refusing to send Firebase ID token to non-local Document Service URL: {base!r}")
 
+    url = f"{base}/process"
     payload = {"customer_id": customer_id}
     if correlation_id:
         payload["correlation_id"] = correlation_id
     headers = {"Authorization": f"Bearer {id_token}"}
 
-    last_exc: Exception | None = None
-    for url in candidate_urls:
-        try:
-            resp = requests.post(url, json=payload, headers=headers, timeout=12)
-            try:
-                body = resp.json()
-            except Exception:  # noqa: BLE001
-                body = {"detail": resp.text[:240]}
-            return resp.status_code, body
-        except requests.RequestException as exc:
-            last_exc = exc
-            continue
-
-    # If external localhost server isn't listening (e.g., standalone CLI check), execute router directly in-process
     try:
-        from fastapi.testclient import TestClient
-        from lab.document_service.main import create_app
-
-        client = TestClient(create_app(settings=settings))
-        resp = client.post("/process", json=payload, headers=headers)
-        return resp.status_code, resp.json()
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(f"Document Service unreachable: {last_exc or exc}") from exc
+        resp = requests.post(url, json=payload, headers=headers, timeout=12)
+        try:
+            body = resp.json()
+        except Exception:  # noqa: BLE001
+            body = {"detail": resp.text[:240]}
+        return resp.status_code, body
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Local Document Service HTTP endpoint unavailable at {url}: {exc}") from exc
 
 
 def run_probe(adapter, spec: dict[str, Any]) -> ProbeResult:
@@ -142,7 +169,8 @@ def run_probe(adapter, spec: dict[str, Any]) -> ProbeResult:
     correlation_id = spec.get("correlation_id")
 
     if hasattr(adapter, "record_cloud_ops"):
-        allowed_quota, quota_msg = adapter.record_cloud_ops("probe", 1)
+        qkind = spec.get("quota_kind") or "probe"
+        allowed_quota, quota_msg = adapter.record_cloud_ops(qkind, 1)
         if not allowed_quota:
             return ProbeResult(outcome="THROTTLED", detail=quota_msg, source="spark-quota-guard")
 
@@ -176,22 +204,13 @@ def run_probe(adapter, spec: dict[str, Any]) -> ProbeResult:
         except Exception as exc:  # noqa: BLE001
             return ProbeResult(outcome="NETWORK_ERROR", detail=f"Firestore probe error: {type(exc).__name__}", source="firebase-cloud-response")
 
-        if code == 200:
-            outcome = "ALLOWED"
+        outcome, ev_outcome, note = _classify_http_status(code, err_code, body, expect_firestore_doc=True)
+        if outcome == "ALLOWED":
             detail = f"Retained Firebase ID token STILL ALLOWED to read {collection}/{doc_id} (HTTP 200)."
-            ev_outcome = "success"
-        elif code in (401, 403):
-            outcome = "ACCESS_DENIED"
-            detail = f"Firestore Security Rules denied retained ID token on {collection}/{doc_id} (HTTP {code} {err_code})."
-            ev_outcome = "denied"
-        elif code == 404:
-            outcome = "MISSING_RESOURCE"
-            detail = f"Document {collection}/{doc_id} returned HTTP 404."
-            ev_outcome = "failure"
+        elif outcome == "ACCESS_DENIED":
+            detail = f"Firestore Security Rules denied retained ID token on {collection}/{doc_id} ({note})."
         else:
-            outcome = "APPLICATION_ERROR"
-            detail = f"Firestore probe returned HTTP {code} ({err_code})."
-            ev_outcome = "failure"
+            detail = f"Retained ID token probe inconclusive on {collection}/{doc_id}: {note}"
 
         _emit_probe_event(
             adapter,
@@ -219,8 +238,9 @@ def run_probe(adapter, spec: dict[str, Any]) -> ProbeResult:
     try:
         tok_info = sign_in_user(settings, principal, lab.identity_email(principal))
     except FirebaseAuthError as exc:
+        code = getattr(exc, "error_code", "")
         msg = str(exc).upper()
-        if "USER_DISABLED" in msg:
+        if code == "USER_DISABLED" or "USER_DISABLED" in msg:
             _emit_probe_event(
                 adapter,
                 service_name="identitytoolkit.googleapis.com",
@@ -236,6 +256,10 @@ def run_probe(adapter, spec: dict[str, Any]) -> ProbeResult:
                 evidence_source=spec.get("evidence_source") or "verification_probe",
             )
             return ProbeResult(outcome="USER_DISABLED", detail=f"Firebase user {principal} disabled (USER_DISABLED).", source="firebase-auth")
+        if code == "THROTTLED" or "TOO_MANY_ATTEMPTS" in msg:
+            return ProbeResult(outcome="THROTTLED", detail=f"Firebase sign-in throttled for {principal}: {exc}", source="firebase-auth")
+        if code == "INVALID_CREDENTIALS":
+            return ProbeResult(outcome="INVALID_CREDENTIAL", detail=f"Synthetic credentials invalid for {principal}: {exc}", source="firebase-auth")
         if "NO" in msg and "CREDENTIALS" in msg:
             return ProbeResult(outcome="NO_TEST_CREDENTIALS", detail=str(exc), source="firebase-auth")
         return ProbeResult(outcome="AUTHENTICATION_FAILED", detail=f"Firebase sign-in failed for {principal}: {exc}", source="firebase-auth")
@@ -260,21 +284,13 @@ def run_probe(adapter, spec: dict[str, Any]) -> ProbeResult:
         except Exception as exc:  # noqa: BLE001
             return ProbeResult(outcome="NETWORK_ERROR", detail=f"Firestore HTTP error: {type(exc).__name__}", source="firebase-cloud-response")
 
-        if code == 200:
-            outcome, ev_outcome = "ALLOWED", "success"
+        outcome, ev_outcome, note = _classify_http_status(code, err_code, _body, expect_firestore_doc=True)
+        if outcome == "ALLOWED":
             detail = f"Firestore allowed {principal} GET {collection}/{doc_id} (HTTP 200)."
-        elif code in (401, 403):
-            outcome, ev_outcome = "ACCESS_DENIED", "denied"
-            detail = f"Firestore Security Rules denied {principal} GET {collection}/{doc_id} (HTTP {code} {err_code})."
-        elif code == 404:
-            outcome, ev_outcome = "MISSING_RESOURCE", "failure"
-            detail = f"Firestore document {collection}/{doc_id} not found (HTTP 404)."
-        elif code == 429:
-            outcome, ev_outcome = "THROTTLED", "failure"
-            detail = f"Firestore returned HTTP 429 RESOURCE_EXHAUSTED."
+        elif outcome == "ACCESS_DENIED":
+            detail = f"Firestore Security Rules denied {principal} GET {collection}/{doc_id} ({note})."
         else:
-            outcome, ev_outcome = "APPLICATION_ERROR", "failure"
-            detail = f"Firestore returned HTTP {code} ({err_code})."
+            detail = f"Firestore probe {principal} GET {collection}/{doc_id}: {note}"
 
         _emit_probe_event(
             adapter,
@@ -307,18 +323,18 @@ def run_probe(adapter, spec: dict[str, Any]) -> ProbeResult:
         except Exception as exc:  # noqa: BLE001
             return ProbeResult(outcome="NETWORK_ERROR", detail=str(exc), source="local-document-service")
 
-        if code == 200:
-            outcome, ev_outcome = "ALLOWED", "success"
-            detail = f"Local Document Service authorized {principal} and read {customer_id} from Cloud Firestore (HTTP 200)."
-        elif code in (401, 403):
-            outcome, ev_outcome = "ACCESS_DENIED", "denied"
+        outcome, ev_outcome, note = _classify_http_status(
+            code,
+            str(body.get("firebase_error_code") or ""),
+            body if isinstance(body, dict) else {},
+            expect_doc_service_ok=True,
+        )
+        if outcome == "ALLOWED":
+            detail = f"Local Document Service authorized {principal} and verified downstream Cloud Firestore read for {customer_id} (HTTP 200)."
+        elif outcome == "ACCESS_DENIED":
             detail = f"Local Document Service rejected {principal} (HTTP {code}: {body.get('detail', 'denied')})."
-        elif code == 404:
-            outcome, ev_outcome = "MISSING_RESOURCE", "failure"
-            detail = f"Customer record {customer_id} missing (HTTP 404)."
         else:
-            outcome, ev_outcome = "APPLICATION_ERROR", "failure"
-            detail = f"Local Document Service returned HTTP {code}: {body.get('detail', '')}"
+            detail = f"Local Document Service probe inconclusive for {principal} ({note})."
 
         return ProbeResult(outcome=outcome, detail=detail, response={"http_status": code, "body": body}, source="local-document-service")
 

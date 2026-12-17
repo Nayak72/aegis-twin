@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import re
 from typing import Any
 
-from ..config import Settings
+from ..config import REPO_ROOT, Settings
 from ..core.lab_model import (
     IDENTITY_IDS,
     LabMap,
@@ -83,22 +84,48 @@ def get_firestore_doc_admin(sess, project_id: str, db: str, collection: str, doc
     return decode_firestore_doc(resp.json())
 
 
-def list_firestore_doc_ids_admin(sess, project_id: str, db: str, collection: str, page_size: int = 25) -> list[str]:
+def list_firestore_docs_map_admin(sess, project_id: str, db: str, collection: str, page_size: int = 25) -> dict[str, dict[str, Any]]:
     url = f"{FIRESTORE_BASE}/projects/{project_id}/databases/{db}/documents/{collection}"
     resp = sess.get(url, params={"pageSize": page_size}, timeout=10)
     if resp.status_code != 200:
-        return []
-    docs = resp.json().get("documents") or []
-    return [str(d["name"]).rsplit("/", 1)[-1] for d in docs if d.get("name")]
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for d in resp.json().get("documents") or []:
+        name = str(d.get("name") or "")
+        if name:
+            out[name.rsplit("/", 1)[-1]] = decode_firestore_doc(d)
+    return out
+
+
+def list_firestore_doc_ids_admin(sess, project_id: str, db: str, collection: str, page_size: int = 25) -> list[str]:
+    return list(list_firestore_docs_map_admin(sess, project_id, db, collection, page_size=page_size).keys())
+
+
+def _canonical_rules_text(source_content: str) -> str:
+    return "\n".join(
+        line.strip()
+        for line in source_content.splitlines()
+        if line.strip() and not line.strip().startswith("//")
+    )
+
+
+def _approved_rules_sha256() -> tuple[str, str]:
+    rules_path = REPO_ROOT / "firestore.rules"
+    if not rules_path.exists():
+        return "", ""
+    canon = _canonical_rules_text(rules_path.read_text(encoding="utf-8"))
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16], canon
 
 
 def parse_deployed_security_rules(source_content: str, approved: SecurityRulesPolicy, ruleset_name: str) -> SecurityRulesPolicy:
-    """Parse deployed `firestore.rules` cleanly against known approved rules; preserve uncertainty for unrecognized rules."""
-    normalized = "\n".join(line.strip() for line in source_content.splitlines() if line.strip() and not line.strip().startswith("//"))
+    """Parse deployed `firestore.rules` via canonical hash comparison + structural drift detection."""
+    normalized = _canonical_rules_text(source_content)
+    deployed_hash = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16] if normalized else ""
+    expected_hash, _ = _approved_rules_sha256()
     unparsed: list[str] = []
 
     # Check explicit public wildcards first
-    if re.search(r"allow\s+(read|write|get|list)\s*:\s*if\s+true", normalized):
+    if re.search(r"allow\s+(read|write|get|list|create|update|delete)\s*:\s*if\s+true", normalized):
         unparsed.append("Deployed Security Rules contain an explicit public 'if true' grant.")
 
     # Verify core baseline match blocks exist
@@ -124,25 +151,36 @@ def parse_deployed_security_rules(source_content: str, approved: SecurityRulesPo
         "/sensitive_documents/{docId}",
         "/{document=**}",
     }
-    for m in re.finditer(r"match\s+([^\s{]+)\s*\{", normalized):
-        path = m.group(1)
+    for m in re.finditer(r"(?m)^\s*match\s+(.+?)\s*\{$", normalized):
+        path = m.group(1).strip()
         if path not in known_matches:
             unparsed.append(f"Unrecognized match block: {path}")
+
+    # Enforce strict source equivalence against approved baseline ruleset (prevents hidden rule-body drift)
+    if expected_hash and deployed_hash != expected_hash:
+        unparsed.append(
+            f"Deployed Security Ruleset hash ({deployed_hash}) differs from approved baseline ({expected_hash}); rules drift detected."
+        )
 
     rules: list[FirestoreRule] = []
     if not unparsed:
         rules = [r.model_copy(deep=True) for r in approved.rules]
     return SecurityRulesPolicy(
         ruleset_name=ruleset_name,
-        etag=ruleset_name.rsplit("/", 1)[-1] if ruleset_name else "",
+        etag=f"{ruleset_name.rsplit('/', 1)[-1]}:{deployed_hash}" if ruleset_name else deployed_hash,
         rules_version="2",
-        default_deny=True,
+        default_deny=not bool(unparsed),
         rules=rules,
         unparsed_statements=unparsed,
     )
 
 
-def discover_environment(settings: Settings, lab: LabMap | None = None) -> Environment:
+def discover_environment(
+    settings: Settings,
+    lab: LabMap | None = None,
+    *,
+    operator_check: dict[str, Any] | None = None,
+) -> Environment:
     """Discover real Firebase Authentication users, Firestore entitlements/sessions, Security Rules, and collections."""
     lab = lab or firebase_lab_map(settings)
     pid = settings.firebase_project_id
@@ -150,15 +188,17 @@ def discover_environment(settings: Settings, lab: LabMap | None = None) -> Envir
     warnings: list[str] = []
     advisories: list[str] = []
 
-    op_check = validate_operator(settings, lab)
+    op_check = operator_check or validate_operator(settings, lab)
     if op_check.get("status") != "PASS":
         raise RuntimeError(op_check.get("detail") or "Firebase operator verification failed")
 
     sess = admin_session(settings)
 
-    # 1. Lookup designated lab Firebase Auth users
+    # 1. Lookup designated lab Firebase Auth users and batch-read entitlements/session_controls
     emails = [lab.identity_email(lid) for lid in IDENTITY_IDS]
     auth_users = lookup_users_by_email(settings, emails)
+    ent_map = list_firestore_docs_map_admin(sess, pid, db, "lab_entitlements", page_size=25)
+    ctrl_map = list_firestore_docs_map_admin(sess, pid, db, "session_controls", page_size=25)
 
     identities: list[Identity] = []
     for lid in IDENTITY_IDS:
@@ -188,8 +228,8 @@ def discover_environment(settings: Settings, lab: LabMap | None = None) -> Envir
 
         uid = u["uid"]
         lab.register_uid(lid, uid)
-        ent_doc = get_firestore_doc_admin(sess, pid, db, "lab_entitlements", uid) or {}
-        ctrl_doc = get_firestore_doc_admin(sess, pid, db, "session_controls", uid) or {}
+        ent_doc = ent_map.get(uid) or {}
+        ctrl_doc = ctrl_map.get(uid) or {}
 
         allowed_cols = [str(c) for c in (ent_doc.get("allowed_collections") or [])]
         doc_svc_inv = bool(ent_doc.get("document_service_invoke", False))

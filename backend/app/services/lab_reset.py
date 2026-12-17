@@ -252,7 +252,8 @@ def actual_verification(rt: Runtime, env_before, sessions, retries: int | None =
     retries = (0 if fixture else rt.settings.verification_retries) if retries is None else retries
     backoff = (0 if fixture else rt.settings.verification_backoff_seconds) if backoff is None else backoff
 
-    svc_specs, sess_specs = service_probes(), _session_probe_specs(env_before, sessions)
+    svc_specs = [{**s, "quota_kind": "reset"} for s in service_probes()]
+    sess_specs = [{**s, "quota_kind": "reset"} for s in _session_probe_specs(env_before, sessions)]
     with session_scope() as db:
         window_id = inc.open_verification_window(db, "lab-reset", svc_specs + sess_specs)
     try:
@@ -402,7 +403,7 @@ def verify_reset(
     if actual is None or "UNKNOWN" in (actual_avail, actual_status):
         warnings.append("Actual verification unavailable or inconclusive.")
     if not guardrails_known:
-        warnings.append("IAM guardrail visibility incomplete; baseline cannot be confirmed verified.")
+        warnings.append("Firebase Security Rules or guardrail visibility is incomplete; baseline cannot be confirmed verified.")
 
     return {
         "configuration_restored": config,
@@ -422,7 +423,7 @@ def verify_reset(
         "residual_differences": [describe_op(o, env) for o in remaining],
         "known_sessions": exposure,
         "warnings": warnings,
-        "session_check_method": "short-lived token lifetime & target SA status check (raw tokens never persisted)",
+        "session_check_method": "Firebase ID token metadata & session_controls check (raw tokens never persisted to disk)",
     }
 
 
@@ -451,7 +452,7 @@ def preview(rt: Runtime, reenable_service_accounts: bool = True) -> dict:
         )
         ctx = lab_controller.get_context(rt)
     return {
-        "provider": "gcp",
+        "provider": "firebase",
         "mode": rt.settings.mode,
         "mode_label": rt.settings.mode_label,
         "environment_id": env_id,
@@ -471,14 +472,14 @@ def preview(rt: Runtime, reenable_service_accounts: bool = True) -> dict:
         "dry_run_blocked": (not rt.settings.is_fixture and rt.settings.dry_run),
         "known_sessions": session_exposure(env, sessions),
         "notes": notes,
-        "terraform_hint": None if rt.settings.is_fixture else "Run `terraform plan` in terraform/ to confirm stable infrastructure matches.",
-        "preserves": "Historical incidents, audit events, simulations, and immutable reports are preserved.",
+        "terraform_hint": None,
+        "preserves": "Historical incidents, evidence events, simulations, and immutable reports are preserved.",
         "active_run": active,
         "active_workflow": ctx.get("active_workflow"),
         "requires_workflow_coordination": bool(ctx.get("reservation") and (ctx["reservation"] or {}).get("owner_kind") == "workflow"),
         "lab_health": ctx.get("lab_health"),
         "recovery": ctx.get("recovery"),
-        "never_runs": "terraform destroy is never executed during Lab Reset.",
+        "never_runs": "Firebase project deletion and Cloud Firestore database deletion are never executed during Lab Reset.",
     }
 
 
@@ -634,7 +635,7 @@ def execute(rt: Runtime, req: ResetRequest, *, operator_ctx=None) -> dict:
         raise ServiceError(
             409,
             "dry_run_blocked",
-            "AEGIS_DRY_RUN=true fails closed in Live GCP mode; set AEGIS_DRY_RUN=false before resetting real GCP resources.",
+            "AEGIS_DRY_RUN=true fails closed in Live Firebase mode; set AEGIS_DRY_RUN=false before resetting Firebase lab state.",
         )
 
     idem_key = req.idempotency_key or f"reset-{secrets.token_hex(12)}"

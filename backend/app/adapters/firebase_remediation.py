@@ -10,6 +10,7 @@ from datetime import date
 import json
 from pathlib import Path
 import threading
+import time
 from typing import Any
 
 from ..config import REPO_ROOT, Settings
@@ -41,12 +42,38 @@ from .firebase_verification import run_probe as fb_run_probe
 from .fixture import ProbeResult
 
 _QUOTA_LOCK = threading.Lock()
+_RESET_RESERVE_OPS = 100
 
 
-def _patch_firestore_doc(sess, project_id: str, db: str, collection: str, doc_id: str, fields: dict[str, Any]) -> None:
+def _get_doc_raw_admin(sess, project_id: str, db: str, collection: str, doc_id: str) -> tuple[dict[str, Any] | None, str | None]:
     url = f"{FIRESTORE_BASE}/projects/{project_id}/databases/{db}/documents/{collection}/{doc_id}"
+    resp = sess.get(url, timeout=10)
+    if resp.status_code == 404:
+        return None, None
+    if resp.status_code != 200:
+        raise RuntimeError(f"Firestore GET {collection}/{doc_id} failed (HTTP {resp.status_code})")
+    raw = resp.json()
+    return decode_firestore_doc(raw), raw.get("updateTime")
+
+
+def _patch_firestore_doc(
+    sess,
+    project_id: str,
+    db: str,
+    collection: str,
+    doc_id: str,
+    fields: dict[str, Any],
+    *,
+    expected_update_time: str | None = None,
+) -> None:
+    url = f"{FIRESTORE_BASE}/projects/{project_id}/databases/{db}/documents/{collection}/{doc_id}"
+    params: list[tuple[str, str]] = [("updateMask.fieldPaths", str(k)) for k in fields.keys()]
+    if expected_update_time:
+        params.append(("currentDocument.updateTime", expected_update_time))
     payload = {"fields": {str(k): encode_firestore_value(v) for k, v in fields.items()}}
-    resp = sess.patch(url, json=payload, timeout=12)
+    resp = sess.patch(url, params=params, json=payload, timeout=12)
+    if resp.status_code in (400, 409) and expected_update_time:
+        raise RuntimeError(f"Firestore concurrency drift on {collection}/{doc_id} (HTTP {resp.status_code}): refresh state before retrying.")
     if resp.status_code not in (200, 201):
         raise RuntimeError(f"Firestore PATCH {collection}/{doc_id} failed (HTTP {resp.status_code}): {resp.text[:200]}")
 
@@ -89,6 +116,7 @@ class FirebaseLab:
         self.settings = settings
         self.lab: LabMap = lab or firebase_lab_map(settings)
         self._quota_file = settings.runtime_dir / "spark_quota.json"
+        self._operator_check: tuple[float, dict[str, Any]] | None = None
 
     def allowed_project(self) -> str:
         return self.settings.firebase_project_id
@@ -96,24 +124,37 @@ class FirebaseLab:
     def caller_project(self) -> str:
         return self.settings.firebase_project_id
 
-    def validate_operator(self) -> dict[str, Any]:
-        return validate_operator(self.settings, self.lab)
+    def validate_operator(self, *, refresh: bool = False) -> dict[str, Any]:
+        cached = self._operator_check
+        if not refresh and cached and (time.monotonic() - cached[0]) < 15.0 and cached[1].get("status") == "PASS":
+            return cached[1]
+        res = validate_operator(self.settings, self.lab)
+        self._operator_check = (time.monotonic(), res)
+        return res
 
     # ---- Spark daily quota tracker
+    def _load_quota_data(self) -> dict[str, Any]:
+        if not self._quota_file.exists():
+            return {}
+        try:
+            loaded = json.loads(self._quota_file.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"Spark quota ledger {self._quota_file} is unreadable/corrupt: {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise RuntimeError(f"Spark quota ledger {self._quota_file} has unexpected non-dict format.")
+        return loaded
+
     def quota_status(self) -> dict[str, Any]:
         today = date.today().isoformat()
         with _QUOTA_LOCK:
-            data = {}
-            if self._quota_file.exists():
-                try:
-                    data = json.loads(self._quota_file.read_text(encoding="utf-8"))
-                except Exception:  # noqa: BLE001
-                    data = {}
+            data = self._load_quota_data()
             day = data.get(today) or {"ops": 0, "runs": 0, "probes": 0}
             return {
                 "date": today,
+                "counter_scope": "application_estimated_local",
                 "ops_today": int(day.get("ops", 0)),
                 "max_firestore_ops_per_day": self.settings.max_firestore_ops_per_day,
+                "reset_reserve_ops": _RESET_RESERVE_OPS,
                 "runs_today": int(day.get("runs", 0)),
                 "max_runs_per_day": self.settings.max_runs_per_day,
                 "probes_today": int(day.get("probes", 0)),
@@ -123,34 +164,40 @@ class FirebaseLab:
         today = date.today().isoformat()
         with _QUOTA_LOCK:
             self._quota_file.parent.mkdir(parents=True, exist_ok=True)
-            data = {}
-            if self._quota_file.exists():
-                try:
-                    data = json.loads(self._quota_file.read_text(encoding="utf-8"))
-                except Exception:  # noqa: BLE001
-                    data = {}
+            data = self._load_quota_data()
             day = dict(data.get(today) or {"ops": 0, "runs": 0, "probes": 0})
             if kind == "run" and day["runs"] + count > self.settings.max_runs_per_day:
                 return False, f"Daily Spark safety cap reached ({day['runs']}/{self.settings.max_runs_per_day} scenario runs today)."
-            if day["ops"] + count > self.settings.max_firestore_ops_per_day:
-                return False, f"Daily Spark Firestore operation cap reached ({day['ops']}/{self.settings.max_firestore_ops_per_day} ops today)."
-            if kind == "run":
-                day["runs"] += count
-            elif kind == "probe":
+            effective_cap = self.settings.max_firestore_ops_per_day
+            if kind not in ("reset", "recovery", "discovery"):
+                effective_cap = max(1, effective_cap - _RESET_RESERVE_OPS)
+            if day["ops"] + count > effective_cap:
+                return (
+                    False,
+                    f"Daily Spark Firestore safety budget reached for '{kind}' ({day['ops']}/{effective_cap} usable ops today; {_RESET_RESERVE_OPS} reserved for reset/recovery).",
+                )
+            if kind in ("probe", "reset"):
                 day["probes"] += count
                 day["ops"] += count
+            elif kind == "run":
+                day["runs"] += count
             else:
                 day["ops"] += count
             # Keep only the most recent 7 days of local quota counters
             trimmed = {k: v for k, v in sorted(data.items())[-6:]}
             trimmed[today] = day
-            self._quota_file.write_text(json.dumps(trimmed, indent=2), encoding="utf-8")
+            tmp = self._quota_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(trimmed, indent=2), encoding="utf-8")
+            tmp.replace(self._quota_file)
         return True, "OK"
 
     # ---- Discovery & verification
     def discover(self) -> Environment:
-        self.record_cloud_ops("discovery", 8)
-        env = discover_environment(self.settings, self.lab)
+        allowed_q, quota_msg = self.record_cloud_ops("discovery", 4)
+        if not allowed_q:
+            raise RuntimeError(quota_msg)
+        op_check = self.validate_operator()
+        env = discover_environment(self.settings, self.lab, operator_check=op_check)
         # Ensure LabMap holds discovered UIDs for all adapters/services
         for ident in env.identities:
             if ident.uid:
@@ -249,7 +296,8 @@ class FirebaseLab:
                 for op in ops
             ]
 
-        allowed_quota, quota_msg = self.record_cloud_ops("mutation", max(1, len(ops)))
+        quota_kind = "reset" if str(exercise or "").startswith("reset") else "mutation"
+        allowed_quota, quota_msg = self.record_cloud_ops(quota_kind, max(1, len(ops)))
         if not allowed_quota:
             raise RuntimeError(quota_msg)
 
@@ -261,6 +309,11 @@ class FirebaseLab:
 
         for op in ops:
             ident = env.identity(op.target)
+            if op.expected_previous is not None and ident is not None:
+                if "allowed_collections" in op.expected_previous and sorted(ident.allowed_collections) != sorted(op.expected_previous.get("allowed_collections") or []):
+                    raise RuntimeError(f"Environment drift on {ident.id}.allowed_collections before {op.op}")
+                if "document_service_invoke" in op.expected_previous and bool(ident.document_service_invoke) != bool(op.expected_previous.get("document_service_invoke")):
+                    raise RuntimeError(f"Environment drift on {ident.id}.document_service_invoke before {op.op}")
             now_iso = utcnow().isoformat()
 
             if op.op in (
@@ -290,23 +343,40 @@ class FirebaseLab:
                         doc_svc = bool(op.document_service_invoke)
                     if op.enabled is not None:
                         disabled = not bool(op.enabled)
-                    set_user_disabled(self.settings, ident.uid, disabled)
 
-                _patch_firestore_doc(
-                    sess,
-                    pid,
-                    db,
-                    "lab_entitlements",
-                    ident.uid,
-                    {
-                        "logical_id": ident.id,
-                        "email": ident.email,
-                        "allowed_collections": cols,
-                        "document_service_invoke": doc_svc,
-                        "disabled": disabled,
-                        "updated_at": now_iso,
-                    },
-                )
+                cur_ent, ent_update_time = _get_doc_raw_admin(sess, pid, db, "lab_entitlements", ident.uid)
+                if cur_ent is not None and sorted(cur_ent.get("allowed_collections") or []) != sorted(ident.allowed_collections):
+                    raise RuntimeError(f"Concurrency drift detected on lab_entitlements/{ident.uid}; rediscover environment.")
+
+                auth_step_done = False
+                if op.op == "restore_user_entitlements":
+                    set_user_disabled(self.settings, ident.uid, disabled)
+                    auth_step_done = True
+
+                try:
+                    _patch_firestore_doc(
+                        sess,
+                        pid,
+                        db,
+                        "lab_entitlements",
+                        ident.uid,
+                        {
+                            "logical_id": ident.id,
+                            "email": ident.email,
+                            "allowed_collections": cols,
+                            "document_service_invoke": doc_svc,
+                            "disabled": disabled,
+                            "updated_at": now_iso,
+                        },
+                        expected_update_time=ent_update_time,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    if auth_step_done:
+                        raise RuntimeError(
+                            f"Partial Auth+Firestore failure for {ident.id}: Firebase Auth disabled={disabled} applied, "
+                            f"but lab_entitlements/{ident.uid} update failed ({exc}). Recovery required."
+                        ) from exc
+                    raise
                 ident.allowed_collections = cols
                 ident.document_service_invoke = doc_svc
                 ident.disabled = disabled
@@ -355,19 +425,25 @@ class FirebaseLab:
                     claims = dict(op.claims or {})
 
                 set_custom_user_claims(self.settings, ident.uid, claims)
-                _patch_firestore_doc(
-                    sess,
-                    pid,
-                    db,
-                    "lab_users",
-                    ident.uid,
-                    {
-                        "logical_id": ident.id,
-                        "email": ident.email,
-                        "custom_claims": claims,
-                        "updated_at": now_iso,
-                    },
-                )
+                try:
+                    _patch_firestore_doc(
+                        sess,
+                        pid,
+                        db,
+                        "lab_users",
+                        ident.uid,
+                        {
+                            "logical_id": ident.id,
+                            "email": ident.email,
+                            "custom_claims": claims,
+                            "updated_at": now_iso,
+                        },
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    raise RuntimeError(
+                        f"Partial Auth+Firestore failure for {ident.id}: Firebase Auth custom claims updated, "
+                        f"but lab_users/{ident.uid} mirror update failed ({exc}). Recovery required."
+                    ) from exc
                 ident.custom_claims = claims
                 record_telemetry_event(
                     {
@@ -402,35 +478,34 @@ class FirebaseLab:
                     raise RuntimeError(f"Firebase user '{op.target}' is not provisioned.")
                 disabled = not bool(op.enabled)
                 set_user_disabled(self.settings, ident.uid, disabled)
-                _patch_firestore_doc(
-                    sess,
-                    pid,
-                    db,
-                    "lab_entitlements",
-                    ident.uid,
-                    {
-                        "logical_id": ident.id,
-                        "email": ident.email,
-                        "allowed_collections": list(ident.allowed_collections),
-                        "document_service_invoke": bool(ident.document_service_invoke),
-                        "disabled": disabled,
-                        "updated_at": now_iso,
-                    },
-                )
-                _patch_firestore_doc(
-                    sess,
-                    pid,
-                    db,
-                    "session_controls",
-                    ident.uid,
-                    {
-                        "logical_id": ident.id,
-                        "disabled": disabled,
-                        "min_auth_time": int(ident.session_min_auth_time or 0),
-                        "block_elevated_claims": bool(ident.block_elevated_claims),
-                        "updated_at": now_iso,
-                    },
-                )
+                try:
+                    _patch_firestore_doc(
+                        sess,
+                        pid,
+                        db,
+                        "lab_entitlements",
+                        ident.uid,
+                        {"disabled": disabled, "updated_at": now_iso},
+                    )
+                    _patch_firestore_doc(
+                        sess,
+                        pid,
+                        db,
+                        "session_controls",
+                        ident.uid,
+                        {
+                            "logical_id": ident.id,
+                            "disabled": disabled,
+                            "min_auth_time": int(ident.session_min_auth_time or 0),
+                            "block_elevated_claims": bool(ident.block_elevated_claims),
+                            "updated_at": now_iso,
+                        },
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    raise RuntimeError(
+                        f"Partial Auth+Firestore failure on set_firebase_user_enabled({ident.id}): "
+                        f"Firebase Auth disabled={disabled} applied, control doc update failed ({exc})."
+                    ) from exc
                 ident.disabled = disabled
                 results.append(
                     {

@@ -128,9 +128,9 @@ def graph_diff(
         elif b.get("status") != a.get("status") and "unknown" in (b.get("status"), a.get("status")):
             kind, reason = "UNKNOWN", f"authorization {b.get('status')} → {a.get('status')}"
         elif tb and not ta and (an.get(a["source"]) or {}).get("credential_active") is False:
-            sa_op = next((o for o in _ops_for(a, bn, ops) if o.get("op") == "set_service_account_enabled"), None)
+            sa_op = next((o for o in _ops_for(a, bn, ops) if o.get("op") in ("set_firebase_user_enabled", "set_service_account_enabled")), None)
             if sa_op:
-                kind, reason, op = "BLOCKED", "service account disabled", sa_op
+                kind, reason, op = "BLOCKED", "Firebase identity disabled", sa_op
             else:
                 st = (an.get(a["source"]) or {}).get("status")
                 kind = "SESSION_EXPIRED" if st == "expired" else ("BLOCKED" if st == "sa_disabled" else "PERMISSION_CHANGED")
