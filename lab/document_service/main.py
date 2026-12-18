@@ -25,9 +25,10 @@ from backend.app.adapters.firebase_auth import (
     FirebaseAuthError,
     admin_session,
     sign_in_user,
+    user_http_session,
     verify_firebase_id_token,
 )
-from backend.app.adapters.firebase_discovery import decode_firestore_doc, get_firestore_doc_admin
+from backend.app.adapters.firebase_discovery import decode_firestore_doc
 from backend.app.adapters.firebase_evidence import record_telemetry_event
 from backend.app.config import Settings, get_settings
 
@@ -105,7 +106,7 @@ class FirebaseDocumentBackend:
         url = f"{FIRESTORE_BASE}/projects/{pid}/databases/{db}/documents/{collection}/{doc_id}"
         req_ts = datetime.now(timezone.utc).isoformat()
         try:
-            resp = requests.get(url, headers={"Authorization": f"Bearer {id_token}"}, timeout=12)
+            resp = user_http_session().get(url, headers={"Authorization": f"Bearer {id_token}"}, timeout=12)
         except requests.RequestException as exc:
             raise HTTPException(status_code=503, detail=f"Downstream Firestore request failed ({type(exc).__name__})") from exc
         resp_ts = datetime.now(timezone.utc).isoformat()
@@ -154,6 +155,39 @@ class FirebaseDocumentBackend:
         return self._get_doc_as_runtime("sensitive_documents", doc_id, correlation_id=correlation_id)
 
 
+def _caller_controls(settings: Settings, uid: str) -> tuple[dict, dict, dict]:
+    """Read only the three provisioned control documents in one fresh call."""
+    if not uid or "/" in uid or uid in {".", ".."}:
+        raise ValueError("Invalid caller UID")
+    db = settings.firestore_database or "(default)"
+    root = f"projects/{settings.firebase_project_id}/databases/{db}/documents"
+    names = (
+        f"{root}/lab_entitlements/{uid}",
+        f"{root}/session_controls/{uid}",
+        f"{root}/lab_configuration/document_service_policy",
+    )
+    resp = admin_session(settings).post(
+        f"{FIRESTORE_BASE}/{root}:batchGet", json={"documents": list(names)}, timeout=10,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"Firestore control lookup failed (HTTP {resp.status_code})")
+    # Firestore can return results in any order. A partial response must
+    # never turn a missing revocation watermark into an authorization.
+    rows = resp.json()
+    if not isinstance(rows, list) or len(rows) != len(names):
+        raise RuntimeError("Incomplete Firestore control response")
+    controls = {}
+    for row in rows:
+        doc = row.get("found") or {}
+        name = doc.get("name")
+        if name not in names or name in controls or "error" in row or "missing" in row:
+            raise RuntimeError("Required Firestore control document unavailable")
+        if not isinstance(doc.get("fields"), dict) or not doc["fields"]:
+            raise RuntimeError("Firestore control document has no usable fields")
+        controls[name] = decode_firestore_doc(doc)
+    return controls[names[0]], controls[names[1]], controls[names[2]]
+
+
 def _authorize_caller_live(settings: Settings, authorization: str | None, caller_out: dict[str, Any]) -> dict[str, Any]:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing Bearer Firebase ID token")
@@ -169,13 +203,8 @@ def _authorize_caller_live(settings: Settings, authorization: str | None, caller
     if claims.get("aegistwin_lab") is not True or claims.get("email_verified") is not True:
         raise HTTPException(status_code=403, detail="Firebase token lacks required verified aegistwin_lab claim")
 
-    sess = admin_session(settings)
-    pid = settings.firebase_project_id
-    db = settings.firestore_database or "(default)"
     try:
-        ent = get_firestore_doc_admin(sess, pid, db, "lab_entitlements", uid) or {}
-        ctrl = get_firestore_doc_admin(sess, pid, db, "session_controls", uid) or {}
-        ds_cfg = get_firestore_doc_admin(sess, pid, db, "lab_configuration", "document_service_policy") or {}
+        ent, ctrl, ds_cfg = _caller_controls(settings, uid)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=503, detail=f"Caller entitlement or session-control discovery failed ({type(exc).__name__})") from exc
     caller_out["logical_id"] = str(ent.get("logical_id") or "")

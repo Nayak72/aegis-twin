@@ -16,6 +16,7 @@ from ..core.lab_model import (
     services as lab_services,
     utcnow,
 )
+from ..core.parallel import independent_reads
 from ..schemas import (
     DocumentServicePolicy,
     Environment,
@@ -184,6 +185,19 @@ def parse_deployed_security_rules(source_content: str, approved: SecurityRulesPo
     )
 
 
+def _read_rules(settings: Settings):
+    # The source request depends on the release. Fetch both on the same worker.
+    sess = admin_session(settings)
+    release = sess.get(
+        f"{FIREBASERULES_BASE}/projects/{settings.firebase_project_id}/releases/cloud.firestore",
+        timeout=10,
+    )
+    if release.status_code != 200:
+        return release, "", None
+    name = str(release.json().get("rulesetName") or "")
+    return release, name, sess.get(f"{FIREBASERULES_BASE}/{name}", timeout=10)
+
+
 def discover_environment(
     settings: Settings,
     lab: LabMap | None = None,
@@ -204,14 +218,28 @@ def discover_environment(
         raise RuntimeError("Firestore database location was not verified.")
     lab.region = str(op_check["location"])
 
-    sess = admin_session(settings)
-
-    # 1. Lookup designated lab Firebase Auth users and batch-read entitlements/session_controls
+    # All reads are fresh. Each worker obtains its own ADC HTTP session.
+    # Assemble identities and update LabMap only on the calling thread.
     emails = [lab.identity_email(lid) for lid in IDENTITY_IDS]
-    auth_users = lookup_users_by_email(settings, emails)
-    users_map = list_firestore_docs_map_admin(sess, pid, db, "lab_users", page_size=25)
-    ent_map = list_firestore_docs_map_admin(sess, pid, db, "lab_entitlements", page_size=25)
-    ctrl_map = list_firestore_docs_map_admin(sess, pid, db, "session_controls", page_size=25)
+
+    def controls(collection):
+        return list_firestore_docs_map_admin(admin_session(settings), pid, db, collection)
+
+    def ids(collection):
+        return list_firestore_doc_ids_admin(admin_session(settings), pid, db, collection)
+
+    (release, auth_users, users_map, ent_map, ctrl_map,
+     rep_ids, cust_ids, sens_ids, policy) = independent_reads([
+        lambda: _read_rules(settings),
+        lambda: lookup_users_by_email(settings, emails),
+        lambda: controls("lab_users"),
+        lambda: controls("lab_entitlements"),
+        lambda: controls("session_controls"),
+        lambda: ids("reporting_assets"),
+        lambda: ids("customer_records"),
+        lambda: ids("sensitive_documents"),
+        lambda: get_firestore_doc_admin(admin_session(settings), pid, db, "lab_configuration", "document_service_policy"),
+    ])
 
     identities: list[Identity] = []
     for lid in IDENTITY_IDS:
@@ -275,9 +303,6 @@ def discover_environment(
         )
 
     # 2. Discover Firestore collection documents (bounded read)
-    rep_ids = list_firestore_doc_ids_admin(sess, pid, db, "reporting_assets", page_size=25)
-    cust_ids = list_firestore_doc_ids_admin(sess, pid, db, "customer_records", page_size=25)
-    sens_ids = list_firestore_doc_ids_admin(sess, pid, db, "sensitive_documents", page_size=25)
     if not rep_ids or not cust_ids or not sens_ids:
         warnings.append("One or more synthetic Firestore collections are empty; run scripts/setup_firebase.py.")
 
@@ -327,15 +352,12 @@ def discover_environment(
     # 3. Discover deployed Firestore Security Rules ruleset via Firebase Rules API
     guardrail_vis = "complete"
     approved_rules = approved_security_rules(lab)
-    sec_rules = approved_rules.model_copy(deep=True)
-    rel_resp = sess.get(f"{FIREBASERULES_BASE}/projects/{pid}/releases/cloud.firestore", timeout=10)
+    rel_resp, ruleset_name, rs_resp = release
     if rel_resp.status_code != 200:
         guardrail_vis = "unavailable"
         advisories.append(f"Could not read deployed Firestore Security Rules release (HTTP {rel_resp.status_code}).")
         sec_rules = SecurityRulesPolicy(ruleset_name="", unparsed_statements=["Security Rules release unavailable"])
     else:
-        ruleset_name = str(rel_resp.json().get("rulesetName") or "")
-        rs_resp = sess.get(f"{FIREBASERULES_BASE}/{ruleset_name}", timeout=10)
         if rs_resp.status_code != 200:
             guardrail_vis = "partial"
             advisories.append(f"Could not fetch Firestore ruleset source {ruleset_name} (HTTP {rs_resp.status_code}).")
@@ -350,7 +372,7 @@ def discover_environment(
 
     # 4. Read local Document Service revocation watermark doc if present
     ds_policy: DocumentServicePolicy = approved_document_service_policy(lab)
-    ds_cfg = get_firestore_doc_admin(sess, pid, db, "lab_configuration", "document_service_policy") or {}
+    ds_cfg = policy or {}
     if isinstance(ds_cfg.get("revoked_before_by_uid"), dict):
         ds_policy.revoked_before_by_uid = {
             str(k): int(v) for k, v in ds_cfg["revoked_before_by_uid"].items()

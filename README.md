@@ -2,6 +2,8 @@
 
 Security digital twin, threat intelligence (`R01`–`R06`), counterfactual containment simulation (`R`, `D`, `S = 0.7(1 − R) + 0.3D`), human-authorized remediation, independent verification, and verifiable lab reset for **Firebase Spark** (free tier, Cloud Billing disabled).
 
+See the [Firebase performance notes](docs/FIREBASE_PERFORMANCE.md) for upgrade instructions, measured timings and offline tests.
+
 ## Architecture & Scope
 
 - **Two Execution Modes**:

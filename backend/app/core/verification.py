@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import time
+from functools import partial
 
 from ..schemas import Environment
 from . import scoring
 from .lab_model import sample_data
+from .parallel import independent_checks
 from .simulator import IncidentContext, analyze_environment
 
 ALLOWED_OUTCOMES = {"ALLOWED"}
@@ -143,6 +145,7 @@ def service_probes() -> list[dict]:
 
 
 MAX_BACKOFF_SECONDS = 20.0
+MAX_CONFIRMATION_DELAY_SECONDS = 0.25
 
 
 def run_probe(adapter, spec: dict, retries: int, backoff: float, settle_on: str | None = None) -> dict:
@@ -159,7 +162,12 @@ def run_probe(adapter, spec: dict, retries: int, backoff: float, settle_on: str 
         if streak >= confirmations or not retryable or attempts > retries:
             break
         if backoff:
-            time.sleep(min(backoff * (2 ** (attempts - 1)), MAX_BACKOFF_SECONDS))
+            # A second fresh observation is still required. Only failures
+            # need the full propagation / rate-limit backoff.
+            delay = min(backoff * (2 ** (attempts - 1)), MAX_BACKOFF_SECONDS)
+            if settled and getattr(adapter, "mode", None) == "firebase":
+                delay = min(delay, MAX_CONFIRMATION_DELAY_SECONDS)
+            time.sleep(delay)
 
     if spec["expect"] == "contained":
         if res.outcome in CONTAINED_OUTCOMES:
@@ -191,6 +199,14 @@ def run_probe(adapter, spec: dict, retries: int, backoff: float, settle_on: str 
     }
 
 
+def run_probe_group(adapter, jobs: list[tuple[dict, str | None]], retries: int, backoff: float) -> list[dict]:
+    """Overlap independent checks, preserving the order and retry state of each."""
+    tasks = [partial(run_probe, adapter, spec, retries, backoff, settle_on=goal) for spec, goal in jobs]
+    if getattr(adapter, "mode", None) == "firebase" and len(tasks) > 1:
+        return independent_checks(tasks)
+    return [task() for task in tasks]
+
+
 def verify(
     adapter,
     env_after: Environment,
@@ -206,19 +222,17 @@ def verify(
     actual_after = after["reachable_critical"]
     predicted_after = (predicted or {}).get("critical_after")
 
-    sec = [run_probe(adapter, p, retries, backoff) for p in (security_specs if security_specs is not None else dangerous_probes(before, ctx))]
+    security = security_specs if security_specs is not None else dangerous_probes(before, ctx)
+    services_to_check = service_specs if service_specs is not None else service_probes()
     predicted_broken_names = set((predicted or {}).get("services_affected") or [])
     service_names = {s.id: s.name for s in env_after.services}
-    svc = [
-        run_probe(
-            adapter,
-            p,
-            retries,
-            backoff,
-            settle_on="contained" if service_names.get(p["service"]) in predicted_broken_names else "allowed",
-        )
-        for p in (service_specs if service_specs is not None else service_probes())
-    ]
+    jobs = [(p, None) for p in security]
+    jobs.extend(
+        (p, "contained" if service_names.get(p["service"]) in predicted_broken_names else "allowed")
+        for p in services_to_check
+    )
+    results = run_probe_group(adapter, jobs, retries, backoff)
+    sec, svc = results[:len(security)], results[len(security):]
 
     sec_fail = any(x["status"] == "FAIL" for x in sec) or bool(actual_after)
     sec_unknown = any(x["status"] == "UNKNOWN" for x in sec) or bool(after["unknown_critical"]) or (not env_after.discovery_complete)

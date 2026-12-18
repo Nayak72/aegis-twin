@@ -286,7 +286,7 @@ def load_frozen(kind: str, reference: str, token: str, env, sessions, expect: di
 
 
 def actual_verification(rt: Runtime, env_before, sessions, retries: int | None = None, backoff: float | None = None) -> dict:
-    from ..core.verification import run_probe, service_probes
+    from ..core.verification import run_probe, run_probe_group, service_probes
 
     fixture = rt.settings.is_fixture
     retries = (0 if fixture else rt.settings.verification_retries) if retries is None else retries
@@ -297,7 +297,7 @@ def actual_verification(rt: Runtime, env_before, sessions, retries: int | None =
     with session_scope() as db:
         window_id = inc.open_verification_window(db, "lab-reset", svc_specs + sess_specs)
     try:
-        services = [run_probe(rt.adapter, spec, retries, backoff) for spec in svc_specs]
+        services = run_probe_group(rt.adapter, [(s, None) for s in svc_specs], retries, backoff)
         session_checks = []
         for spec in sess_specs:
             try:

@@ -1432,6 +1432,12 @@ def stage_activate_scenario(
 def stage_capture_attack_state(rt: Runtime, scenario_id: str, run_id: str) -> dict | None:
     """Extracted Stage Helper: fresh discovery of configured attack topology prior to detection arrival."""
     sc = _scenario(rt, scenario_id)
+    # The pre-activity snapshot usually exists already. Check before
+    # contacting Firebase, then recheck after I/O in case evidence arrived.
+    with session_scope() as db:
+        row = _explicit_run(db, scenario_id, run_id, rt.settings.environment_id)
+        if not row or not row.active or row.status != "WAITING_FOR_EVIDENCE" or _latest_snapshot(db, run_id, "attack"):
+            return run_dict(row) if row else None
     configured_env = rt.environment(fresh=True)
     with session_scope() as db:
         row = db.scalars(select(ScenarioRunRow).where(ScenarioRunRow.run_id == run_id)).one()

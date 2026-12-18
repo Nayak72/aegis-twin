@@ -439,17 +439,21 @@ def run(rt: Runtime, scenario_id: str, req: ScenarioRunRequest, run_id: str | No
         from .event_listener import poll_now
 
         ingestion_error = None
+        drift_refreshed = False
         try:
             poll_now(rt)
+            # check_drift already publishes a fresh environment in Runtime.
+            drift_refreshed = rt.settings.drift_check_enabled
             if rt.log_poller is not None and rt.log_poller.last_error:
                 ingestion_error = rt.log_poller.last_error[:300]
         except Exception as exc:  # noqa: BLE001
             ingestion_error = f"{type(exc).__name__}: {exc}"[:300]
 
-        try:
-            rt.environment(fresh=True)
-        except ServiceError:
-            pass
+        if not drift_refreshed:
+            try:
+                rt.environment(fresh=True)
+            except ServiceError:
+                pass
 
         note = {
             "EXECUTED": "Setup applied and controlled Firebase user requests succeeded; telemetry ingested from cloud responses and local Document Service.",

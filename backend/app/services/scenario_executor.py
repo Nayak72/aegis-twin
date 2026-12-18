@@ -1034,7 +1034,17 @@ def _perform_stages(
                 with session_scope() as db:
                     cur = db.get(ScenarioWorkflowRow, workflow_id)
                     stage_now, status_now = cur.stage, cur.status
-                env = rt.environment(fresh=True)
+                # No plan is consumed while waiting. Always rediscover after
+                # approval, immediately before validating the frozen plan.
+                if stage_now == "WAITING_FOR_ACTIVATION_AUTHORIZATION":
+                    if status_now == "WAITING_FOR_AUTHORIZATION" and not _wait_for_authorization(rt, env_id, workflow_id, fencing_token):
+                        return True
+                    check_alive()
+                    _transition_stage(env_id, workflow_id, "VALIDATING_ACTIVATION_AUTHORIZATION", wf_status="RUNNING",
+                                      authorization_deadline_at=None, pending_authorization=None)
+                    continue
+                if stage_now != "VALIDATING_ENVIRONMENT" or env is None:
+                    env = rt.environment(fresh=True)
                 with session_scope() as db:
                     saved_plan = json.loads(db.get(ScenarioWorkflowRow, workflow_id).details_json or "{}").get("activation_plan")
                 cutoff = datetime.fromisoformat(saved_plan["cutoff"]) if saved_plan and saved_plan.get("cutoff") else None
@@ -1066,13 +1076,6 @@ def _perform_stages(
                     _transition_stage(env_id, workflow_id, "WAITING_FOR_ACTIVATION_AUTHORIZATION",
                                       stage_status="RUNNING", wf_status="WAITING_FOR_AUTHORIZATION",
                                       authorization_deadline_at=deadline, pending_authorization=pending)
-                    continue
-                if stage_now == "WAITING_FOR_ACTIVATION_AUTHORIZATION":
-                    if status_now == "WAITING_FOR_AUTHORIZATION" and not _wait_for_authorization(rt, env_id, workflow_id, fencing_token):
-                        return True
-                    check_alive()
-                    _transition_stage(env_id, workflow_id, "VALIDATING_ACTIVATION_AUTHORIZATION", wf_status="RUNNING",
-                                      authorization_deadline_at=None, pending_authorization=None)
                     continue
                 try:
                     auth = lab_controller.validate_boundary_authorization(
@@ -1205,15 +1208,14 @@ def _perform_stages(
             ws.stage_capture_attack_state(rt, scenario_id, run_id)
         except Exception as exc:  # noqa: BLE001
             log.warning("attack state snapshot failed for %s: %s", run_id, exc)
-        # Reconcile early Cloud Audit Log events that arrived while activation committed
-        ws.reconcile_run_evidence(rt, scenario_id, run_id)
         _transition_stage(env_id, workflow_id, "WAITING_FOR_EVIDENCE", wf_status="WAITING_FOR_EVIDENCE")
 
     # 8. WAITING_FOR_EVIDENCE (never holds rt.lock or LabMutationLockRow!)
     if not past("WAITING_FOR_EVIDENCE"):
         check_alive()
-        ws.reconcile_run_evidence(rt, scenario_id, run_id)
+        # Live checks drain telemetry and reconcile immediately on the first poll.
         if fixture:
+            ws.reconcile_run_evidence(rt, scenario_id, run_id)
             with session_scope() as db:
                 rrow = ws._explicit_run(db, scenario_id, run_id, env_id)
                 if not rrow or rrow.incident_id is None:

@@ -14,6 +14,7 @@ from .firebase_auth import (
     FirebaseAuthError,
     get_retained_session_token,
     sign_in_user,
+    user_http_session,
 )
 from .firebase_evidence import record_telemetry_event
 from .fixture import ProbeResult
@@ -73,7 +74,7 @@ def _firestore_get_with_user_token(
     pid = settings.firebase_project_id
     db = settings.firestore_database or "(default)"
     url = f"{FIRESTORE_BASE}/projects/{pid}/databases/{db}/documents/{collection}/{document_id}"
-    resp = requests.get(
+    resp = user_http_session().get(
         url,
         headers={"Authorization": f"Bearer {id_token}"},
         timeout=12,
@@ -163,7 +164,7 @@ def _invoke_local_doc_service(
     headers = {"Authorization": f"Bearer {id_token}"}
 
     try:
-        resp = requests.post(url, json=payload, headers=headers, timeout=(3, settings.document_service_timeout_seconds), allow_redirects=False)
+        resp = user_http_session().post(url, json=payload, headers=headers, timeout=(3, settings.document_service_timeout_seconds), allow_redirects=False)
         try:
             body = resp.json()
         except Exception:  # noqa: BLE001

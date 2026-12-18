@@ -16,6 +16,7 @@ from cachecontrol import CacheControl
 
 from ..config import Settings
 from ..core.lab_model import IDENTITY_IDS, LabMap
+from ..core.parallel import independent_reads
 
 FIREBASE_SCOPES = [
     "https://www.googleapis.com/auth/cloud-platform",
@@ -127,6 +128,16 @@ def admin_session(settings: Settings) -> AuthorizedSession:
     return sess
 
 
+def user_http_session() -> requests.Session:
+    """Reuse connections only. User credentials always belong to one request."""
+    session = getattr(_THREAD_SESSIONS, "user_http", None)
+    if session is None:
+        session = requests.Session()
+        _THREAD_SESSIONS.user_http = session
+    session.cookies.clear()
+    return session
+
+
 def _operator_principal(creds) -> str:
     sa = getattr(creds, "service_account_email", None)
     if sa and sa != "default":
@@ -223,14 +234,25 @@ def validate_operator(settings: Settings, lab: LabMap) -> dict[str, Any]:
             "detail": f"Project number mismatch: expected {settings.firebase_project_number}, got {actual_number}.",
         }
 
-    # Verify Firebase Auth (Identity Toolkit) and Web API key binding to this project
-    bind_ok, bind_err, bind_info = _verify_project_bindings(sess, pid, settings.firebase_web_api_key)
+    # Only overlap independent read-only checks after verifying the project.
+    db_id = settings.firestore_database or "(default)"
+
+    def billing_info():
+        try:
+            return admin_session(settings).get(f"{CLOUDBILLING_BASE}/projects/{pid}/billingInfo", timeout=6)
+        except Exception as exc:  # Preserve the three-state billing policy below.
+            return exc
+
+    binding, db_resp, billing = independent_reads([
+        lambda: _verify_project_bindings(admin_session(settings), pid, settings.firebase_web_api_key),
+        lambda: admin_session(settings).get(f"{FIRESTORE_BASE}/projects/{pid}/databases/{db_id}", timeout=10),
+        billing_info,
+    ])
+    bind_ok, bind_err, bind_info = binding
     if not bind_ok:
         return {"status": "FAIL", "detail": bind_err}
 
     # Check Firestore database edition / freeTier
-    db_id = settings.firestore_database or "(default)"
-    db_resp = sess.get(f"{FIRESTORE_BASE}/projects/{pid}/databases/{db_id}", timeout=10)
     if db_resp.status_code != 200:
         return {
             "status": "FAIL",
@@ -247,7 +269,9 @@ def validate_operator(settings: Settings, lab: LabMap) -> dict[str, Any]:
     billing_enabled: bool | None = None
     billing_detail = ""
     try:
-        b_resp = sess.get(f"{CLOUDBILLING_BASE}/projects/{pid}/billingInfo", timeout=6)
+        if isinstance(billing, Exception):
+            raise billing
+        b_resp = billing
         if b_resp.status_code == 200:
             is_enabled = bool(b_resp.json().get("billingEnabled", False))
             billing_enabled = is_enabled
@@ -345,7 +369,7 @@ def verify_synthetic_password(settings: Settings, email: str, password: str) -> 
     api_key = settings.firebase_web_api_key
     if not api_key or not email or not password:
         return False
-    resp = requests.post(
+    resp = user_http_session().post(
         f"{IDENTITY_TOOLKIT_BASE}/accounts:signInWithPassword",
         params={"key": api_key},
         json={"email": email, "password": password, "returnSecureToken": False},
@@ -492,7 +516,7 @@ def sign_in_user(settings: Settings, logical_id: str, email: str | None = None) 
     if not user_email or not password:
         raise FirebaseAuthError(f"Synthetic credentials unavailable for '{logical_id}'. Run scripts/setup_firebase.py.")
 
-    resp = requests.post(
+    resp = user_http_session().post(
         f"{IDENTITY_TOOLKIT_BASE}/accounts:signInWithPassword",
         params={"key": api_key},
         json={"email": user_email, "password": password, "returnSecureToken": True},
@@ -546,10 +570,12 @@ def verify_firebase_id_token(id_token: str, project_id: str) -> dict[str, Any]:
         raise FirebaseAuthError("Missing Firebase ID token or project_id")
     try:
         with _TOKEN_CERT_LOCK:
+            # Allow small NTP clock skew when verifying freshly minted Firebase ID tokens locally.
             claims = google_id_token.verify_firebase_token(
                 id_token,
                 _TOKEN_CERT_REQUEST,
                 audience=project_id,
+                clock_skew_in_seconds=10,
             )
     except Exception as exc:  # noqa: BLE001
         raise FirebaseAuthError(f"Invalid Firebase ID token: {type(exc).__name__}") from exc

@@ -162,6 +162,7 @@ class FirebaseLab:
         self.settings = settings
         self.lab: LabMap = lab or firebase_lab_map(settings)
         self._quota_file = settings.runtime_dir / "spark_quota.json"
+        self._operator_lock = threading.Lock()
         self._operator_check: tuple[float, dict[str, Any]] | None = None
 
     def allowed_project(self) -> str:
@@ -187,12 +188,14 @@ class FirebaseLab:
         return self.settings.firebase_project_id
 
     def validate_operator(self, *, refresh: bool = False) -> dict[str, Any]:
-        cached = self._operator_check
-        if not refresh and cached and (time.monotonic() - cached[0]) < 15.0 and cached[1].get("status") == "PASS":
-            return cached[1]
-        res = validate_operator(self.settings, self.lab)
-        self._operator_check = (time.monotonic(), res)
-        return res
+        # Concurrent refreshes share one successful check within the existing TTL.
+        with self._operator_lock:
+            cached = self._operator_check
+            if not refresh and cached and (time.monotonic() - cached[0]) < 15.0 and cached[1].get("status") == "PASS":
+                return cached[1]
+            res = validate_operator(self.settings, self.lab)
+            self._operator_check = (time.monotonic(), res)
+            return res
 
     # ---- Spark daily quota tracker
     def _load_quota_data(self) -> dict[str, Any]:
@@ -443,11 +446,13 @@ class FirebaseLab:
         results: list[dict[str, Any]] = []
 
         def patch_control(sess_arg, project, database, collection, doc_id, fields, *, expected_update_time=None):
-            before, version = _get_doc_raw_admin(sess_arg, project, database, collection, doc_id)
-            if before is None or not version:
+            # A validated updateTime is already an atomic Firestore write
+            # precondition. Retrieve it only when the caller hasn't read it yet.
+            version = expected_update_time
+            if version is None:
+                _, version = _get_doc_raw_admin(sess_arg, project, database, collection, doc_id)
+            if not version:
                 raise RuntimeError(f"Required {collection}/{doc_id} control document or update time is missing.")
-            if expected_update_time is not None and version != expected_update_time:
-                raise RuntimeError(f"Concurrent change to {collection}/{doc_id}; rediscover before retrying.")
             _patch_firestore_doc(sess_arg, project, database, collection, doc_id, fields, expected_update_time=version)
             after, _ = _get_doc_raw_admin(sess_arg, project, database, collection, doc_id)
             if after is None or any(after.get(key) != value for key, value in fields.items() if key != "updated_at"):
@@ -489,8 +494,15 @@ class FirebaseLab:
                 cur_ent, ent_update_time = _get_doc_raw_admin(sess, pid, db, "lab_entitlements", ident.uid)
                 if cur_ent is not None and sorted(cur_ent.get("allowed_collections") or []) != sorted(ident.allowed_collections):
                     raise RuntimeError(f"Concurrency drift detected on lab_entitlements/{ident.uid}; rediscover environment.")
-                if cur_ent is None or bool(cur_ent.get("document_service_invoke", False)) != bool(ident.document_service_invoke):
+                if cur_ent is None or not ent_update_time or bool(cur_ent.get("document_service_invoke", False)) != bool(ident.document_service_invoke):
                     raise RuntimeError(f"Missing or changed lab_entitlements/{ident.uid}; rediscover environment.")
+
+                cur_ctrl = None
+                ctrl_update_time = None
+                if op.op == "restore_user_entitlements":
+                    cur_ctrl, ctrl_update_time = _get_doc_raw_admin(sess, pid, db, "session_controls", ident.uid)
+                    if cur_ctrl is None or not ctrl_update_time:
+                        raise RuntimeError(f"Missing or changed session_controls/{ident.uid}; rediscover environment.")
 
                 auth_step_done = False
                 if op.op == "restore_user_entitlements":
@@ -514,11 +526,28 @@ class FirebaseLab:
                         },
                         expected_update_time=ent_update_time,
                     )
+                    if op.op == "restore_user_entitlements":
+                        # Mirror disabled state into session_controls so Document Service & discovery stay in sync.
+                        patch_control(
+                            sess,
+                            pid,
+                            db,
+                            "session_controls",
+                            ident.uid,
+                            {
+                                "logical_id": ident.id,
+                                "disabled": disabled,
+                                "min_auth_time": int(cur_ctrl.get("min_auth_time") or 0),
+                                "block_elevated_claims": bool(cur_ctrl.get("block_elevated_claims", False)),
+                                "updated_at": now_iso,
+                            },
+                            expected_update_time=ctrl_update_time,
+                        )
                 except Exception as exc:  # noqa: BLE001
                     if auth_step_done:
                         raise RuntimeError(
                             f"Partial Auth+Firestore failure for {ident.id}: Firebase Auth disabled={disabled} applied, "
-                            f"but lab_entitlements/{ident.uid} update failed ({exc}). Recovery required."
+                            f"but control document update failed ({exc}). Recovery required."
                         ) from exc
                     raise
                 ident.allowed_collections = cols
